@@ -156,6 +156,19 @@ async function _mockCommonEndpoints(page) {
     });
   });
 
+  // Deterministic `simActive=false` — without this, `candidatePositions`
+  // reads the REAL (unmocked) /api/simulator/status, which can go stale-
+  // true on a shared dev backend that another spec (e.g. payoff_cards.
+  // spec.js) left mid-run. A true `simActive` flips `wantedSource` to
+  // 'sim' inside buildCandidatePositions, excluding this spec's own
+  // `source: 'live'` mock row — the account-resolution guard then
+  // intermittently fires ("Select one account first.") with no
+  // deterministic cause visible from this file alone. Found via a flaky
+  // rerun of case (4) after running payoff_cards.spec.js moments earlier.
+  await page.route('**/api/simulator/status', (route) => {
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ active: false }) });
+  });
+
   await page.route('**/api/quotes/stream', (route) => route.abort());
   await page.routeWebSocket('**/ws/performance', (ws) => ws.close());
   await page.routeWebSocket('**/ws/algo', (ws) => ws.close());
@@ -208,11 +221,14 @@ test.describe('Derivatives — Payoff clip download', () => {
     await expect(scoped).toHaveCount(1);
     await expect(scoped).toHaveAttribute('aria-label', /MP4/i);
 
-    // There must be exactly 3 download buttons total on this page (Payoff
-    // clip + the Legs grid's CSV export + the top Snapshot card's CSV
-    // export) — confirms the Payoff one is additive, not a duplicate of
-    // an existing button, and that scoping to `.opt-payoff` is meaningful.
-    await expect(page.locator('.grid-download-btn')).toHaveCount(3);
+    // Confirms the Payoff button is additive, not a replacement of an
+    // existing one: at least one OTHER download button exists elsewhere
+    // on the page (the Legs grid's / Snapshot card's own CSV export),
+    // outside `.opt-payoff` — not an exact total count, which would
+    // break the instant a third unrelated card adds its own CSV export.
+    const totalCount = await page.locator('.grid-download-btn').count();
+    const payoffCount = await scoped.count();
+    expect(totalCount - payoffCount).toBeGreaterThanOrEqual(1);
   });
 
   test('(2) click sends underlying + auto-resolved account in the request body', async ({ page }) => {
