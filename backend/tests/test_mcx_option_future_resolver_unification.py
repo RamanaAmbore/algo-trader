@@ -173,3 +173,57 @@ def test_naturalgas_quote_key_never_applies_approximate_expiry_to_the_rule():
         "must resolve the real January future, not roll to February via "
         "the approximate expiry"
     )
+
+
+def _future_month(months_out: int, day: int = 18):
+    """Relative-date helper, matching the convention used elsewhere in
+    this test suite — the async path's `_matched_or_roll` reads the
+    real IST clock, so a hardcoded absolute date would date-rot."""
+    from zoneinfo import ZoneInfo
+    import datetime as _dt_mod
+    from datetime import date as _date
+    today = _dt_mod.datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    if months_out == 0:
+        d = today
+    else:
+        total = today.month + months_out - 1
+        yr = today.year + total // 12
+        mo = total % 12 + 1
+        d = _date(yr, mo, day)
+    return f"{d.year % 100:02d}", d.strftime("%b").upper(), d.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_purged_option_row_degrades_to_naive_same_month_not_none():
+    """A monthly-cycle commodity (CRUDEOIL) whose OWN option row has
+    been purged from the instruments cache (post-expiry) must still
+    resolve via the naive same-month fallback — NOT `None` — so
+    `lookup_future_for_option` and `option_underlying_quote_key` stay
+    in agreement on identity whenever a fallback is reached, matching
+    the invariant both resolvers commit to. The netting-path mirror,
+    `_mcx_devolvement_future_symbol`, has no such fallback and
+    correctly stays `None` (fail-closed) — it is used for a real-money
+    decision, not a best-effort quote."""
+    yy, mon, fut_x = _future_month(1)
+    fut_sym = f"CRUDEOIL{yy}{mon}FUT"
+    opt_sym = f"CRUDEOIL{yy}{mon}5800CE"
+    # Deliberately NO option row in `items` — this is the purged case.
+    items = [_fut(fut_sym, "CRUDEOIL", fut_x)]
+
+    with patch("backend.api.cache.get_or_fetch", new=AsyncMock(return_value=_resp(items))), \
+         patch("backend.api.cache.peek_stale", return_value=_resp(items)), \
+         patch("backend.api.algo.expiry_freeze.is_mcx_future_still_current",
+               new=AsyncMock(return_value=True)):
+        via_lookup = await lookup_future_for_option(opt_sym)
+        via_quote_key = option_underlying_quote_key(opt_sym)
+        via_devolvement = _mcx_devolvement_future_symbol(opt_sym)
+
+    assert via_lookup == fut_sym, (
+        "a purged option's own row must degrade to the naive same-month "
+        "fallback, never None, for a verified-monthly commodity"
+    )
+    assert via_quote_key == f"MCX:{fut_sym}"
+    assert via_devolvement is None, (
+        "the netting-path mirror must stay fail-closed on a purged "
+        "option row — it has no best-effort fallback by design"
+    )

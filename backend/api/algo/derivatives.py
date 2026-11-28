@@ -894,33 +894,47 @@ async def _matched_or_roll(
 async def _resolve_monthly_option_future(sym: str, m_monthly) -> str | None:
     """Resolve the matching future for a MONTHLY option symbol.
 
-    MCX commodities (2026-11-28 fix): route through the shared
+    MCX commodities (2026-11-28 fix): when the option's own row IS
+    found in the instruments cache, route through the shared
     `resolve_mcx_option_underlying_future()` rule — the EARLIEST listed
     future for the same root whose own expiry is on/after the OPTION's
     OWN REAL expiry. The real expiry is read from an exact instrument-
     cache lookup on `sym` itself (the full option symbol, including
     strike + CE/PE) — never approximated from the bare month token, and
     never the naive `{root}{yy}{mon}FUT` same-month guess the old code
-    used unconditionally. Returns None when the option itself isn't
-    (yet, or no longer) listed — this function's existing documented
-    contract already permits None on any cache-miss shape, and guessing
-    a same-month match here is exactly the bug this fix closes (a GOLD
-    Dec option's naive same-month future, GOLD26DECFUT, is real and
-    listed, but WRONG — its real settlement partner is the February
-    future; see the 2026-11-28 CLAUDE.md entry).
+    used unconditionally (a GOLD Dec option's naive same-month future,
+    GOLD26DECFUT, is real and listed, but WRONG — its real settlement
+    partner is the February future; see the 2026-11-28 CLAUDE.md entry).
+
+    When the option's own row is NOT found (purged post-expiry, or a
+    cache-warm race), this falls through to the SAME naive same-month
+    Pass 1/Pass 2 lookup the NSE/NFO branch below uses, rather than
+    returning None outright — degrading to the pre-2026-11-20 behaviour
+    for that narrow case. This keeps `option_underlying_quote_key()`
+    (whose own `_mcx_nearest_future_symbol()` already has an equivalent
+    naive fallback) and `lookup_future_for_option()` agreeing on
+    identity whenever a fallback is reached, not just when the real
+    rule resolves — the invariant the two resolvers must never silently
+    diverge on. This degraded path is SAFE for a verified-monthly
+    commodity like CRUDEOIL (same-month is genuinely correct there) and
+    for GOLD/GOLDM/SILVER/SILVERM too: by the time such an option's own
+    row is purged, it has necessarily reached its own real expiry
+    already, so the naive same-month future (if listed and still
+    "current" per `_matched_or_roll`'s own continuity check below) has
+    ALSO necessarily already passed or is at its own expiry boundary,
+    and gets correctly rolled forward by `_matched_or_roll` exactly as
+    it always has. It is NEVER reached while the option is still active
+    and could be mis-resolved to a genuinely wrong, far-future month.
 
     NSE/NFO (unchanged): same-month lookup —
     Pass 1: exact symbol match via O(1) index.
     Pass 2: prefix match with FUT suffix (covers MCX day-suffix variants,
-            e.g. CRUDEOIL26JUL19FUT where the bare form is CRUDEOIL26JULFUT —
-            this pass is now unreachable for MCX, which routes through the
-            branch above, but is left in place for any non-MCX root whose
-            month-token symbol carries an unexpected suffix).
+            e.g. CRUDEOIL26JUL19FUT where the bare form is CRUDEOIL26JULFUT).
     Every NSE/NFO monthly future's own expiry is already >= its
     same-month option's by construction, so there is nothing to fix on
     this branch.
 
-    Returns None on cache miss (future not listed yet).
+    Returns None on cache miss (future not listed yet, for any root).
     """
     root, yy, mon, _strike, _opt = m_monthly.groups()
     items = await _load_instruments_items()
@@ -930,13 +944,14 @@ async def _resolve_monthly_option_future(sym: str, m_monthly) -> str | None:
 
     if is_mcx_underlying(root):
         exact_opt = _instrument_index(items).get(sym)
-        if exact_opt is None or not exact_opt.x:
+        if exact_opt is not None and exact_opt.x:
+            real_root = exact_opt.u or root
+            target = resolve_mcx_option_underlying_future(real_root, exact_opt.x, items)
+            if target is not None:
+                return await _matched_or_roll(target, real_root, items, today)
             return None
-        real_root = exact_opt.u or root
-        target = resolve_mcx_option_underlying_future(real_root, exact_opt.x, items)
-        if target is None:
-            return None
-        return await _matched_or_roll(target, real_root, items, today)
+        # Option's own row not found — fall through to the naive
+        # same-month lookup below (safe; see docstring).
 
     fut_sym = f"{root}{yy}{mon}FUT"
     fut_sym_upper = fut_sym.upper()

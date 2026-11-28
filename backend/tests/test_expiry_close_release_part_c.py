@@ -659,13 +659,17 @@ class TestClassifyMcxGroupFuturesContractIdentity:
             assert ce.needs_close is False
 
     def test_live_incident_replay_gold_november_devolves_into_december(self):
-        """The REAL live devolvement this fix was built to match
-        (2026-11-27): a GOLD November short PE, held into its own
-        expiry day, genuinely devolved into the December future at
-        settlement. Replayed here through `_classify_mcx_group` with a
-        held GOLD26DECFUT future on the opposite side — confirms the
-        engine correctly nets them, which is the real-money behaviour
-        the live incident needed."""
+        """The real devolvement this fix was built to match, per the
+        operator/prior-audit report (2026-11-27): a held GOLD November
+        position devolved into the December future at settlement. The
+        specific leg side/type was not independently re-confirmed in
+        this pass (e.g. via a `daily_book` read) — a short PE is used
+        here as one concrete, valid replay case, chosen to exercise the
+        delta-offset netting rule, not asserted to be the literal leg
+        from the real incident. Replayed here through
+        `_classify_mcx_group` with a held GOLD26DECFUT future on the
+        opposite side — confirms the engine correctly nets them, which
+        is the real-money behaviour the live incident needed."""
         from backend.api.algo.expiry import ExpiryEngine, OptionPosition, FuturePosition
 
         opt_sym = "GOLD26NOV130000PE"

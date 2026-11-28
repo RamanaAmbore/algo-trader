@@ -3966,10 +3966,11 @@ future had already settled 27 days before the option's own expiry. The real rule
 a live Kite instruments-cache sweep (17,260 real MCX option contracts across every listed root,
 2026-11-28) and independently corroborated by real put-call parity on live GOLD and SILVER quotes
 (GOLD26DEC125000's C−P implied forward landed within ₹6 of GOLD27FEBFUT's real LTP, nowhere near
-GOLD26DECFUT's; SILVER26DEC150000/155000 both landed within ₹500 of SILVER27MARFUT, ~₹4,000 away
-from SILVER26DECFUT) and by the real GOLD November-2026 devolvement (a held Nov short PE genuinely
-devolved into the December future at settlement — exactly as the rule predicts, since the Nov
-option's own expiry, 11-27, is before Dec future's 12-04):
+GOLD26DECFUT's; SILVER26DEC150000/155000 both landed within ₹525 of SILVER27MARFUT, ~₹4,000 away
+from SILVER26DECFUT) and by the real GOLD November-2026 devolvement reported by a prior audit (a
+held Nov position genuinely devolved into the December future at settlement — exactly as the rule
+predicts, since the Nov option's own expiry, 11-27, is before Dec future's 12-04; the specific leg
+side/type was not independently re-confirmed in this pass and is attributed to that report):
 - **The one rule, for every MCX commodity.** An option's real underlying/devolvement future is the
   EARLIEST listed future for the same root whose OWN expiry is ON OR AFTER the option's own real
   expiry. This degrades to "same month" with ZERO exceptions for every verified monthly-cycle
@@ -3979,6 +3980,16 @@ option's own expiry, 11-27, is before Dec future's 12-04):
   (GOLD/SILVER: roughly Dec/Feb/Apr/Jun/Aug/Oct; GOLDM/SILVERM: every other month on a shifted
   cycle). No commodity NAME is special-cased anywhere — the branch a root takes is a pure function
   of its own real, live instrument data.
+- **Evidence caveats, stated honestly.** The instruments-cache sweep measured where the OLD
+  naive-same-month construction disagreed with THIS rule, not an independent ground truth — it
+  cannot by itself prove the rule is right, only that it is internally consistent and that naive
+  same-month is wrong wherever they diverge. The put-call-parity check is independent corroboration
+  of the rule, but was run on a Saturday against zero-volume last-traded prices, restricted to the
+  highest-open-interest strikes per root (thinner strikes' implied forwards were visibly noisier),
+  and ignored discounting (reasonable for the ~1-2 month horizons involved, not verified further).
+  No exception to the rule was found in the sweep, and no currently-listed MCX option's own expiry
+  lies beyond every listed future for its root (checked directly; the "fall back to farthest
+  listed" case this rule still has to handle in principle was not observed live).
 - **Four resolvers previously disagreed — confirmed via a direct SSH call to the real still-
   deployed pre-fix functions on prod (2026-11-28, run from this fix's own development session,
   before any deploy of the fix), not merely inferred from a prior audit**:
@@ -4004,7 +4015,15 @@ option's own expiry, 11-27, is before Dec future's 12-04):
   paths) or to no-match (netting path) — never a guess from the approximation.
 - **Four call sites unified**: `lookup_future_for_option`/`_resolve_monthly_option_future` (MCX
   branch only — the NSE/NFO branch is untouched, since every NSE/NFO monthly future's own expiry is
-  already on/after its same-month option's by construction); `option_underlying_quote_key`'s
+  already on/after its same-month option's by construction). When the option's own row is NOT found
+  (purged post-expiry, or a cache-warm race), this branch falls through to the SAME naive same-month
+  Pass 1/Pass 2 lookup the NSE/NFO branch uses, rather than returning `None` — keeping this resolver
+  and `option_underlying_quote_key` agreeing on identity whenever a fallback is reached, not only
+  when the real rule resolves. Safe even for GOLD/GOLDM/SILVER/SILVERM: by the time such an
+  option's own row is purged, it has necessarily already reached its own real expiry, so its naive
+  same-month future (if listed) is correctly rolled forward by the existing `_matched_or_roll`
+  continuity check exactly as before — this fallback is never reached while the option is still
+  active and could be mis-resolved to a genuinely wrong month; `option_underlying_quote_key`'s
   `_mcx_nearest_future_symbol` (gained an `option_symbol=` parameter so it can do the exact lookup;
   the old `_MCX_VERIFIED_MONTHLY_FUTURES` hand-verified three-name skip-list is REMOVED — the new
   per-root/per-symbol indices make every MCX commodity cheap to resolve, closing the exact
@@ -4128,9 +4147,14 @@ option's own expiry, 11-27, is before Dec future's 12-04):
   `id(items)` identity-check fix above, which is the real correctness fix.
 - Invariant: an MCX option's real underlying/devolvement future is resolved by ONE shared function,
   from real listed instrument data, never from an approximate symbol-derived date and never from a
-  hardcoded commodity-name list. All four resolvers — the async quote/pricing path, the sync quote-
-  key path, and the sync netting path (used by both `scan_positions()` and `classify_from_context()`)
-  — agree on the same answer for the same option, always.
+  hardcoded commodity-name list. Whenever the option's own row is listed and a real future genuinely
+  qualifies, all three resolvers — the async quote/pricing path, the sync quote-key path, and the
+  sync netting path (used by both `scan_positions()` and `classify_from_context()`) — agree on
+  IDENTITY. This is narrower than "always agree": on a cold instruments cache, an option no longer
+  listed, or no future actually qualifying, the two quote-facing paths degrade to a best-effort
+  naive-same-month answer (by design — some answer beats none for a display/pricing fallback) while
+  the netting path fails closed to no-match (by design — a real-money decision must never accept a
+  guess). These degraded answers can differ from each other by design; that is not a bug.
 
 **Positions loss guard — `day_val` floor raised, rate leaves gated on drawdown-from-peak, co-firing
 leaves grouped, guard-alert `extra` masked (2026-11-06; commits `b4972fd0`, `f38db207`, `dc9969c7`)** —
