@@ -37,6 +37,17 @@ alert behind it — `TestResolveAndPrepareHedgeUnexpectedException`
 covers the fix (it now calls the same `_al_hedge_prepare_failure_alert`
 every other hedge-skip path already uses).
 
+2026-11-28 Round 3 audit follow-up (operator-confirmed, same day): the
+timeout branch above ALSO used to be silent to the operator — a
+WARNING log only, with no real alert, inconsistent with the sibling
+fix just above. `TestHedgeGuardTimeout.test_close_guard_timeout_fires_
+real_alert` covers the fix: the timeout branch now calls the same
+`_al_hedge_prepare_failure_alert()` (via the new shared
+`_al_hedge_fallback_ctx()` helper, since no `hedge_ctx` has resolved
+yet at this point — same synthetic fallback shape the sibling fix
+uses), taking a new keyword-only `agent_shim=None` param threaded from
+the real call site's `_shim`.
+
 Covers:
   - A no-`hedge_pct` regression guard — the single most important test
     here, since it protects every existing agent that has never set
@@ -1529,7 +1540,11 @@ class TestHedgeGuardTimeout:
         exception — never raise, never hang. The outer `asyncio.wait_for`
         is a CI safety net only: against a regression that removed the
         internal timeout, this test would hang rather than fail cleanly,
-        so it is itself bounded."""
+        so it is itself bounded. The real alert sender is patched here
+        too (this timeout branch now fires one — see
+        `test_close_guard_timeout_fires_real_alert` below for the
+        dedicated assertion on its contents) so this test stays a pure
+        'does it degrade to None' check, not also an alert-content check."""
         from backend.api.algo.actions_live import _al_hedge_precheck_and_guard
 
         hang = asyncio.Event()
@@ -1540,7 +1555,9 @@ class TestHedgeGuardTimeout:
 
         with patch("backend.api.algo.actions_live._AL_HEDGE_GUARD_TIMEOUT_S", 0.05), \
              patch("backend.api.algo.actions_live._al_hedge_close_guard",
-                   new=_never_returns):
+                   new=_never_returns), \
+             patch("backend.shared.helpers.alert_utils.send_order_failure_alert",
+                   new=MagicMock()):
             result = await asyncio.wait_for(
                 _al_hedge_precheck_and_guard(
                     "NFO", "NIFTY26APR22500CE", "BUY", "ZG0790", 50, 50,
@@ -1548,6 +1565,83 @@ class TestHedgeGuardTimeout:
                 timeout=5.0,
             )
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_close_guard_timeout_fires_real_alert(self):
+        """2026-11-28 Round 3 audit follow-up, operator-confirmed: a
+        close-guard timeout used to be silent to the operator (a
+        WARNING log only) — inconsistent with the sibling post-dispatch
+        except in `_al_resolve_and_prepare_hedge`, which DOES fire a
+        real alert on an unexpected failure. No `hedge_ctx` has resolved
+        yet at the point of a timeout (it fires before the slow quote/
+        strike search even starts), so the alert must fall back to the
+        PARENT's own symbol with the hedge's own (opposite) side and
+        the parent's own qty — the exact same synthetic fallback shape
+        `_al_resolve_and_prepare_hedge`'s own except uses, via the
+        shared `_al_hedge_fallback_ctx()` helper. `agent_shim` is
+        threaded through so the alert attributes to the real firing
+        agent, never a fabricated 'manual'."""
+        from backend.api.algo.actions_live import _al_hedge_precheck_and_guard
+
+        agent_shim = MagicMock()
+        agent_shim.id = 7
+        agent_shim.slug = "test-agent"
+        mock_alert = MagicMock()
+
+        hang = asyncio.Event()
+
+        async def _never_returns(*a, **kw):
+            await hang.wait()
+            return True  # unreachable — the timeout must fire first
+
+        with patch("backend.api.algo.actions_live._AL_HEDGE_GUARD_TIMEOUT_S", 0.05), \
+             patch("backend.api.algo.actions_live._al_hedge_close_guard",
+                   new=_never_returns), \
+             patch("backend.shared.helpers.alert_utils.send_order_failure_alert",
+                   new=mock_alert):
+            result = await asyncio.wait_for(
+                _al_hedge_precheck_and_guard(
+                    "NFO", "NIFTY26APR22500CE", "BUY", "ZG0790", 50, 50,
+                    agent_shim=agent_shim,
+                ),
+                timeout=5.0,
+            )
+
+        assert result is None
+        mock_alert.assert_called_once()
+        kwargs = mock_alert.call_args.kwargs
+        # Parent's own symbol, hedge's own (opposite) side, parent's qty
+        # — the shared fallback shape, never the parent's own side.
+        assert kwargs.get("symbol") == "NIFTY26APR22500CE"
+        assert kwargs.get("side") == "SELL"
+        assert kwargs.get("qty") == 50
+        assert kwargs.get("agent_id") == 7
+        assert "never placed" in kwargs.get("error", "")
+        assert "timed out" in kwargs.get("error", "")
+
+    @pytest.mark.asyncio
+    async def test_close_guard_genuine_close_never_alerts(self):
+        """Negative/load-bearing control: when the close-guard
+        genuinely resolves (no timeout, no exception) and determines
+        the parent is a real close — `_al_hedge_close_guard` returns
+        False — the precheck/guard must degrade to 'no hedge' silently,
+        with NO alert fired. Only a TIMEOUT (or another exception)
+        alerts; a confirmed close staying unhedged is correct, expected
+        behavior that must never page the operator."""
+        from backend.api.algo.actions_live import _al_hedge_precheck_and_guard
+
+        mock_alert = MagicMock()
+
+        with patch("backend.api.algo.actions_live._al_hedge_close_guard",
+                   new=AsyncMock(return_value=False)), \
+             patch("backend.shared.helpers.alert_utils.send_order_failure_alert",
+                   new=mock_alert):
+            result = await _al_hedge_precheck_and_guard(
+                "NFO", "NIFTY26APR22500CE", "BUY", "ZG0790", 50, 50,
+            )
+
+        assert result is None
+        mock_alert.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_guard_timeout_lets_parent_dispatch_and_resolve_normally(self):
@@ -1560,7 +1654,14 @@ class TestHedgeGuardTimeout:
         order`, from any other 'no hedge possible' outcome. Patches the
         hang AFTER `_apply(_place_order_patches(...))`, since that
         helper already patches `_al_hedge_close_guard` to return True —
-        this test overrides it with the hang for this one case only."""
+        this test overrides it with the hang for this one case only.
+
+        Also asserts the real-alert fix (2026-11-28 Round 3 audit
+        follow-up) doesn't regress the orchestration itself: the alert
+        fires exactly once, awaited INSIDE the precheck/guard call
+        (before `chase_order()` is even dispatched), and the parent's
+        own chase still proceeds normally — the alert can delay but
+        must never block or corrupt the parent's own dispatch."""
         from backend.api.algo.actions_live import _action_place_order
 
         broker = _make_broker_stub()
@@ -1574,6 +1675,7 @@ class TestHedgeGuardTimeout:
 
         mock_chase = AsyncMock(return_value=MagicMock(status=MagicMock(value="FILLED"), detail=""))
         mock_resolve = AsyncMock()
+        mock_alert = MagicMock()
 
         hang = asyncio.Event()
 
@@ -1586,7 +1688,9 @@ class TestHedgeGuardTimeout:
              patch("backend.api.algo.actions_live._al_hedge_close_guard",
                    new=_never_returns), \
              patch("backend.api.algo.actions_live._al_resolve_hedge_plan",
-                   new=mock_resolve):
+                   new=mock_resolve), \
+             patch("backend.shared.helpers.alert_utils.send_order_failure_alert",
+                   new=mock_alert):
             await asyncio.wait_for(
                 _action_place_order(agent, context, params),
                 timeout=5.0,
@@ -1594,6 +1698,8 @@ class TestHedgeGuardTimeout:
 
         mock_chase.assert_called_once()
         mock_resolve.assert_not_called()
+        mock_alert.assert_called_once()
+        assert mock_alert.call_args.kwargs.get("agent_id") == 7
 
 
 # ═══════════════════════════════════════════════════════════════════

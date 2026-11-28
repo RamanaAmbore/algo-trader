@@ -484,8 +484,25 @@ async def _al_hedge_close_guard(
 _AL_HEDGE_GUARD_TIMEOUT_S = 8
 
 
+def _al_hedge_fallback_ctx(symbol: str, side: str, qty: int) -> dict:
+    """The one shared 'no `hedge_ctx` resolved yet' alert-identity
+    shape: the PARENT's own symbol with the hedge's own (opposite)
+    side, never the parent's own side (which would misleadingly read
+    as the parent itself having been rejected). Used both by the
+    pre-dispatch close-guard timeout (`_al_hedge_precheck_and_guard`)
+    and the post-dispatch resolution/preparation except
+    (`_al_resolve_and_prepare_hedge`) — kept as one function so the two
+    call sites can never drift on this shape independently."""
+    return {
+        "symbol": symbol,
+        "side": "SELL" if str(side).upper() == "BUY" else "BUY",
+        "qty": qty,
+    }
+
+
 async def _al_hedge_precheck_and_guard(
     exchange: str, symbol: str, side: str, account: str, qty: int, hedge_pct,
+    *, agent_shim=None,
 ) -> "dict | None":
     """Cheap precheck + close-intent guard — the ONLY part of hedge
     resolution that MUST complete BEFORE the parent order's own
@@ -517,6 +534,19 @@ async def _al_hedge_precheck_and_guard(
     dispatch indefinitely — a worse-form reintroduction of the exact
     "parent idles behind a slow call" risk `2da899e68` fixed).
 
+    `agent_shim` (2026-11-28 Round 3 audit follow-up, operator-
+    confirmed) — keyword-only, defaults to `None` for the ~8 existing
+    direct-call tests that pass only the six positional args. The real
+    call site in `_action_place_order` always passes `_shim`. A TIMEOUT
+    now fires the same `_al_hedge_prepare_failure_alert()` real
+    operator alert every OTHER hedge-skip path already uses, instead
+    of only a WARNING log — the position the operator asked to be
+    hedged may still be naked at this point, same gap class as the
+    post-dispatch exception in `_al_resolve_and_prepare_hedge`. A
+    generic (non-timeout) exception here is left on the WARNING-only
+    path for now — a genuine precheck/parse failure, as opposed to a
+    slow-call timeout, is a narrower, separately-scoped case.
+
     That one `_al_hedge_close_guard()` call is itself TWO logical
     `fetch_positions()` reads, not one: its own health/signal read via
     `_al_hedge_account_signal()`, then a second, separate read inside
@@ -545,7 +575,22 @@ async def _al_hedge_precheck_and_guard(
             f"[LIVE] place_order hedge close-guard timed out after "
             f"{_AL_HEDGE_GUARD_TIMEOUT_S}s for {mask_account(account)} "
             f"{exchange}/{symbol} — proceeding unhedged (parent order "
-            f"dispatches normally)"
+            f"dispatches normally)",
+            extra={"self_alerted": True},
+        )
+        # 2026-11-28 Round 3 audit follow-up, operator-confirmed — this
+        # branch used to be silent to the operator (a WARNING log only),
+        # inconsistent with the sibling post-dispatch except in
+        # `_al_resolve_and_prepare_hedge`, which DOES fire a real alert
+        # on an unexpected failure. No `hedge_ctx` has been resolved yet
+        # at this point (the timeout fires before the slow quote/strike
+        # search even starts), so reuse the exact same synthetic
+        # fallback shape that branch uses: the parent's own symbol with
+        # the hedge's own (opposite) side, never the parent's own side.
+        await _al_hedge_prepare_failure_alert(
+            agent_shim, account, exchange,
+            _al_hedge_fallback_ctx(symbol, side, qty),
+            f"hedge close-guard timed out after {_AL_HEDGE_GUARD_TIMEOUT_S}s",
         )
         return None
     except Exception as e:
@@ -689,11 +734,15 @@ async def _al_hedge_prepare_failure_alert(
     original three callers inside `_al_prepare_hedge_leg`; also called
     from `_al_resolve_and_prepare_hedge`'s own broad except, 2026-11-28
     Round 3 audit fix, for an unexpected exception during hedge
-    resolution/preparation). The `self_alerted=True` WARNING these
-    callers also log would otherwise be silent to the operator — the
-    position they asked to be hedged is naked, which is exactly the
-    gap this alert, and the separate unhedged-short-option alert
-    (Part B), both exist to surface. Never raises."""
+    resolution/preparation; also called from
+    `_al_hedge_precheck_and_guard`'s own `asyncio.TimeoutError` branch,
+    2026-11-28 Round 3 audit follow-up, operator-confirmed, for a
+    close-guard call that timed out before `hedge_ctx` was ever
+    resolved). The `self_alerted=True` WARNING these callers also log
+    would otherwise be silent to the operator — the position they
+    asked to be hedged is naked, which is exactly the gap this alert,
+    and the separate unhedged-short-option alert (Part B), both exist
+    to surface. Never raises."""
     try:
         from backend.shared.helpers.alert_utils import send_order_failure_alert
         await asyncio.to_thread(
@@ -847,11 +896,7 @@ async def _al_resolve_and_prepare_hedge(
         # hedge's own (opposite) side, never the parent's own side,
         # which would misleadingly read as the parent itself having
         # been rejected.
-        alert_ctx = hedge_ctx or {
-            "symbol": symbol,
-            "side": "SELL" if str(side).upper() == "BUY" else "BUY",
-            "qty": qty,
-        }
+        alert_ctx = hedge_ctx or _al_hedge_fallback_ctx(symbol, side, qty)
         await _al_hedge_prepare_failure_alert(
             agent_shim, account, exchange, alert_ctx,
             f"hedge leg resolution/preparation raised: {e}",
@@ -1175,6 +1220,7 @@ async def _action_place_order(agent, context: dict, params: dict):
     # delay the 2026-11-27 fix was built to avoid.
     hedge_parsed = await _al_hedge_precheck_and_guard(
         exchange, symbol, side, account, qty, params.get("hedge_pct"),
+        agent_shim=_shim,
     )
 
     # Schedule the parent's own chase NOW — it starts running on the
