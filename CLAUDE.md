@@ -3916,6 +3916,16 @@ for `EXPIRY_CLOSE` too, not only `AGENT_CLOSE`, and this round found it was stru
     moneyness regardless of band, so a genuine same-strike hedge sitting in the NTM band is still
     allowed. `_best_fut_partner` has no such carve-out (a future is never "the same contract" as an
     option) — an NTM option is refused a futures partner outright.
+  - *Amended 2026-11-28 — "SAME contract month" is WRONG for GOLD/GOLDM/SILVER/SILVERM; superseded
+    by the real rule below.* This bullet's own premise — that an MCX option's devolvement partner
+    is always its SAME-MONTH future — is confirmed false by a live instruments-cache sweep (17,260
+    real MCX option contracts, 2026-11-28): a December GOLD option's real settlement partner is the
+    FEBRUARY future (the December future's own real expiry, 2026-12-04, is BEFORE the option's own
+    real expiry, 2026-12-31), independently corroborated by real put-call parity on live GOLD and
+    SILVER quotes. `_future_matches_option_devolvement()`'s same-month-text construction (described
+    above) has been replaced — see "MCX option-to-future resolution unified on one real rule" below
+    for the fix and the full rationale. The NTM-exclusion and same-contract carve-out described in
+    this bullet are unaffected by that fix and remain correct as described.
 - **A `CANCEL_FAILED` leg no longer blocks `_exp_leg_in_flight_this_session` forever.** `HELD` and
   `OPEN` rows are still unconditionally blocking. When EVERY unresolved row from today's session is
   `CANCEL_FAILED`, each is re-verified against real broker truth via the new
@@ -3943,8 +3953,157 @@ for `EXPIRY_CLOSE` too, not only `AGENT_CLOSE`, and this round found it was stru
 - Invariant: an `EXPIRY_CLOSE` hold always gets a real, resolved `auto_release_at` or is refused at
   stage time — never silently persisted with no deadline. A release's position check accepts a
   partially-netted residual, never only an exact gross-quantity match. An MCX netting partner must
-  share the option's own contract month, and an NTM leg is never used to net away risk from either
-  side of a pair.
+  be the SPECIFIC contract the option would actually devolve into — *amended 2026-11-28: this is
+  the earliest listed future with expiry on/after the option's own, NOT always the same contract
+  month — see "MCX option-to-future resolution unified on one real rule" below* — and an NTM leg is
+  never used to net away risk from either side of a pair.
+
+**MCX option-to-future resolution unified on one real rule — "same month" was wrong for
+GOLD/GOLDM/SILVER/SILVERM; four independent resolvers disagreed with each other (2026-11-28)** —
+A prior audit found GOLD's own December future (real expiry 2026-12-04) accepted as the netting
+partner for a December GOLD OPTION (real expiry 2026-12-31) by the Part C fix above — but the
+future had already settled 27 days before the option's own expiry. The real rule, confirmed against
+a live Kite instruments-cache sweep (17,260 real MCX option contracts across every listed root,
+2026-11-28) and independently corroborated by real put-call parity on live GOLD and SILVER quotes
+(GOLD26DEC125000's C−P implied forward landed within ₹6 of GOLD27FEBFUT's real LTP, nowhere near
+GOLD26DECFUT's; SILVER26DEC150000/155000 both landed within ₹500 of SILVER27MARFUT, ~₹4,000 away
+from SILVER26DECFUT) and by the real GOLD November-2026 devolvement (a held Nov short PE genuinely
+devolved into the December future at settlement — exactly as the rule predicts, since the Nov
+option's own expiry, 11-27, is before Dec future's 12-04):
+- **The one rule, for every MCX commodity.** An option's real underlying/devolvement future is the
+  EARLIEST listed future for the same root whose OWN expiry is ON OR AFTER the option's own real
+  expiry. This degrades to "same month" with ZERO exceptions for every verified monthly-cycle
+  commodity (CRUDEOIL, CRUDEOILM, NATURALGAS, NATGASMINI, COPPER, ZINC, MCXBULLDEX — confirmed via
+  the sweep), because their future's own expiry is always on/after their same-month option's. It
+  differs ONLY for GOLD/GOLDM/SILVER/SILVERM, whose futures trade on a wider-than-monthly cycle
+  (GOLD/SILVER: roughly Dec/Feb/Apr/Jun/Aug/Oct; GOLDM/SILVERM: every other month on a shifted
+  cycle). No commodity NAME is special-cased anywhere — the branch a root takes is a pure function
+  of its own real, live instrument data.
+- **Four resolvers previously disagreed, confirmed via direct calls against the live prod data
+  before this fix**: `derivatives.lookup_future_for_option('GOLD26DEC125000CE')` returned the WRONG
+  `GOLD26DECFUT`; `derivatives.option_underlying_quote_key('GOLD27JAN125000CE')` returned
+  `MCX:GOLD27FEBFUT` while `lookup_future_for_option` on the SAME symbol returned `None` for the
+  SAME real data; `expiry._mcx_devolvement_future_symbol('GOLD26NOV125000CE')` returned
+  `GOLD26NOVFUT`, a contract that does not exist; `expiry._future_matches_option_devolvement`
+  wrongly rejected the real (Nov option, Dec future) devolvement pair and wrongly accepted
+  (Dec option, Dec future) as a pair.
+- **One shared core, in `derivatives.py`.** `resolve_mcx_option_underlying_future(root,
+  option_expiry, items)` is the pure, no-I/O rule — an exact-expiry comparison over the already-
+  loaded instruments list, backed by a new per-root sorted-futures index
+  (`_mcx_futures_by_root_index()`, bounded/keyed the same way as the pre-existing `_instrument_
+  index()`). It is NEVER fed `parse_tradingsymbol()`'s approximate "last Friday of the month"
+  guess for a monthly MCX option (which carries no day-of-month in its own symbol text) — that
+  approximation can land AFTER a verified-monthly commodity's own real future expiry (confirmed:
+  CRUDEOIL's Dec 2026 approximate expiry is 2026-12-25, but the real Dec future expires
+  2026-12-18 — feeding the approximation into the rule would wrongly roll CRUDEOIL to January).
+  Every caller resolves the option's REAL expiry first — an exact instrument-cache lookup by the
+  option's own full tradingsymbol — and only calls the shared rule once that lookup succeeds; a
+  lookup miss (option not listed) degrades to the pre-existing naive-symbol fallback (quoting
+  paths) or to no-match (netting path) — never a guess from the approximation.
+- **Four call sites unified**: `lookup_future_for_option`/`_resolve_monthly_option_future` (MCX
+  branch only — the NSE/NFO branch is untouched, since every NSE/NFO monthly future's own expiry is
+  already on/after its same-month option's by construction); `option_underlying_quote_key`'s
+  `_mcx_nearest_future_symbol` (gained an `option_symbol=` parameter so it can do the exact lookup;
+  the old `_MCX_VERIFIED_MONTHLY_FUTURES` hand-verified three-name skip-list is REMOVED — the new
+  per-root/per-symbol indices make every MCX commodity cheap to resolve, closing the exact
+  perf-vs-safety tradeoff that skip-list represented); `expiry._mcx_devolvement_future_symbol`
+  (now reads the option's real expiry via a synchronous, non-blocking `cache.peek_stale(
+  "instruments")` — never a fetch, so `classify_prepared`'s own no-I/O contract holds — instead of
+  reconstructing `{root}{yy}{mon}FUT` from symbol text); `expiry._future_matches_option_devolvement`
+  (now an exact-string compare against the real resolved target, which already carries any MCX
+  day-suffix as listed — the old prefix-matching fallback for day-suffix variants is no longer
+  needed). `lookup_mcx_future_for_expiry` (options_helpers.py's spot resolver) was deliberately LEFT
+  UNCHANGED — it already implemented the same rule correctly (confirmed, not one of the four broken
+  resolvers), and refactoring it to share the new core risked its own "still current" liveness
+  pre-filter for no correctness gain.
+- **A resolved-but-guessed future is never accepted as a genuine netting partner.** The shared
+  core falls back to the farthest listed future when NOTHING actually qualifies (a quoting-only
+  convenience — "best we can do" for an option with no listed future yet). `_mcx_devolvement_
+  future_symbol` explicitly rejects that fallback (`target.x < option.x` check) — only a future
+  whose own expiry genuinely is on/after the option's counts as a real devolvement partner.
+- **`classify_from_context()`'s approximate `OptionPosition.expiry` is never trusted for this
+  decision.** `scan_positions()`'s broker-sourced `OptionPosition.expiry` is exact, but `_opt_from_
+  row()` (the `classify_from_context()` adapter used by the `expiry-mcx-risk-alert` condition
+  resolver) populates it from `parse_tradingsymbol()`'s approximation. `_mcx_devolvement_future_
+  symbol` independently re-derives the option's REAL expiry from the instruments cache by its own
+  tradingsymbol every time, rather than reading either caller's `OptionPosition.expiry` field — so
+  a NATURALGAS January option (real expiry 2027-01-21, approximate 2027-01-29 — AFTER the real
+  January future's own 2027-01-25 expiry) still correctly resolves January, not February, from
+  either call path.
+- **Cold-cache fail-closed, with a prewarm to keep it rare.** `_mcx_devolvement_future_symbol`
+  fails closed (logs a WARNING, resolves no target) when the shared "instruments" cache has never
+  been populated in this process — a genuinely hedged leg could then be staged for close by
+  `_classify_mcx_group`. `_action_live_expiry_auto_close` (`actions_live.py`) now awaits
+  `derivatives._load_instruments_items()` before `scan_positions()`, warming the cache so this gap
+  exists only on a process that has never once served an instruments-cache read since restart; a
+  loud warning fires if the prewarm itself comes back empty.
+- **`_instrument_index`/`_mcx_futures_by_root_index`'s `id(items)` cache now checks identity.**
+  `id()` is unique only for an object's lifetime — a cache entry keyed on a bare `id(items)` can
+  silently serve a STALE index for an unrelated `items` list that CPython happens to allocate at
+  the same freed address (reproduced live via a cross-test-file failure during this fix's own test
+  development). Both caches now store `(items, index)` and only honour a hit when `entry[0] is
+  items`, closing a latent correctness risk on what is now a real-money netting path, not only a
+  test-isolation concern.
+- **Downstream propagation, confirmed via `row.underlying_ltp`.** `positions.py`'s `_compute_greeks`
+  sets `row.underlying_ltp` from `option_underlying_quote_key` once per distinct option symbol — the
+  SSOT every other surface (Greeks, IV, Snapshot Exp P&L, NavStrip P.expiry, Payoff overlay) reads
+  from the row itself (see "Payoff chart Exp P&L basis" above). The fix therefore propagates to all
+  of them automatically; no separate per-surface change was needed. `paper.py`/`background.py`'s
+  underlying-key builders (`_paper_register_underlying`/`_bg_build_underlying_keys`) get the same
+  fix for free, same call. **Operator-visible consequence**: GOLD, GOLDM and SILVER option Greeks,
+  IV calibration, `spot_anchor_contract` and Snapshot/Payoff spot anchors now move by the real
+  futures BASIS between the wrongly-assumed same-month contract and the real one (confirmed live:
+  about ₹2,100 between GOLD26DECFUT and GOLD27FEBFUT on 2026-11-28) — this is the fix taking effect,
+  not a regression.
+- **Known residual, NOT fixed here — `_commodity_spot_4b`'s walk-forward fallback
+  (`options_helpers.py`).** Reached only when `lookup_future_for_option`/`lookup_mcx_future_for_
+  expiry` both fail to resolve a price (e.g. a transient quote failure, or the option itself isn't
+  listed). It blindly constructs `futures_symbol_for_expiry(underlying, cursor)` — the SAME naive
+  same-month text the broken resolvers used to build — and quotes it directly. For GOLD/GOLDM/
+  SILVER/SILVERM that naive symbol is often a REAL, listed, tradeable contract (just the wrong
+  one), so this path can silently return a wrong-but-plausible price rather than failing cleanly.
+  Narrower after this fix (4a now succeeds far more often for these roots), but not eliminated.
+- **Known residual, NOT fixed here — the `/analytics` and `/strategy-analytics` routes' approximate-
+  expiry fallback (`options.py`).** Both normally pass the option's own real `leg.expiry`/
+  `option_symbol`, so `lookup_future_for_option` resolves correctly. The ONE narrow path where
+  `expiry_hint=parsed["expiry"]` (the approximation) reaches `lookup_mcx_future_for_expiry` as a
+  fallback is when `option_symbol`'s own lookup fails — in that case `lookup_mcx_future_for_expiry`
+  (itself correct when given a REAL expiry) could in principle be fed the unsafe approximate date
+  and roll a verified-monthly commodity like CRUDEOIL past its own real future. Pre-existing, not
+  introduced by this fix; flagged, not fixed.
+- **Frontend.** `resolveUnderlying.js`/`findNearestFuture` (`instruments.js`) deliberately resolve a
+  root to its FRONT-MONTH future for chart-anchor purposes (Snapshot/Payoff/NavStrip spot-line
+  consistency) — an existing, operator-confirmed decision distinct from this fix's per-OPTION
+  devolvement/pricing target, and left unchanged. No frontend code independently reconstructs a
+  `${root}${mon}FUT` resolution the way the backend's broken resolvers did — `decomposeSymbol.js`'s
+  `composeMonthToken` builds only a DISPLAY label, never a quote key. The one real, operator-visible
+  gap this fix surfaces for the frontend: before a GOLD/SILVER option's real settlement future is
+  even listed on MCX (e.g. a Dec option analysed while only the Dec future, not yet Feb, is listed),
+  the frontend's front-month chart anchor and the backend's real per-option pricing anchor can show
+  two different contracts. This is a known, pre-existing front-month-vs-real-underlying gap — an
+  operator decision to resolve, not a defect this fix introduces or closes.
+- Tests: `test_mcx_bimonthly_option_underlying_spot_key.py` (rewritten — the skip-list pinning tests
+  are gone, replaced with the real rule's behaviour, the GOLD Dec→Feb case, and the CRUDEOIL
+  approximate-expiry-hazard regression), `test_mcx_option_future_resolver_unification.py` (new — the
+  cross-resolver agreement invariant, parametrized over GOLD/GOLDM/SILVER/SILVERM/CRUDEOIL/
+  NATURALGAS, plus the NATURALGAS quote-key approximate-date regression),
+  `test_expiry_close_release_part_c.py` (`TestFuturesDevolvementParity`/`TestClassifyMcxGroupFutures
+  ContractIdentity` rewritten with real option+future fixtures and real cache mocking, plus new
+  cases: GOLD Dec rejects Dec/accepts Feb, GOLDM Dec accepts Jan, cross-root GOLD-vs-GOLDM rejection,
+  the farthest-listed-fallback-is-not-a-genuine-match guard, the live Nov→Dec devolvement replay,
+  and the NATURALGAS approximate-expiry-is-ignored regression through the full `_classify_mcx_group`
+  path), `test_options_spot.py` (two fixtures gained the option's own instrument row, required now
+  that MCX resolution needs an exact lookup), `test_expiry_logic.py` (the `actions_live.py` prewarm
+  call-order and empty-prewarm-warning tests). `backend/tests/conftest.py` gained a new global
+  autouse fixture, `_reset_mcx_instrument_indexes`, clearing both new/touched module-level caches
+  before and after every test (same precedent as the existing `preflight_instr:`/`quote_batch:`/
+  NSE-holiday-memo resets) — this is a test-isolation hygiene measure, not a substitute for the
+  `id(items)` identity-check fix above, which is the real correctness fix.
+- Invariant: an MCX option's real underlying/devolvement future is resolved by ONE shared function,
+  from real listed instrument data, never from an approximate symbol-derived date and never from a
+  hardcoded commodity-name list. All four resolvers — the async quote/pricing path, the sync quote-
+  key path, and the sync netting path (used by both `scan_positions()` and `classify_from_context()`)
+  — agree on the same answer for the same option, always.
 
 **Positions loss guard — `day_val` floor raised, rate leaves gated on drawdown-from-peak, co-firing
 leaves grouped, guard-alert `extra` masked (2026-11-06; commits `b4972fd0`, `f38db207`, `dc9969c7`)** —

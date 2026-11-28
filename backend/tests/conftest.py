@@ -197,6 +197,40 @@ def _reset_quote_batch_cache():
 
 
 @pytest.fixture(autouse=True)
+def _reset_mcx_instrument_indexes():
+    """`derivatives._instrument_index()` / `_mcx_futures_by_root_index()`
+    (2026-11-28, the MCX option→future resolver unification) cache by
+    `id(items)`, bounded to 2 entries each — the same convention as the
+    REAL, long-lived, TTL-backed instruments cache this is meant to sit
+    behind. `id()` is only unique for an object's LIFETIME: across many
+    short-lived `MagicMock`/`SimpleNamespace`-based fixture lists in a
+    single pytest process, CPython can and does reuse a freed list's
+    memory address for a brand-new one — confirmed live via a
+    reproduced cross-file failure (`test_mcx_bimonthly_option_
+    underlying_spot_key.py` run together with `test_expiry_close_
+    release_part_c.py`) where a later test's `items` fixture got a
+    STALE index built for an earlier, already-collected test's fixture
+    that happened to land at the same id.
+
+    Both cache functions now store `(items, index)` and only honour a
+    hit when `entry[0] is items` — a reused id degrades to a clean
+    rebuild instead of a silently wrong answer, which is the real
+    correctness fix (this resolver sits on the real-money MCX netting
+    path). That identity check does NOT make this reset redundant: a
+    test can still observe a slower rebuild (not a wrong answer) if the
+    bound-2 dict happens to hold an unrelated entry, and keeping this
+    reset matches the same hygiene precedent as the `preflight_instr:`/
+    `quote_batch:`/NSE-holiday-memo resets above. Reset before AND
+    after every test."""
+    from backend.api.algo import derivatives as deriv
+    deriv._INSTRUMENT_INDEX_BY_ID.clear()
+    deriv._MCX_FUT_BY_ROOT_INDEX_BY_ID.clear()
+    yield
+    deriv._INSTRUMENT_INDEX_BY_ID.clear()
+    deriv._MCX_FUT_BY_ROOT_INDEX_BY_ID.clear()
+
+
+@pytest.fixture(autouse=True)
 def _reset_close_time_for_exchange_cache():
     """`date_time_utils.close_time_for_exchange()`'s `_CLOSE_TIME_CACHE`
     (P3-4, 2026-11-27) is the same bug class as `_NSE_HOLIDAY_JSON_MEMO`

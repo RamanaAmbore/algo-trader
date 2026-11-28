@@ -17,6 +17,10 @@ import pytest
 from datetime import date
 from unittest.mock import MagicMock, patch, AsyncMock
 
+# Note: the id(items)-cache-collision hazard across short-lived fixture
+# lists is handled by the global autouse fixture
+# `_reset_mcx_instrument_indexes()` in `backend/tests/conftest.py`.
+
 
 # ---------------------------------------------------------------------------
 # Date helpers — keep tests resilient as today's date marches forward.
@@ -57,6 +61,22 @@ def _inst(tradingsymbol: str, underlying: str, expiry: str) -> MagicMock:
     inst.u = underlying
     inst.e = "MCX"
     inst.t = "FUT"
+    inst.x = expiry
+    return inst
+
+
+def _inst_opt(tradingsymbol: str, underlying: str, expiry: str) -> MagicMock:
+    """Build a minimal fake MCX OPTION instrument row. The 2026-11-28 fix
+    needs the option's OWN real expiry (an exact instrument-cache
+    lookup on its own tradingsymbol) to resolve its real devolvement
+    future — any fixture exercising `lookup_future_for_option`/
+    `option_underlying_quote_key` for an MCX option must include this
+    row, or resolution degrades to the naive same-month fallback."""
+    inst = MagicMock()
+    inst.s = tradingsymbol
+    inst.u = underlying
+    inst.e = "MCX"
+    inst.t = "CE"
     inst.x = expiry
     return inst
 
@@ -417,11 +437,14 @@ async def test_option_symbol_takes_priority_over_expiry_hint():
     match from option_symbol wins over the date-based expiry_hint lookup."""
     yy_a, mon_a, exp_a = _future_month(2)   # ~2 months out — A (priority)
     yy_b, mon_b, exp_b = _future_month(5)   # ~5 months out — B (hint)
+    _, _, opt_exp_a = _future_month(2, day=15)   # option's own real expiry
     sym_a  = f"CRUDEOIL{yy_a}{mon_a}FUT"
     sym_b  = f"CRUDEOIL{yy_b}{mon_b}FUT"
     inst_a = _inst(sym_a, "CRUDEOIL", exp_a)
     inst_b = _inst(sym_b, "CRUDEOIL", exp_b)
-    items = [inst_a, inst_b]
+    opt_symbol = f"CRUDEOIL{yy_a}{mon_a}5800CE"
+    opt_inst = _inst_opt(opt_symbol, "CRUDEOIL", opt_exp_a)
+    items = [inst_a, inst_b, opt_inst]
 
     ltp_map = {
         f"MCX:{sym_a}": 5750.0,
@@ -429,7 +452,6 @@ async def test_option_symbol_takes_priority_over_expiry_hint():
     }
 
     from backend.api.routes.options import _resolve_spot
-    opt_symbol = f"CRUDEOIL{yy_a}{mon_a}5800CE"
 
     with _patch_no_sim(), \
          _patch_instruments(items), \
@@ -471,11 +493,14 @@ async def test_option_symbol_priority_not_overridden_by_transient_4a_timeout():
     quote (ltp_map has it) must never be reached."""
     yy_a, mon_a, exp_a = _future_month(2)
     yy_b, mon_b, exp_b = _future_month(5)
+    _, _, opt_exp_a = _future_month(2, day=15)   # option's own real expiry
     sym_a  = f"CRUDEOIL{yy_a}{mon_a}FUT"
     sym_b  = f"CRUDEOIL{yy_b}{mon_b}FUT"
     inst_a = _inst(sym_a, "CRUDEOIL", exp_a)
     inst_b = _inst(sym_b, "CRUDEOIL", exp_b)
-    items = [inst_a, inst_b]
+    opt_symbol = f"CRUDEOIL{yy_a}{mon_a}5800CE"
+    opt_inst = _inst_opt(opt_symbol, "CRUDEOIL", opt_exp_a)
+    items = [inst_a, inst_b, opt_inst]
 
     ltp_map = {
         f"MCX:{sym_a}": 5750.0,
@@ -483,7 +508,6 @@ async def test_option_symbol_priority_not_overridden_by_transient_4a_timeout():
     }
 
     from backend.api.routes import options_helpers as oh
-    opt_symbol = f"CRUDEOIL{yy_a}{mon_a}5800CE"
 
     real_wait_for = asyncio.wait_for
     call_count = {"n": 0}

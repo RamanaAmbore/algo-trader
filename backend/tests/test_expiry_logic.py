@@ -1181,3 +1181,93 @@ class TestClosePositionsSkipsInFlightLegs:
 
         held_mock.assert_not_awaited()
         chase_mock.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-28 fix: `_action_live_expiry_auto_close` prewarms the shared
+# "instruments" cache before scanning, so `classify_prepared`'s own
+# sync, no-I/O `cache.peek_stale("instruments")` read (used to resolve
+# each MCX option's real devolvement future) does not fail closed on a
+# process that has never once warmed that cache since restart.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_expiry_auto_close_action_prewarms_instruments_cache_before_scan():
+    """`_load_instruments_items()` must be awaited BEFORE
+    `scan_positions()` runs — confirmed via call-order tracking, not
+    just "both were called"."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.api.algo.actions_live import _action_live_expiry_auto_close
+
+    agent = MagicMock()
+    agent.slug = "expiry-day-itm-auto-close"
+
+    call_order = []
+
+    async def _fake_load_items():
+        call_order.append("load_instruments_items")
+        return [MagicMock()]
+
+    def _fake_scan():
+        call_order.append("scan_positions")
+        return []
+
+    mock_engine = MagicMock()
+    mock_engine.scan_positions.side_effect = _fake_scan
+    mock_engine.state.closed = []
+    mock_engine.state.failed = []
+    mock_engine.state.total_slippage = 0.0
+
+    with patch("backend.api.algo.expiry.ExpiryEngine", return_value=mock_engine), \
+         patch(
+             "backend.api.algo.grammar_tokens.metric_is_expiry_preclose_alert_window."
+             "_expiry_preclose_exchanges",
+             return_value={"MCX", "NFO"},
+         ), \
+         patch("backend.api.algo.derivatives._load_instruments_items",
+               new=_fake_load_items):
+        await _action_live_expiry_auto_close(agent, {}, {})
+
+    assert call_order == ["load_instruments_items", "scan_positions"], (
+        f"expected the instruments cache to warm BEFORE the scan, got {call_order}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_expiry_auto_close_action_warns_when_prewarm_returns_empty():
+    """A prewarm that comes back empty (cache genuinely failed to warm)
+    must log a loud warning naming the agent — the operational signal
+    advisor flagged so a fail-closed netting pass is never silent."""
+    import logging
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.api.algo.actions_live import _action_live_expiry_auto_close
+
+    agent = MagicMock()
+    agent.slug = "expiry-day-itm-auto-close"
+
+    mock_engine = MagicMock()
+    mock_engine.scan_positions.return_value = []
+    mock_engine.state.closed = []
+    mock_engine.state.failed = []
+    mock_engine.state.total_slippage = 0.0
+
+    with patch("backend.api.algo.expiry.ExpiryEngine", return_value=mock_engine), \
+         patch(
+             "backend.api.algo.grammar_tokens.metric_is_expiry_preclose_alert_window."
+             "_expiry_preclose_exchanges",
+             return_value={"MCX", "NFO"},
+         ), \
+         patch("backend.api.algo.derivatives._load_instruments_items",
+               new=AsyncMock(return_value=[])), \
+         patch("backend.api.algo.actions_live.logger") as mock_logger:
+        await _action_live_expiry_auto_close(agent, {}, {})
+
+    warning_calls = [
+        str(c) for c in mock_logger.warning.call_args_list
+        if "instruments cache failed to warm" in str(c)
+    ]
+    assert warning_calls, (
+        f"expected a loud warning naming the prewarm failure, got "
+        f"{mock_logger.warning.call_args_list}"
+    )
+    assert any(agent.slug in c for c in warning_calls)

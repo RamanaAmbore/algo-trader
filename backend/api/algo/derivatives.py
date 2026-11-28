@@ -631,7 +631,28 @@ async def lookup_mcx_front_month_future(underlying: str) -> str | None:
 # index automatically. Walking the ~90k-row items list per call adds
 # measurable latency to multi-leg strategy requests; an O(1) Map cuts
 # the hot path to a single dict lookup.
-_INSTRUMENT_INDEX_BY_ID: dict[int, dict] = {}
+#
+# 2026-11-28 safety fix: each cache entry stores `(items, index)`, not
+# just `index`, and a hit is only honoured when `entry[0] is items` —
+# `id()` is unique only for an object's LIFETIME, not forever. A plain
+# `id(items) -> index` cache entry whose `items` list has since been
+# garbage-collected can be silently reused for a DIFFERENT, unrelated
+# `items` list that CPython happens to allocate at the same freed
+# address — and critically, a CACHE HIT never runs the bound-2
+# `.clear()` eviction below, so a stale entry sitting at a reused id
+# can persist indefinitely once revisited. Storing `items` in the
+# entry both detects the mismatch (so a stale hit degrades to a clean
+# rebuild, not a silently wrong answer) and keeps a live reference to
+# `items` for as long as the entry survives, which prevents ITS OWN
+# address from being freed and reused while still cached. Confirmed via
+# a reproduced test failure (`test_expiry_close_release_part_c.py` run
+# together with `test_mcx_bimonthly_option_underlying_spot_key.py`) —
+# see `backend/tests/conftest.py`'s `_reset_mcx_instrument_indexes`
+# fixture for the test-isolation half of this fix. This resolver now
+# sits on the real-money MCX netting path (`_classify_mcx_group` via
+# `expiry.py`), so a stale index there risks pairing a leg with the
+# wrong futures contract — this is not merely a test-suite concern.
+_INSTRUMENT_INDEX_BY_ID: dict[int, tuple] = {}
 
 
 def _instrument_index(items) -> dict:
@@ -640,16 +661,114 @@ def _instrument_index(items) -> dict:
     if not items:
         return {}
     key = id(items)
-    cached = _INSTRUMENT_INDEX_BY_ID.get(key)
-    if cached is not None:
-        return cached
+    entry = _INSTRUMENT_INDEX_BY_ID.get(key)
+    if entry is not None and entry[0] is items:
+        return entry[1]
     # Bound the cache so a transient cache rebuild doesn't leak
     # ever-growing dicts. Two entries is enough — current + previous.
     if len(_INSTRUMENT_INDEX_BY_ID) >= 2:
         _INSTRUMENT_INDEX_BY_ID.clear()
     index = {(inst.s or "").upper(): inst for inst in items}
-    _INSTRUMENT_INDEX_BY_ID[key] = index
+    _INSTRUMENT_INDEX_BY_ID[key] = (items, index)
     return index
+
+
+# Per-root sorted-by-expiry MCX FUT list, keyed by id(items) — same
+# bounded-cache convention as `_INSTRUMENT_INDEX_BY_ID` above,
+# INCLUDING its identity-check fix (see that cache's own comment). Lets
+# `resolve_mcx_option_underlying_future()` answer "earliest future for
+# this root with expiry >= X" in O(futures-for-this-root) instead of a
+# full scan of the entire (tens-of-thousands-row) cross-exchange
+# instruments cache on every call — this REPLACES the old
+# `_MCX_VERIFIED_MONTHLY_FUTURES` hardcoded-name skip-list (removed
+# 2026-11-28): the per-root index makes every MCX commodity cheap to
+# resolve, not just three verified-by-hand names, so there is no longer
+# a perf reason to special-case any commodity.
+_MCX_FUT_BY_ROOT_INDEX_BY_ID: dict[int, tuple] = {}
+
+
+def _mcx_futures_by_root_index(items) -> dict:
+    """Lazy-build `{root_upper: [Instrument, ...]}` for every MCX FUT
+    instrument with a non-empty expiry, each per-root list sorted
+    ascending by expiry (ISO date strings sort correctly). Returns an
+    empty dict when items is falsy."""
+    if not items:
+        return {}
+    key = id(items)
+    entry = _MCX_FUT_BY_ROOT_INDEX_BY_ID.get(key)
+    if entry is not None and entry[0] is items:
+        return entry[1]
+    if len(_MCX_FUT_BY_ROOT_INDEX_BY_ID) >= 2:
+        _MCX_FUT_BY_ROOT_INDEX_BY_ID.clear()
+    index: dict[str, list] = {}
+    for inst in items:
+        if inst.e == "MCX" and inst.t == "FUT" and inst.x:
+            index.setdefault((inst.u or "").upper(), []).append(inst)
+    for lst in index.values():
+        lst.sort(key=lambda i: i.x or "")
+    _MCX_FUT_BY_ROOT_INDEX_BY_ID[key] = (items, index)
+    return index
+
+
+def resolve_mcx_option_underlying_future(root: str, option_expiry, items) -> "object | None":
+    """THE one shared rule for every MCX commodity option: the real
+    underlying future it would settle/devolve into at expiry is the
+    EARLIEST listed future for the same root whose OWN expiry is ON OR
+    AFTER the option's own expiry. Falls back to the farthest-out
+    listed future when none qualify (symmetric with the pre-existing
+    `lookup_mcx_future_for_expiry()` convention — a caller that needs to
+    distinguish "genuine match" from "best-effort guess" should compare
+    the returned instrument's own `.x` against `option_expiry` itself).
+
+    Confirmed against a live Kite instruments-cache sweep (2026-11-28,
+    17,260 real MCX option contracts across every listed root): this
+    rule degrades to "same month" with ZERO exceptions for every
+    monthly-cycle commodity (CRUDEOIL, CRUDEOILM, NATURALGAS, NATGASMINI,
+    COPPER, ZINC, MCXBULLDEX) — their future's own expiry is always >=
+    its same-month option's. It differs ONLY for GOLD/GOLDM/SILVER/
+    SILVERM, whose futures trade on a wider-than-monthly cycle (e.g.
+    GOLD: Dec/Feb/Apr/Jun/Aug/Oct only). No commodity name is
+    special-cased here — the branch a given root takes is a pure
+    function of its own real, live instrument data, never a hardcoded
+    list. Independently corroborated via real put-call parity on live
+    GOLD and SILVER Dec-expiry quotes (implied forward landed on the
+    Feb/Mar future's own LTP, not the Dec future's) and via the real
+    GOLD November-2026 devolvement this fix was built to match (Nov
+    option settled into the December future, exactly as this rule
+    predicts). See the 2026-11-28 CLAUDE.md entry for the full writeup.
+
+    `option_expiry` must be the option's OWN REAL expiry — a `date`
+    object or an ISO `'YYYY-MM-DD'` string sourced from the
+    instruments cache or a position's own broker-confirmed expiry
+    field. NEVER feed this function `parse_tradingsymbol()`'s
+    approximate "last Friday of the month" guess for a monthly MCX
+    option (which has no day-of-month in its own symbol text) — that
+    approximation can land AFTER a verified-monthly commodity's own
+    real future expiry (confirmed live: CRUDEOIL's Dec 2026 approximate
+    expiry is 2026-12-25, but the real Dec future expires 2026-12-18,
+    so applying this rule to the approximation alone would wrongly roll
+    CRUDEOIL to the January future). Every caller in this codebase
+    resolves the option's real expiry first (an exact instrument-cache
+    lookup by the option's own tradingsymbol) and only calls this
+    function once that lookup succeeds.
+
+    Pure, no I/O: a plain data transform over the already-loaded
+    `items` list. Returns None when `items`/`root`/`option_expiry` is
+    falsy, or no MCX future is listed for `root` at all.
+    """
+    if not items or not root or option_expiry is None:
+        return None
+    if isinstance(option_expiry, str):
+        expiry_iso = option_expiry[:10]
+    else:
+        expiry_iso = option_expiry.isoformat()
+    candidates = _mcx_futures_by_root_index(items).get(root.upper())
+    if not candidates:
+        return None
+    for inst in candidates:   # already sorted ascending by expiry
+        if (inst.x or "") >= expiry_iso:
+            return inst
+    return candidates[-1]
 
 
 def _next_nse_future(items, root: str, today_iso: str) -> str | None:
@@ -772,27 +891,61 @@ async def _matched_or_roll(
     return await _roll_past_month(root, items, inst_expiry, today_iso)
 
 
-async def _resolve_monthly_option_future(m_monthly) -> str | None:
+async def _resolve_monthly_option_future(sym: str, m_monthly) -> str | None:
     """Resolve the matching future for a MONTHLY option symbol.
 
-    Pass 1: exact symbol match via O(1) index (covers NSE/NFO).
+    MCX commodities (2026-11-28 fix): route through the shared
+    `resolve_mcx_option_underlying_future()` rule — the EARLIEST listed
+    future for the same root whose own expiry is on/after the OPTION's
+    OWN REAL expiry. The real expiry is read from an exact instrument-
+    cache lookup on `sym` itself (the full option symbol, including
+    strike + CE/PE) — never approximated from the bare month token, and
+    never the naive `{root}{yy}{mon}FUT` same-month guess the old code
+    used unconditionally. Returns None when the option itself isn't
+    (yet, or no longer) listed — this function's existing documented
+    contract already permits None on any cache-miss shape, and guessing
+    a same-month match here is exactly the bug this fix closes (a GOLD
+    Dec option's naive same-month future, GOLD26DECFUT, is real and
+    listed, but WRONG — its real settlement partner is the February
+    future; see the 2026-11-28 CLAUDE.md entry).
+
+    NSE/NFO (unchanged): same-month lookup —
+    Pass 1: exact symbol match via O(1) index.
     Pass 2: prefix match with FUT suffix (covers MCX day-suffix variants,
-            e.g. CRUDEOIL26JUL19FUT where the bare form is CRUDEOIL26JULFUT).
+            e.g. CRUDEOIL26JUL19FUT where the bare form is CRUDEOIL26JULFUT —
+            this pass is now unreachable for MCX, which routes through the
+            branch above, but is left in place for any non-MCX root whose
+            month-token symbol carries an unexpected suffix).
+    Every NSE/NFO monthly future's own expiry is already >= its
+    same-month option's by construction, so there is nothing to fix on
+    this branch.
+
     Returns None on cache miss (future not listed yet).
     """
     root, yy, mon, _strike, _opt = m_monthly.groups()
-    fut_sym = f"{root}{yy}{mon}FUT"
     items = await _load_instruments_items()
     if not items:
         return None
     today = _ist_today_iso()
+
+    if is_mcx_underlying(root):
+        exact_opt = _instrument_index(items).get(sym)
+        if exact_opt is None or not exact_opt.x:
+            return None
+        real_root = exact_opt.u or root
+        target = resolve_mcx_option_underlying_future(real_root, exact_opt.x, items)
+        if target is None:
+            return None
+        return await _matched_or_roll(target, real_root, items, today)
+
+    fut_sym = f"{root}{yy}{mon}FUT"
     fut_sym_upper = fut_sym.upper()
-    prefix = f"{root}{yy}{mon}".upper()  # e.g. CRUDEOIL26JUL
-    # Pass 1: exact match (covers NSE/NFO) — O(1) via instrument index.
+    prefix = f"{root}{yy}{mon}".upper()  # e.g. NIFTY25APR
+    # Pass 1: exact match — O(1) via instrument index.
     exact = _instrument_index(items).get(fut_sym_upper)
     if exact is not None:
         return await _matched_or_roll(exact, root, items, today)
-    # Pass 2: prefix match ending in FUT (covers MCX day-suffix).
+    # Pass 2: prefix match ending in FUT (day-suffix variants).
     # When multiple matches exist (rare) we take the FIRST in cache order,
     # which is the contract listed closest to the canonical month.
     for inst in items:
@@ -838,7 +991,7 @@ async def lookup_future_for_option(option_symbol: str) -> str | None:
     sym = option_symbol.upper().strip()
     m_monthly = _OPT_MONTHLY.match(sym)
     if m_monthly:
-        return await _resolve_monthly_option_future(m_monthly)
+        return await _resolve_monthly_option_future(sym, m_monthly)
     m_weekly = _OPT_WEEKLY.match(sym)
     if m_weekly:
         return await _resolve_weekly_option_future(sym, m_weekly)
@@ -980,7 +1133,7 @@ def option_underlying_quote_key(symbol: str) -> str | None:
         expiry = parsed.get("expiry")
         if not expiry:
             return None
-        return f"MCX:{_mcx_nearest_future_symbol(name, expiry)}"
+        return f"MCX:{_mcx_nearest_future_symbol(name, expiry, option_symbol=symbol)}"
     return underlying_ltp_key(name)
 
 
@@ -998,72 +1151,65 @@ def futures_symbol_for_expiry(underlying: str, expiry: date) -> str:
     return f"{(underlying or '').upper()}{yy:02d}{mon}FUT"
 
 
-# Roots confirmed (live Kite instruments dump, 2026-11-21) to list a real
-# future every calendar month for the foreseeable near term — the full
-# cache scan below is a guaranteed no-op for them. This is deliberately a
-# SKIP-LIST of verified-safe roots, not an allowlist of "needs the scan":
-# every root NOT in this set still runs the full scan below, which is the
-# correct, if slower, answer for all of them. GOLD/SILVER (bi-monthly —
-# the bug this function exists to fix) and every other MCX root (base
-# metals, agri, GOLDM/GOLDGUINEA/...) were deliberately left off rather
-# than guessed at — an unverified root just costs one extra scan, while a
-# wrongly-added one would silently resurrect the "underlying_ltp stays 0"
-# bug. Re-verify against a fresh instruments dump before adding to this
-# set.
-_MCX_VERIFIED_MONTHLY_FUTURES = frozenset({"CRUDEOIL", "CRUDEOILM", "NATURALGAS"})
-
-
-def _mcx_nearest_future_symbol(underlying: str, expiry: date) -> str:
+def _mcx_nearest_future_symbol(underlying: str, expiry: date,
+                               option_symbol: "str | None" = None) -> str:
     """Resolve the real MCX future tradingsymbol to quote as the spot
     proxy for an option expiring on `expiry`.
 
     `futures_symbol_for_expiry()` assumes every month has a listed
     future (true for CRUDEOIL/NATURALGAS). GOLD and SILVER trade on a
-    bi-monthly cycle (e.g. Dec/Feb/Apr/Jun/Aug/Oct) — a November GOLD
-    option has no "GOLD26NOVFUT" to quote at all, so the naive
-    same-month symbol 404s and the underlying spot silently stays 0
-    (confirmed live: `quote(['MCX:GOLD26NOVFUT'])` → `{}`).
+    wider-than-monthly cycle (e.g. Dec/Feb/Apr/Jun/Aug/Oct) — a
+    November GOLD option has no "GOLD26NOVFUT" to quote at all, so the
+    naive same-month symbol 404s and the underlying spot silently stays
+    0 (confirmed live: `quote(['MCX:GOLD26NOVFUT'])` → `{}`).
 
-    Falls back, via a sync peek of the already-warm instruments cache
-    (no network call), to the first real listed future expiring on or
-    after the option's own expiry — the same "nearest contract" rule
-    `lookup_mcx_future_for_expiry()` already uses on the async spot-
-    resolution path in options_helpers.py. Returns the naive same-month
-    symbol unchanged when the cache is cold or that exact symbol is
-    actually listed — a no-op for every commodity that trades monthly.
+    2026-11-28 fix: the ORIGINAL bimonthly fix (2026-11-20) still used
+    this function's own `expiry` parameter — `parse_tradingsymbol()`'s
+    approximate "last Friday of the month" guess for a monthly MCX
+    option — to decide whether to roll past the naive same-month
+    symbol, with an early-return the instant the naive symbol was found
+    listed at all. That early-return was itself the bug: GOLD's Dec
+    future IS listed (real expiry 2026-12-04), but a DECEMBER *option*
+    expires 2026-12-31 — AFTER its own same-month future already
+    settled — so the naive "GOLD26DECFUT" match was real but WRONG; the
+    option's true settlement partner is the February future. Fixed by
+    requiring `option_symbol` (the full, un-approximated tradingsymbol)
+    so the option's OWN REAL expiry can be read via an exact
+    instrument-cache lookup, then delegating to the shared
+    `resolve_mcx_option_underlying_future()` rule. The approximate
+    `expiry` parameter is used ONLY to build the naive fallback symbol
+    when an exact lookup isn't possible (no `option_symbol` given, or
+    the option itself isn't — yet, or no longer — listed) — it is
+    NEVER fed into the earliest-future-on-or-after rule itself, because
+    that approximation can land AFTER a verified-monthly commodity's
+    own real future expiry (confirmed live: CRUDEOIL's Dec 2026
+    approximate expiry is 2026-12-25, but the real Dec future expires
+    2026-12-18 — applying the rule to the approximation alone would
+    wrongly roll CRUDEOIL to the January future). See the 2026-11-28
+    CLAUDE.md entry for the full writeup.
 
-    Performance: this is called once per MCX option row on every
-    positions poll. For a root in `_MCX_VERIFIED_MONTHLY_FUTURES`, the
-    scan below is ALWAYS a no-op (the naive symbol is always listed), so
-    it returns immediately, before ever peeking the instruments cache —
-    skipping a walk of the full ~156K-row cross-exchange instruments
-    dump that would otherwise run on every call, for every MCX option,
-    even for commodities that never needed the bi-monthly fallback.
+    Sync peek of the already-warm instruments cache (no network call).
+    Performance: `_instrument_index()` (exact-symbol lookup) and
+    `_mcx_futures_by_root_index()` (per-root sorted-futures lookup,
+    inside `resolve_mcx_option_underlying_future`) are both O(1)-ish
+    bounded caches keyed on `id(items)`, so this never scans the full
+    instruments list — correct and cheap for every MCX commodity, not
+    only a hand-verified subset (the old `_MCX_VERIFIED_MONTHLY_FUTURES`
+    skip-list this replaced).
     """
     naive = futures_symbol_for_expiry(underlying, expiry)
-    if (underlying or "").upper() in _MCX_VERIFIED_MONTHLY_FUTURES:
+    if not option_symbol:
         return naive
     from backend.api import cache as _cache
     cached = _cache.peek_stale("instruments")
     if cached is None:
         return naive
-    target_u = (underlying or "").upper()
-    candidates = [
-        inst for inst in cached.items
-        if inst.e == "MCX" and inst.t == "FUT"
-        and (inst.u or "").upper() == target_u
-        and inst.x
-    ]
-    if not candidates or any(c.s.upper() == naive.upper() for c in candidates):
+    items = cached.items
+    exact_opt = _instrument_index(items).get(option_symbol.upper())
+    if exact_opt is None or not exact_opt.x:
         return naive
-    expiry_iso = expiry.isoformat()
-    candidates.sort(key=lambda c: c.x or "")
-    for c in candidates:
-        if c.x and c.x >= expiry_iso:
-            return c.s
-    # Nothing listed expires on/after the option's own expiry — fall
-    # back to the farthest-out contract rather than a dead symbol.
-    return candidates[-1].s
+    resolved = resolve_mcx_option_underlying_future(underlying, exact_opt.x, items)
+    return resolved.s if resolved is not None else naive
 
 
 def _close_time_for_row(row: dict, expiry: date) -> tuple[int, int]:

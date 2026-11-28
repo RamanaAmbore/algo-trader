@@ -114,62 +114,113 @@ def _coerce_expiry_date(value) -> "date | None":
     return None
 
 
-# ── Futures-partner contract identity (2026-11-23 fix, Part C) ────────────
+# ── Futures-partner contract identity (2026-11-23 fix, Part C; rebased
+#    2026-11-28 onto the real "earliest-future-on-or-after" rule) ─────────
 #
 # `_classify_mcx_group` used to accept ANY held future on the same
 # underlying as a netting partner, "even if the future itself expires on
 # a different date" (the prior design, now reversed — an MCX option
-# devolves at settlement into a future of its OWN specific contract
-# month; a pre-existing position in a DIFFERENT month is a genuinely
-# separate contract on the exchange's books and does not automatically
-# offset the devolved position). These two helpers resolve that specific
-# target purely from symbol TEXT, deliberately NOT via
-# `derivatives.lookup_future_for_option()`: that function is async and
-# reads the DB-backed instruments cache, and this module's netting path
-# (`classify_prepared`) must stay synchronous, no-I/O — it is the SSOT
-# shared with the `expiry-mcx-risk-alert` condition resolver, which runs
-# on the main event loop and must never block on a cache/DB read (see
-# `classify_prepared`'s own docstring). A parity test
-# (`test_expiry_logic.py`) confirms this pure mirror agrees with the real
-# async resolver for both a plain monthly symbol and an MCX day-suffix
-# variant.
+# devolves at settlement into a SPECIFIC future contract; a pre-existing
+# position in an unrelated contract is a genuinely separate position on
+# the exchange's books and does not automatically offset the devolved
+# position).
 #
-# Fails CLOSED: an unparseable option symbol (e.g. a weekly NSE-index
-# format, which never reaches this MCX-only path in practice) resolves
-# no target at all, so the option gets NO futures partner rather than
-# silently accepting an unrelated contract.
+# 2026-11-28 fix: the ORIGINAL Part C design assumed that specific
+# contract was always the SAME-MONTH future, built purely from symbol
+# text (`{root}{yy}{mon}FUT`). Confirmed WRONG for GOLD/GOLDM/SILVER/
+# SILVERM, whose futures trade on a wider-than-monthly cycle — a
+# December GOLD option devolves into the FEBRUARY future (the Dec
+# future's own expiry, 2026-12-04, is BEFORE the option's own expiry,
+# 2026-12-31), not the December future. The real rule — confirmed via a
+# live instruments-cache sweep and real put-call parity, see the
+# 2026-11-28 CLAUDE.md entry — is the EARLIEST listed future whose own
+# expiry is on/after the option's own expiry. This now delegates to the
+# SAME shared `derivatives.resolve_mcx_option_underlying_future()` rule
+# every other option→future resolver in this codebase uses, rather than
+# a second, independently-reimplemented same-month heuristic.
+#
+# Still pure, no-I/O (`cache.peek_stale()` reads the already-warm
+# in-process instrument cache — it never fetches or blocks), because this
+# module's netting path (`classify_prepared`) must stay synchronous — it
+# is the SSOT shared with the `expiry-mcx-risk-alert` condition resolver,
+# which runs on the main event loop and must never block on a cache/DB
+# read (see `classify_prepared`'s own docstring).
+#
+# Deliberately does NOT trust `OptionPosition.expiry` (the dataclass
+# field some callers populate) — `scan_positions()`'s own broker-sourced
+# value is exact, but `classify_from_context()`'s `_opt_from_row()` path
+# populates it from `parse_tradingsymbol()`'s APPROXIMATE "last Friday of
+# the month" guess (monthly MCX option symbols carry no day-of-month).
+# Feeding that approximation into the earliest-future rule would wrongly
+# roll even a verified-monthly commodity like CRUDEOIL past its own real
+# future (confirmed: CRUDEOIL's Dec 2026 approximate expiry, 2026-12-25,
+# is AFTER the real Dec future's own 2026-12-18 expiry). Both callers'
+# positions therefore get an identical, independently re-derived REAL
+# expiry here, via an exact instrument-cache lookup on the option's own
+# tradingsymbol — on the option's own actual expiry day (the only day
+# either caller ever classifies it), Kite's instrument master still
+# lists it, so this lookup is expected to succeed in practice.
+#
+# Fails CLOSED: an unparseable option symbol, a cold/unwarmed instrument
+# cache, an option no longer listed, or a resolved future that turns out
+# to be only a "farthest available, nothing really qualified" guess (see
+# `resolve_mcx_option_underlying_future`'s own fallback) all resolve NO
+# target — so the option gets NO futures partner rather than silently
+# accepting an unrelated or merely-guessed-at contract.
 
 def _mcx_devolvement_future_symbol(option_symbol: str) -> "str | None":
-    """Pure, no-I/O: the exact `{root}{yy}{mon}FUT` tradingsymbol a
-    monthly MCX option would devolve into at settlement — e.g.
-    CRUDEOIL25JUN5800CE → CRUDEOIL25JUNFUT. Mirrors
-    `derivatives._resolve_monthly_option_future`'s own `fut_sym`
-    construction, reusing the SAME compiled regex so the two can never
-    drift apart on which symbols count as "monthly"."""
+    """Pure, no-I/O (cache.peek_stale never fetches/blocks): the real
+    tradingsymbol a monthly MCX option would devolve into at
+    settlement — e.g. CRUDEOIL25JUN5800CE → CRUDEOIL25JUNFUT,
+    GOLD26DEC125000CE → GOLD27FEBFUT. See the module comment above."""
     sym = (option_symbol or "").upper().strip()
     m = _OPT_MONTHLY.match(sym)
     if not m:
         return None
-    root, yy, mon, _strike, _opt = m.groups()
-    return f"{root}{yy}{mon}FUT"
+    from backend.api import cache as _cache
+    cached = _cache.peek_stale("instruments")
+    if cached is None:
+        logger.warning(
+            "_mcx_devolvement_future_symbol: instruments cache not yet "
+            "warm in this process — cannot resolve %s's real devolvement "
+            "future; treating as unresolved (no netting partner accepted)",
+            sym,
+        )
+        return None
+    items = cached.items
+    from backend.api.algo.derivatives import (
+        _instrument_index, resolve_mcx_option_underlying_future,
+    )
+    exact_opt = _instrument_index(items).get(sym)
+    if exact_opt is None or not exact_opt.x:
+        return None
+    root = exact_opt.u or m.group(1)
+    target = resolve_mcx_option_underlying_future(root, exact_opt.x, items)
+    if target is None:
+        return None
+    # `resolve_mcx_option_underlying_future` falls back to the farthest
+    # listed future when NOTHING actually qualifies (a quoting-only
+    # convenience — "best we can do" rather than a known-wrong None).
+    # For devolvement-matching that fallback is NOT a genuine answer —
+    # only accept a future whose own expiry really is >= the option's.
+    if (target.x or "") < exact_opt.x:
+        return None
+    return target.s
 
 
 def _future_matches_option_devolvement(option_symbol: str, future_symbol: str) -> bool:
     """True when `future_symbol` is the SPECIFIC contract
-    `option_symbol` would devolve into — same root AND same contract
-    month, allowing the MCX day-suffix variant some futures carry
-    (e.g. CRUDEOIL26JUL19FUT for the CRUDEOIL26JULFUT month token —
-    mirrors `_resolve_monthly_option_future`'s own Pass-2 prefix match).
-    A future on the SAME underlying but a DIFFERENT month must never be
-    accepted as a netting partner."""
+    `option_symbol` would actually devolve into at settlement — the
+    real listed future resolved by `_mcx_devolvement_future_symbol()`
+    (which already handles any MCX day-suffix variant, since it reads
+    the future's OWN listed tradingsymbol rather than reconstructing
+    one from text). A future on the same underlying but a DIFFERENT
+    contract — including, for GOLD/GOLDM/SILVER/SILVERM, a same-month
+    one — must never be accepted as a netting partner."""
     target = _mcx_devolvement_future_symbol(option_symbol)
     if target is None:
         return False
-    fut = (future_symbol or "").upper().strip()
-    if fut == target:
-        return True
-    prefix = target[:-3]  # strip the trailing "FUT"
-    return fut.startswith(prefix) and fut.endswith("FUT")
+    return (future_symbol or "").upper().strip() == target
 
 
 @dataclass

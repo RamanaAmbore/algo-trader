@@ -68,6 +68,12 @@ def _reset_alert_dedup_sets():
     exp._CANCEL_FAILED_ALERTED.clear()
 
 
+#   Note: the `id(items)`-cache-collision hazard this fixture class used
+#   to guard against is now handled by a GLOBAL autouse fixture,
+#   `_reset_mcx_instrument_indexes()` in `backend/tests/conftest.py` —
+#   see that fixture's docstring for the full rationale.
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # chase_tiers.py — shared pure tier table
 # ═══════════════════════════════════════════════════════════════════════
@@ -210,6 +216,18 @@ class TestResolveHoldAutoReleaseAt:
 
 # ═══════════════════════════════════════════════════════════════════════
 # expiry.py — futures-partner contract identity (parity + rejection)
+#
+# 2026-11-28 rebase: `_mcx_devolvement_future_symbol` now resolves the
+# option's REAL expiry via an exact instrument-cache lookup on its own
+# tradingsymbol (never the approximate same-month guess), then delegates
+# to the shared `resolve_mcx_option_underlying_future()` rule — the
+# EARLIEST listed future whose own expiry is on/after the option's own.
+# Every fixture below must therefore include the OPTION's own instrument
+# row (not just candidate futures), and `backend.api.cache.peek_stale`
+# must be mocked (the sync, no-I/O read this module's own netting path
+# uses) — a bare symbol-text call with no cache mock now correctly
+# resolves nothing (cache cold), matching the fail-closed contract this
+# module's own docstring commits to.
 # ═══════════════════════════════════════════════════════════════════════
 
 def _future_month(months_out: int, day: int = 18):
@@ -236,43 +254,208 @@ def _fake_inst(tradingsymbol: str, underlying: str, expiry: str) -> MagicMock:
     return inst
 
 
+def _fake_opt_inst(tradingsymbol: str, underlying: str, expiry: str) -> MagicMock:
+    """The OPTION's own instrument row — required so
+    `_mcx_devolvement_future_symbol` can read its REAL expiry (never
+    the approximate same-month guess) via an exact symbol lookup."""
+    inst = MagicMock()
+    inst.s = tradingsymbol
+    inst.u = underlying
+    inst.e = "MCX"
+    inst.t = "CE"
+    inst.x = expiry
+    return inst
+
+
 def _fake_instruments_resp(items: list) -> MagicMock:
     resp = MagicMock()
     resp.items = items
     return resp
 
 
+def _patch_mcx_cache(items: list):
+    """Patch the sync, no-I/O `cache.peek_stale("instruments")` read
+    `_mcx_devolvement_future_symbol` uses, with the given fake items."""
+    return patch("backend.api.cache.peek_stale",
+                 return_value=_fake_instruments_resp(items))
+
+
 class TestFuturesDevolvementParity:
     def test_pure_helper_resolves_plain_monthly_symbol(self):
+        """CRUDEOIL — a verified-monthly commodity: the option's real
+        expiry (15th) is before its same-month future's real expiry
+        (18th), so the real target is the SAME month, same as the old
+        naive same-month construction."""
         from backend.api.algo.expiry import _mcx_devolvement_future_symbol
-        assert _mcx_devolvement_future_symbol("CRUDEOIL25JUN5800CE") == "CRUDEOIL25JUNFUT"
+
+        yy, mon, fut_x = _future_month(1)
+        opt_sym = f"CRUDEOIL{yy}{mon}5800CE"
+        _, _, opt_x = _future_month(1, day=15)
+        items = [
+            _fake_inst(f"CRUDEOIL{yy}{mon}FUT", "CRUDEOIL", fut_x),
+            _fake_opt_inst(opt_sym, "CRUDEOIL", opt_x),
+        ]
+        with _patch_mcx_cache(items):
+            assert _mcx_devolvement_future_symbol(opt_sym) == f"CRUDEOIL{yy}{mon}FUT"
 
     def test_pure_helper_returns_none_for_unparseable_symbol(self):
+        """Rejected by the regex gate before ever touching the cache —
+        no mock needed, matching the pre-fix behaviour exactly."""
         from backend.api.algo.expiry import _mcx_devolvement_future_symbol
         assert _mcx_devolvement_future_symbol("BOGUS") is None
         assert _mcx_devolvement_future_symbol("") is None
         assert _mcx_devolvement_future_symbol(None) is None
 
+    def test_pure_helper_returns_none_on_cold_cache(self):
+        """Fails closed, never guesses from the approximate expiry,
+        when the shared instruments cache has never been warmed."""
+        from backend.api.algo.expiry import _mcx_devolvement_future_symbol
+        with patch("backend.api.cache.peek_stale", return_value=None):
+            assert _mcx_devolvement_future_symbol("CRUDEOIL25JUN5800CE") is None
+
     def test_future_matches_option_devolvement_exact(self):
         from backend.api.algo.expiry import _future_matches_option_devolvement
-        assert _future_matches_option_devolvement("CRUDEOIL25JUN5800CE", "CRUDEOIL25JUNFUT")
+
+        yy, mon, fut_x = _future_month(1)
+        opt_sym = f"CRUDEOIL{yy}{mon}5800CE"
+        _, _, opt_x = _future_month(1, day=15)
+        fut_sym = f"CRUDEOIL{yy}{mon}FUT"
+        items = [
+            _fake_inst(fut_sym, "CRUDEOIL", fut_x),
+            _fake_opt_inst(opt_sym, "CRUDEOIL", opt_x),
+        ]
+        with _patch_mcx_cache(items):
+            assert _future_matches_option_devolvement(opt_sym, fut_sym)
 
     def test_future_matches_option_devolvement_day_suffix(self):
+        """The future is listed with a day-suffix variant
+        (e.g. CRUDEOIL26JUL19FUT) — the resolved target IS that exact
+        listed symbol (read from real instrument data, not
+        reconstructed text), so an exact-string compare against it
+        still matches."""
         from backend.api.algo.expiry import _future_matches_option_devolvement
-        assert _future_matches_option_devolvement("CRUDEOIL25JUN5800CE", "CRUDEOIL25JUN19FUT")
+
+        yy, mon, fut_x = _future_month(1, day=19)
+        day_suffix_sym = f"CRUDEOIL{yy}{mon}19FUT"
+        opt_sym = f"CRUDEOIL{yy}{mon}5800CE"
+        _, _, opt_x = _future_month(1, day=15)
+        items = [
+            _fake_inst(day_suffix_sym, "CRUDEOIL", fut_x),
+            _fake_opt_inst(opt_sym, "CRUDEOIL", opt_x),
+        ]
+        with _patch_mcx_cache(items):
+            assert _future_matches_option_devolvement(opt_sym, day_suffix_sym)
 
     def test_future_matches_option_devolvement_rejects_different_month(self):
-        """The exact bug this fix closes: a future on the SAME
-        underlying but a DIFFERENT contract month must never match."""
+        """The real invariant this fix closes: ONLY the genuinely
+        correctly-resolved target matches — a future on the SAME
+        underlying but a DIFFERENT (wrong) contract must never match,
+        even when it's also really listed. The correct JUN future is
+        present (so the resolver has a real match to make), and JUL/AUG
+        futures — also really listed — must both be rejected."""
         from backend.api.algo.expiry import _future_matches_option_devolvement
-        assert not _future_matches_option_devolvement("CRUDEOIL25JUN5800CE", "CRUDEOIL25JULFUT")
-        assert not _future_matches_option_devolvement("CRUDEOIL25JUN5800CE", "CRUDEOIL25AUGFUT")
+
+        yy_jun, mon_jun, x_jun = _future_month(1)
+        yy_jul, mon_jul, x_jul = _future_month(2)
+        yy_aug, mon_aug, x_aug = _future_month(3)
+        opt_sym = f"CRUDEOIL{yy_jun}{mon_jun}5800CE"
+        _, _, opt_x = _future_month(1, day=15)
+        items = [
+            _fake_inst(f"CRUDEOIL{yy_jun}{mon_jun}FUT", "CRUDEOIL", x_jun),
+            _fake_inst(f"CRUDEOIL{yy_jul}{mon_jul}FUT", "CRUDEOIL", x_jul),
+            _fake_inst(f"CRUDEOIL{yy_aug}{mon_aug}FUT", "CRUDEOIL", x_aug),
+            _fake_opt_inst(opt_sym, "CRUDEOIL", opt_x),
+        ]
+        with _patch_mcx_cache(items):
+            assert not _future_matches_option_devolvement(
+                opt_sym, f"CRUDEOIL{yy_jul}{mon_jul}FUT")
+            assert not _future_matches_option_devolvement(
+                opt_sym, f"CRUDEOIL{yy_aug}{mon_aug}FUT")
+            assert _future_matches_option_devolvement(
+                opt_sym, f"CRUDEOIL{yy_jun}{mon_jun}FUT")
 
     def test_future_matches_option_devolvement_rejects_unparseable_option(self):
         """Fails closed — an option that doesn't parse resolves NO
         target, so it never accepts ANY future as a match."""
         from backend.api.algo.expiry import _future_matches_option_devolvement
         assert not _future_matches_option_devolvement("BOGUS", "CRUDEOIL25JUNFUT")
+
+    def test_gold_december_option_rejects_december_future_accepts_february(self):
+        """The real live bug (2026-11-28): GOLD's own December future
+        (real expiry, 4th) settles BEFORE a December OPTION's own real
+        expiry (31st) — the option's true devolvement partner is the
+        February future (5th >= 31st), confirmed via live put-call
+        parity on real GOLD quotes (see derivatives.py's
+        `resolve_mcx_option_underlying_future` docstring). The December
+        future, despite being real and listed, must be rejected."""
+        from backend.api.algo.expiry import _future_matches_option_devolvement
+
+        opt_sym = "GOLD26DEC125000CE"
+        items = [
+            _fake_inst("GOLD26DECFUT", "GOLD", "2026-12-04"),
+            _fake_inst("GOLD27FEBFUT", "GOLD", "2027-02-05"),
+            _fake_opt_inst(opt_sym, "GOLD", "2026-12-31"),
+        ]
+        with _patch_mcx_cache(items):
+            assert not _future_matches_option_devolvement(opt_sym, "GOLD26DECFUT")
+            assert _future_matches_option_devolvement(opt_sym, "GOLD27FEBFUT")
+
+    def test_goldm_december_option_accepts_january_future(self):
+        """GOLDM's own live cycle (confirmed 2026-11-28): a December
+        GOLDM option's real devolvement partner is the January future,
+        not December (whose own real expiry, 4th, is before the
+        option's own 29th)."""
+        from backend.api.algo.expiry import _future_matches_option_devolvement
+
+        opt_sym = "GOLDM26DEC1180CE"
+        items = [
+            _fake_inst("GOLDM26DECFUT", "GOLDM", "2026-12-04"),
+            _fake_inst("GOLDM27JANFUT", "GOLDM", "2027-01-05"),
+            _fake_opt_inst(opt_sym, "GOLDM", "2026-12-29"),
+        ]
+        with _patch_mcx_cache(items):
+            assert not _future_matches_option_devolvement(opt_sym, "GOLDM26DECFUT")
+            assert _future_matches_option_devolvement(opt_sym, "GOLDM27JANFUT")
+
+    def test_gold_option_never_matches_a_goldm_future(self):
+        """Cross-root rejection: GOLD and GOLDM are different
+        underlyings with different lot sizes — a GOLD option must never
+        accept a GOLDM future as its devolvement partner (or vice
+        versa), even though both share the same spot commodity."""
+        from backend.api.algo.expiry import _future_matches_option_devolvement
+
+        opt_sym = "GOLD26DEC125000CE"
+        items = [
+            _fake_inst("GOLD27FEBFUT", "GOLD", "2027-02-05"),
+            _fake_inst("GOLDM27JANFUT", "GOLDM", "2027-01-05"),
+            _fake_opt_inst(opt_sym, "GOLD", "2026-12-31"),
+        ]
+        with _patch_mcx_cache(items):
+            assert not _future_matches_option_devolvement(opt_sym, "GOLDM27JANFUT")
+            assert _future_matches_option_devolvement(opt_sym, "GOLD27FEBFUT")
+
+    def test_fallback_to_farthest_listed_is_not_accepted_as_a_genuine_match(self):
+        """`resolve_mcx_option_underlying_future()`'s "fall back to the
+        farthest listed future" convenience (for quoting, when NOTHING
+        actually qualifies) must NOT be trusted as a real devolvement
+        partner here — only a future whose own expiry genuinely is
+        on/after the option's own counts."""
+        from backend.api.algo.expiry import (
+            _mcx_devolvement_future_symbol, _future_matches_option_devolvement,
+        )
+
+        opt_sym = "GOLD27DEC125000CE"
+        # Every listed GOLD future expires BEFORE this far-out option —
+        # the farthest (Oct) is the resolver's best-effort guess, but it
+        # is not a genuine on/after match.
+        items = [
+            _fake_inst("GOLD26DECFUT", "GOLD", "2026-12-04"),
+            _fake_inst("GOLD27OCTFUT", "GOLD", "2027-10-05"),
+            _fake_opt_inst(opt_sym, "GOLD", "2027-12-31"),
+        ]
+        with _patch_mcx_cache(items):
+            assert _mcx_devolvement_future_symbol(opt_sym) is None
+            assert not _future_matches_option_devolvement(opt_sym, "GOLD27OCTFUT")
 
     @pytest.mark.asyncio
     async def test_parity_against_real_async_resolver_plain_monthly(self):
@@ -282,39 +465,83 @@ class TestFuturesDevolvementParity:
         from backend.api.algo.derivatives import lookup_future_for_option
         from backend.api.algo.expiry import _mcx_devolvement_future_symbol
 
-        yy, mon, x = _future_month(1)
+        yy, mon, fut_x = _future_month(1)
         fut_sym = f"CRUDEOIL{yy}{mon}FUT"
         opt_sym = f"CRUDEOIL{yy}{mon}5800CE"
-        items = [_fake_inst(fut_sym, "CRUDEOIL", x)]
+        _, _, opt_x = _future_month(1, day=15)
+        items = [
+            _fake_inst(fut_sym, "CRUDEOIL", fut_x),
+            _fake_opt_inst(opt_sym, "CRUDEOIL", opt_x),
+        ]
 
-        with patch("backend.api.cache.get_or_fetch", new=AsyncMock(return_value=_fake_instruments_resp(items))):
+        with patch("backend.api.cache.get_or_fetch", new=AsyncMock(return_value=_fake_instruments_resp(items))), \
+             _patch_mcx_cache(items):
             real = await lookup_future_for_option(opt_sym)
+            pure = _mcx_devolvement_future_symbol(opt_sym)
 
-        pure = _mcx_devolvement_future_symbol(opt_sym)
         assert real == fut_sym
         assert pure == real, f"pure mirror ({pure!r}) disagreed with the real resolver ({real!r})"
 
     @pytest.mark.asyncio
     async def test_parity_against_real_async_resolver_day_suffix(self):
         """Same parity check for the MCX day-suffix variant (e.g.
-        CRUDEOIL26JUL19FUT) — the Pass-2 prefix-match case in both
-        `derivatives._resolve_monthly_option_future` and this module's
-        own `_future_matches_option_devolvement`."""
+        CRUDEOIL26JUL19FUT)."""
         from backend.api.algo.derivatives import lookup_future_for_option
         from backend.api.algo.expiry import _future_matches_option_devolvement
 
-        yy, mon, x = _future_month(2, day=19)
+        yy, mon, fut_x = _future_month(2, day=19)
         day_suffix_sym = f"CRUDEOIL{yy}{mon}19FUT"
         opt_sym = f"CRUDEOIL{yy}{mon}5800CE"
-        items = [_fake_inst(day_suffix_sym, "CRUDEOIL", x)]
+        _, _, opt_x = _future_month(2, day=15)
+        items = [
+            _fake_inst(day_suffix_sym, "CRUDEOIL", fut_x),
+            _fake_opt_inst(opt_sym, "CRUDEOIL", opt_x),
+        ]
 
-        with patch("backend.api.cache.get_or_fetch", new=AsyncMock(return_value=_fake_instruments_resp(items))):
+        with patch("backend.api.cache.get_or_fetch", new=AsyncMock(return_value=_fake_instruments_resp(items))), \
+             _patch_mcx_cache(items):
             real = await lookup_future_for_option(opt_sym)
+            matches = _future_matches_option_devolvement(opt_sym, real)
 
         assert real == day_suffix_sym
-        assert _future_matches_option_devolvement(opt_sym, real), (
-            "pure helper must accept the real resolver's day-suffix match"
-        )
+        assert matches, "pure helper must accept the real resolver's day-suffix match"
+
+    @pytest.mark.asyncio
+    async def test_parity_against_real_async_resolver_gold_bimonthly(self):
+        """The strongest parity case: a GOLD December option, where the
+        pure mirror and the real async resolver must agree on the
+        FEBRUARY future, not the (also real, also listed) December
+        future.
+
+        `lookup_future_for_option`'s async path additionally runs its
+        resolved target through `_matched_or_roll()`, which checks
+        `is_mcx_future_still_current()` against the REAL wall clock —
+        unlike the pure sync mirror, which has no such check. Hardcoded
+        fixture dates would otherwise date-rot this test once the real
+        clock passes the fixture's own February expiry (the future
+        would read as no-longer-current and roll past it, finding
+        nothing). Patched to always report "still current" so this
+        test exercises only the identity-resolution parity it's meant
+        to, never the unrelated rollover mechanism."""
+        from backend.api.algo.derivatives import lookup_future_for_option
+        from backend.api.algo.expiry import _mcx_devolvement_future_symbol
+
+        opt_sym = "GOLD26DEC125000CE"
+        items = [
+            _fake_inst("GOLD26DECFUT", "GOLD", "2026-12-04"),
+            _fake_inst("GOLD27FEBFUT", "GOLD", "2027-02-05"),
+            _fake_opt_inst(opt_sym, "GOLD", "2026-12-31"),
+        ]
+
+        with patch("backend.api.cache.get_or_fetch", new=AsyncMock(return_value=_fake_instruments_resp(items))), \
+             patch("backend.api.algo.expiry_freeze.is_mcx_future_still_current",
+                   new=AsyncMock(return_value=True)), \
+             _patch_mcx_cache(items):
+            real = await lookup_future_for_option(opt_sym)
+            pure = _mcx_devolvement_future_symbol(opt_sym)
+
+        assert real == "GOLD27FEBFUT"
+        assert pure == real == "GOLD27FEBFUT"
 
 
 class TestClassifyMcxGroupFuturesContractIdentity:
@@ -322,25 +549,38 @@ class TestClassifyMcxGroupFuturesContractIdentity:
         """A held future on the SAME underlying but a DIFFERENT
         contract month must be excluded entirely from
         `_classify_mcx_group`'s netting pass — an unnetted CE must stay
-        unnetted even though a future on the same underlying exists."""
+        unnetted even though a future on the same underlying exists.
+        The correct JUN future is ALSO listed, so this is a genuine
+        wrong-month rejection, not a cache-cold side effect."""
         from backend.api.algo.expiry import ExpiryEngine, OptionPosition, FuturePosition
+
+        yy, mon, fut_x = _future_month(1)
+        yy_jul, mon_jul, x_jul = _future_month(2)
+        opt_sym = f"CRUDEOIL{yy}{mon}5800CE"
+        _, _, opt_x = _future_month(1, day=15)
+        items = [
+            _fake_inst(f"CRUDEOIL{yy}{mon}FUT", "CRUDEOIL", fut_x),
+            _fake_inst(f"CRUDEOIL{yy_jul}{mon_jul}FUT", "CRUDEOIL", x_jul),
+            _fake_opt_inst(opt_sym, "CRUDEOIL", opt_x),
+        ]
 
         engine = ExpiryEngine()
         # Long CE, ITM, delta+ — would normally net against a short future.
         ce = OptionPosition(
-            account="A1", tradingsymbol="CRUDEOIL25JUN5800CE", exchange="MCX",
+            account="A1", tradingsymbol=opt_sym, exchange="MCX",
             instrument_type="CE", underlying="CRUDEOIL", strike=5800.0,
-            expiry=date(2025, 6, 17), quantity=1, product="NRML",
+            expiry=date.fromisoformat(opt_x), quantity=1, product="NRML",
             moneyness="ITM", theta=-0.5, residual_qty=1,
         )
         # Short future, correct delta-offset direction, SAME underlying,
         # SAME account — but a DIFFERENT contract month (JUL, not JUN).
         wrong_month_fut = FuturePosition(
-            account="A1", tradingsymbol="CRUDEOIL25JULFUT",
+            account="A1", tradingsymbol=f"CRUDEOIL{yy_jul}{mon_jul}FUT",
             underlying="CRUDEOIL", quantity=-1, product="NRML",
         )
 
-        engine._classify_mcx_group("A1", "CRUDEOIL", [ce], [wrong_month_fut])
+        with _patch_mcx_cache(items):
+            engine._classify_mcx_group("A1", "CRUDEOIL", [ce], [wrong_month_fut])
 
         assert ce.residual_qty == 1, "a different-month future must never net away this leg"
         assert ce.needs_close is True
@@ -350,22 +590,179 @@ class TestClassifyMcxGroupFuturesContractIdentity:
         month — the fix must not also break the legitimate case."""
         from backend.api.algo.expiry import ExpiryEngine, OptionPosition, FuturePosition
 
+        yy, mon, fut_x = _future_month(1)
+        opt_sym = f"CRUDEOIL{yy}{mon}5800CE"
+        _, _, opt_x = _future_month(1, day=15)
+        items = [
+            _fake_inst(f"CRUDEOIL{yy}{mon}FUT", "CRUDEOIL", fut_x),
+            _fake_opt_inst(opt_sym, "CRUDEOIL", opt_x),
+        ]
+
         engine = ExpiryEngine()
         ce = OptionPosition(
-            account="A1", tradingsymbol="CRUDEOIL25JUN5800CE", exchange="MCX",
+            account="A1", tradingsymbol=opt_sym, exchange="MCX",
             instrument_type="CE", underlying="CRUDEOIL", strike=5800.0,
-            expiry=date(2025, 6, 17), quantity=1, product="NRML",
+            expiry=date.fromisoformat(opt_x), quantity=1, product="NRML",
             moneyness="ITM", theta=-0.5, residual_qty=1,
         )
         right_month_fut = FuturePosition(
-            account="A1", tradingsymbol="CRUDEOIL25JUNFUT",
+            account="A1", tradingsymbol=f"CRUDEOIL{yy}{mon}FUT",
             underlying="CRUDEOIL", quantity=-1, product="NRML",
         )
 
-        engine._classify_mcx_group("A1", "CRUDEOIL", [ce], [right_month_fut])
+        with _patch_mcx_cache(items):
+            engine._classify_mcx_group("A1", "CRUDEOIL", [ce], [right_month_fut])
 
         assert ce.residual_qty == 0, "the correct-month future must still net this leg away"
         assert ce.needs_close is False
+
+    def test_gold_december_option_nets_against_february_not_december_future(self):
+        """The real live bug, replayed through the full
+        `_classify_mcx_group` netting pass: a long GOLD December CE
+        held alongside BOTH a December future (wrong) and a February
+        future (right) must net ONLY against the February future."""
+        from backend.api.algo.expiry import ExpiryEngine, OptionPosition, FuturePosition
+
+        opt_sym = "GOLD26DEC125000CE"
+        items = [
+            _fake_inst("GOLD26DECFUT", "GOLD", "2026-12-04"),
+            _fake_inst("GOLD27FEBFUT", "GOLD", "2027-02-05"),
+            _fake_opt_inst(opt_sym, "GOLD", "2026-12-31"),
+        ]
+
+        engine = ExpiryEngine()
+        ce = OptionPosition(
+            account="A1", tradingsymbol=opt_sym, exchange="MCX",
+            instrument_type="CE", underlying="GOLD", strike=125000.0,
+            expiry=date(2026, 12, 31), quantity=1, product="NRML",
+            moneyness="ITM", theta=-0.5, residual_qty=1,
+        )
+        dec_fut = FuturePosition(
+            account="A1", tradingsymbol="GOLD26DECFUT",
+            underlying="GOLD", quantity=-1, product="NRML",
+        )
+        feb_fut = FuturePosition(
+            account="A1", tradingsymbol="GOLD27FEBFUT",
+            underlying="GOLD", quantity=-1, product="NRML",
+        )
+
+        with _patch_mcx_cache(items):
+            # Only the December future present — must stay unnetted.
+            engine._classify_mcx_group("A1", "GOLD", [ce], [dec_fut])
+            assert ce.residual_qty == 1, "the December future is NOT this option's partner"
+
+            # Reset and retry with only the February future present.
+            ce.residual_qty = ce.quantity
+            ce.needs_close = False
+            engine._classify_mcx_group("A1", "GOLD", [ce], [feb_fut])
+            assert ce.residual_qty == 0, "the February future IS this option's real partner"
+            assert ce.needs_close is False
+
+    def test_live_incident_replay_gold_november_devolves_into_december(self):
+        """The REAL live devolvement this fix was built to match
+        (2026-11-27): a GOLD November short PE, held into its own
+        expiry day, genuinely devolved into the December future at
+        settlement. Replayed here through `_classify_mcx_group` with a
+        held GOLD26DECFUT future on the opposite side — confirms the
+        engine correctly nets them, which is the real-money behaviour
+        the live incident needed."""
+        from backend.api.algo.expiry import ExpiryEngine, OptionPosition, FuturePosition
+
+        opt_sym = "GOLD26NOV130000PE"
+        items = [
+            _fake_inst("GOLD26DECFUT", "GOLD", "2026-12-04"),
+            _fake_inst("GOLD27FEBFUT", "GOLD", "2027-02-05"),
+            _fake_opt_inst(opt_sym, "GOLD", "2026-11-27"),
+        ]
+
+        engine = ExpiryEngine()
+        # Short PE, ITM, delta- — would normally net against a long future.
+        pe = OptionPosition(
+            account="A1", tradingsymbol=opt_sym, exchange="MCX",
+            instrument_type="PE", underlying="GOLD", strike=130000.0,
+            expiry=date(2026, 11, 27), quantity=-1, product="NRML",
+            moneyness="ITM", theta=-0.5, residual_qty=-1,
+        )
+        # Rule 8 (short PE ↔ short FUT): a short PE has positive delta
+        # (shorting a negative-delta put flips it positive), so its
+        # valid offset partner is a SHORT future (fq < 0).
+        dec_fut = FuturePosition(
+            account="A1", tradingsymbol="GOLD26DECFUT",
+            underlying="GOLD", quantity=-1, product="NRML",
+        )
+
+        with _patch_mcx_cache(items):
+            engine._classify_mcx_group("A1", "GOLD", [pe], [dec_fut])
+
+        assert pe.residual_qty == 0, (
+            "the November option's real devolvement partner is the "
+            "December future, exactly as the live incident confirmed"
+        )
+        assert pe.needs_close is False
+
+    def test_naturalgas_classify_from_context_path_ignores_approximate_expiry(self):
+        """`classify_from_context()`'s `_opt_from_row()` populates
+        `OptionPosition.expiry` from `parse_tradingsymbol()`'s
+        APPROXIMATE "last Friday of the month" guess — for a January
+        2027 NATURALGAS option that approximation is 2027-01-29, which
+        is AFTER the real January future's own real expiry
+        (2027-01-25). `_classify_mcx_group`/`_future_matches_option_
+        devolvement` must NOT trust `OptionPosition.expiry` for this
+        decision — it must independently re-resolve the option's REAL
+        expiry (2027-01-21) via the instruments cache, confirming the
+        January future (not February) is the real partner even though
+        the dataclass field alone would say otherwise."""
+        from backend.api.algo.derivatives import _monthly_expiry
+        from backend.api.algo.expiry import ExpiryEngine, OptionPosition, FuturePosition
+
+        approx_expiry = _monthly_expiry("NATURALGAS", 2027, 1)
+        real_jan_future_expiry = "2027-01-25"
+        assert approx_expiry.isoformat() > real_jan_future_expiry, (
+            "fixture assumption broken — re-verify against a fresh "
+            "instruments dump before trusting this test"
+        )
+
+        opt_sym = "NATURALGAS27JAN250CE"
+        items = [
+            _fake_inst("NATURALGAS27JANFUT", "NATURALGAS", real_jan_future_expiry),
+            _fake_inst("NATURALGAS27FEBFUT", "NATURALGAS", "2027-02-23"),
+            # The option's own REAL expiry — not the approximation.
+            _fake_opt_inst(opt_sym, "NATURALGAS", "2027-01-21"),
+        ]
+
+        engine = ExpiryEngine()
+        ce = OptionPosition(
+            account="A1", tradingsymbol=opt_sym, exchange="MCX",
+            instrument_type="CE", underlying="NATURALGAS", strike=250.0,
+            # Deliberately the APPROXIMATE date, mirroring what
+            # `_opt_from_row()` would actually populate.
+            expiry=approx_expiry, quantity=1, product="NRML",
+            moneyness="ITM", theta=-0.5, residual_qty=1,
+        )
+        jan_fut = FuturePosition(
+            account="A1", tradingsymbol="NATURALGAS27JANFUT",
+            underlying="NATURALGAS", quantity=-1, product="NRML",
+        )
+        feb_fut = FuturePosition(
+            account="A1", tradingsymbol="NATURALGAS27FEBFUT",
+            underlying="NATURALGAS", quantity=-1, product="NRML",
+        )
+
+        with _patch_mcx_cache(items):
+            # The February future must NOT be accepted, even though the
+            # approximate expiry on `ce` would (wrongly) suggest it.
+            engine._classify_mcx_group("A1", "NATURALGAS", [ce], [feb_fut])
+            assert ce.residual_qty == 1, (
+                "must not net against February using the approximate expiry"
+            )
+
+            ce.residual_qty = ce.quantity
+            ce.needs_close = False
+            engine._classify_mcx_group("A1", "NATURALGAS", [ce], [jan_fut])
+            assert ce.residual_qty == 0, (
+                "the real January future must still net correctly"
+            )
+            assert ce.needs_close is False
 
 
 # ═══════════════════════════════════════════════════════════════════════

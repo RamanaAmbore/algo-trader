@@ -2748,6 +2748,28 @@ async def _action_live_expiry_auto_close(agent, context: dict, params: dict):
         )
         return
 
+    # 2026-11-28 fix: the MCX netting pass (`classify_prepared()` →
+    # `_future_matches_option_devolvement()`) resolves each option's real
+    # devolvement future via a synchronous, non-blocking
+    # `cache.peek_stale("instruments")` read — deliberately never a
+    # fetch, so it can run on `classify_prepared`'s shared, no-I/O path
+    # (see expiry.py's own module comment). That means it fails CLOSED
+    # (no futures partner accepted → leg flagged needs_close) whenever
+    # the shared "instruments" cache has never been populated in this
+    # process. A genuinely hedged leg would then be staged for close —
+    # harmless under the HELD-by-default gate below, but still a false
+    # "unhedged" the moment the hold auto-releases. Warm the cache here,
+    # BEFORE the scan, so that gap only exists on a process that has
+    # never once served an instruments-cache read since restart.
+    from backend.api.algo.derivatives import _load_instruments_items
+    if await _load_instruments_items() == []:
+        logger.warning(
+            f"[LIVE] expiry_auto_close: instruments cache failed to warm "
+            f"for agent {agent.slug} — MCX futures-partner netting will "
+            f"fail closed (every expiring leg treated as unhedged) until "
+            f"a later cycle succeeds"
+        )
+
     engine = ExpiryEngine(agent_id=getattr(agent, "id", None))
     try:
         to_close = await asyncio.to_thread(engine.scan_positions)
