@@ -604,6 +604,33 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     expect(block).toMatch(/paint-order="stroke fill"/);
   });
 
+  test('SOURCE (2026-11-28 spot-pill number-format follow-up): the spot pill label uses aggFmt (comma grouping), not a bare toFixed(0)', () => {
+    // Operator: the spot/price pill should show comma separators,
+    // matching the Day P&L / Exp P&L pills' own numbers — those
+    // already go through aggFmt (via fmtMoney/fmtDayPnlPillLabel/
+    // fmtExpPnlPillLabel). The spot pill's own label previously used
+    // a bare `spot.toFixed(0)` — a rounded integer with no grouping
+    // at all. Colour/shape are unaffected; this is formatting only.
+    const src = readFileSync(PAYOFF_PATH, 'utf8');
+    const spotIfIdx = src.indexOf('{#if spot > 0 && spot > sMin && spot < sMax}');
+    expect(spotIfIdx, 'spot pill guard not found').toBeGreaterThan(-1);
+    const block = src.slice(spotIfIdx, spotIfIdx + 300);
+    expect(block).toMatch(/\{@const spotLabel = aggFmt\(spot\)\}/);
+    expect(block).not.toMatch(/\{@const spotLabel = spot\.toFixed\(0\)\}/);
+  });
+
+  test('LIVE (2026-11-28 spot-pill number-format follow-up): the spot pill text renders with en-IN comma grouping', async ({ page }) => {
+    await gotoNiftyStrategy(page, { expPnl: 2345, todayPnl: 1500, spot: 20000 });
+
+    const spotPillText = page.locator('.payoff-spot-pill-text').first();
+    await expect(spotPillText).toBeVisible({ timeout: 15_000 });
+    const text = (await spotPillText.textContent() || '').trim();
+    // aggFmt(20000) = "20,000" (en-IN grouping, 0 decimals at this
+    // magnitude) — the exact comma-bearing form the operator asked
+    // for, not just "contains a comma somewhere".
+    expect(text).toBe('20,000');
+  });
+
   test('LIVE (2026-11-28 z-order fix): the breakeven label, when rendered, comes after both the Exp and Day P&L pills in real DOM order (not element-at-point — the fg svg is pointer-events:none)', async ({ page }) => {
     // breakevens: [spot] in gotoNiftyStrategy is meant to put the BE
     // line (and its label) at the SAME x as the pills, reproducing the

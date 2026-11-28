@@ -1673,9 +1673,24 @@
            `getComputedStyle` assertions only — every other SVG
            element in this chart is styled via inline presentation
            attributes, not CSS classes, and that convention is kept
-           here; the classes carry no `<style>` rule of their own. -->
+           here; the classes carry no `<style>` rule of their own.
+           Number format (2026-11-28, same-day follow-up — operator:
+           the spot label should show comma separators, matching the
+           Day P&L / Exp P&L pills' own numbers). Was `spot.toFixed(0)`
+           — a plain rounded integer with no grouping at all (e.g.
+           "98150"). Now `aggFmt(spot)` — the same shared helper
+           `fmtMoney()` already uses for the two P&L pills (just
+           without the `₹` prefix those pills prepend, matching this
+           pill's own existing no-prefix convention). `aggFmt` applies
+           the identical 0-decimals-at-this-magnitude rule `.toFixed(0)`
+           already did (prices here are always ≥100), and additionally
+           adds en-IN comma grouping (e.g. "98,150"). `spotChipW`
+           below already sizes itself from the label string's own
+           length, so the wider comma-bearing text is accounted for
+           automatically — no separate width change was needed. Colour
+           and shape are unchanged; this is a formatting-only edit. -->
       {#if spot > 0 && spot > sMin && spot < sMax}
-        {@const spotLabel = spot.toFixed(0)}
+        {@const spotLabel = aggFmt(spot)}
         {@const spotChipW = spotLabel.length * 8 + 14}
         {@const spotChipH = 18}
         {@const spotChipY = PAD_T + 3}
