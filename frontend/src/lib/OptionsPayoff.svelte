@@ -29,6 +29,7 @@
    *   realizedPnl?: number,
    *   expiryPnlOffset?: number,
    *   dayPnl?:      number|null,
+   *   dayPnlPct?:   number|null,
    *   onRefresh?:   (() => void) | null,
    *   loading?:     boolean,
    *   prevClose?:   number|null,
@@ -80,6 +81,15 @@
     // relationship: when the basket covers EVERY open position in the
     // operator's book, DAY equals P∆ exactly. null / 0 → DAY row hides.
     dayPnl = /** @type {number|null} */ (null),
+    // % companion to `dayPnl` — Σ day P&L ÷ Σ previous-market-value over
+    // the same enabled-leg basket, via the shared `dayChangePct()`
+    // formula (nav.js) every other Day P&L % in the app already uses.
+    // Computed by the caller (not here) because the per-leg previous
+    // market value lives on the raw candidate rows the caller already
+    // iterates to build `dayPnl` — see +page.svelte's
+    // `candidatesDayPnlPct`. null → the gold Day P&L decoration below
+    // renders ₹ only, no fabricated 0%.
+    dayPnlPct = /** @type {number|null} */ (null),
     onRefresh  = /** @type {(() => void) | null} */ (null),
     loading    = false,
     prevClose  = /** @type {number|null|undefined} */ (null),
@@ -555,7 +565,7 @@
   });
 
   import { untrack } from 'svelte';
-  import { priceFmt, aggFmt, aggCompact, ltpDayClass } from '$lib/format';
+  import { priceFmt, aggFmt, aggCompact, ltpDayClass, fmtPctScaled } from '$lib/format';
   import { interpAt } from '$lib/data/derivativesMath.js';
   import { todayIST } from '$lib/dateFormat.js';
   import LegLabel from '$lib/LegLabel.svelte';
@@ -655,6 +665,21 @@
   }
   function fmtSpot(/** @type {number} */ v) {
     return `₹${priceFmt(v)}`;
+  }
+  // Label for the gold Day P&L decoration (below) — "+₹12,345 (+1.23%)".
+  // Explicit "+"/"-" on BOTH the ₹ and % halves (2026-11-28, operator:
+  // "no color-coding by sign... text shows the signed value with its
+  // own +/- as plain text") — the decoration's gold fill stays constant
+  // regardless of sign; only the text carries direction. `aggFmt`
+  // already prefixes a negative value with "-", so only the "+" for a
+  // non-negative value needs adding here. `pct` is omitted entirely
+  // (never shown as a fabricated "—" or "0%") when the caller has no
+  // usable previous-market-value basis for it — see `dayPnlPct`'s own
+  // prop doc above.
+  function fmtDayPnlPillLabel(/** @type {number} */ v, /** @type {number|null|undefined} */ pct) {
+    const money = `${v >= 0 ? '+' : ''}${fmtMoney(v)}`;
+    if (pct == null || !isFinite(pct)) return money;
+    return `${money} (${fmtPctScaled(pct, 2, true)})`;
   }
 
   // After dismiss, suppress hover for a short window so the cursor's
@@ -1742,6 +1767,94 @@
               font-size="12" font-weight="800"
               style="font-family: var(--font-numeric); font-variant-numeric: tabular-nums">
           {expLabel}
+        </text>
+      {/if}
+
+      <!-- Z-layer 13: Day P&L — gold pill at the bottom of the spot
+           vertical line, stacked directly ABOVE the Exp P&L pill
+           (2026-11-28, operator request confirmed via AskUserQuestion:
+           a static, non-animated gold decoration at the bottom of the
+           spot-price line showing TODAY's Day P&L in ₹ and %, styled
+           to match the spot-price pill's CURRENT construction — solid
+           opaque fill + dark navy text + a separate ring border — not
+           the Exp P&L pill's translucent-wash style above).
+
+           ₹ value: `dayPnl` — the IDENTICAL baseline-diff Day P&L
+           (`candidatesDayPnl` in +page.svelte: Σ `baseDayPnlForPosition`
+           over the enabled basket legs) the DAY P&L stat-overlay row
+           above and the violet dart already read. No second,
+           independently-computed figure — CLAUDE.md "Frontend Day P&L
+           SSOT" / `baseDayPnlForPosition`.
+           % value: `dayPnlPct` — Σ day P&L ÷ Σ |prev_close × qty| over
+           that SAME enabled-leg set, computed by the caller via the
+           shared `dayChangePct()` helper (nav.js) every other Day P&L %
+           in the app already uses (PositionStrip's P∆ chip,
+           portfolioStore.svelte.js rollups, Pulse's `day_pnl_pct`
+           column). null → renders ₹ only; never a fabricated 0%.
+
+           Gold = `--algo-amber` (#fbbf24) — this app's documented algo
+           palette has no separate "gold" token; amber IS the palette's
+           action/gold accent (see CLAUDE.md "Algo palette"), already
+           used throughout this very chart (today curve, breakeven
+           markers, net-cost line). Reused, not invented. Kept constant
+           regardless of the Day P&L's own sign — it identifies THIS
+           decoration, it does not double as this app's green/red
+           profit-loss colour code (see `fmtDayPnlPillLabel` above: the
+           sign is carried as plain "+"/"-" text instead).
+
+           Construction mirrors the spot pill's exactly: a SOLID opaque
+           fill (not a translucent wash) + dark `#0c1830` text + a
+           SEPARATE ring element 2 units outside the pill with a navy
+           gap on both sides — a stroke drawn on the pill's own edge
+           would blend into the `#0d1829` navy mask the identical way
+           the spot pill's original rim vanished into its own bright
+           fill (see the spot pill's own "Fill/border scheme, final"
+           comment above for the full root-cause history). Static: no
+           flash/pulse class and no CSS transition of its own — it
+           simply repaints on every refetch, like the spot/Exp pills.
+
+           Position: re-derives the Exp pill's own `expChipY` formula
+           independently (Svelte `{@const}` is scoped to its own
+           `{#if}` block, so it can't be read from this sibling block) —
+           keep the two formulas in sync if the Exp pill's height/margin
+           above ever changes. Stacked far enough above Exp's chip-top
+           that the two pills' navy masks (4px outset here, matching the
+           spot pill, vs Exp's 1px outset) clear each other with a 4px
+           gap even at that wider outset — never overlapping the spot
+           pill at the opposite end of the line for any chart height a
+           real caller uses. -->
+      {#if dayPnl != null && spot > sMin && spot < sMax}
+        {@const dayLabel = fmtDayPnlPillLabel(dayPnl, dayPnlPct)}
+        {@const dayChipW = dayLabel.length * 8 + 14}
+        {@const dayChipH = 18}
+        {@const dayChipY = (height - PAD_B - 18 - 3) - 27}
+        <!-- Navy mask underneath — same 4px outset as the spot pill's
+             own mask (see that pill's comment above for why a wider
+             outset is needed here than the Exp pill's 1px wash mask). -->
+        <rect x={spotX - dayChipW / 2 - 4} y={dayChipY - 4}
+              width={dayChipW + 8} height={dayChipH + 8} rx="7"
+              fill="#0d1829"/>
+        <!-- Bright amber ring — the pill's visible border, a separate
+             element with a navy gap on both sides, same reasoning as
+             the spot pill's own ring. -->
+        <rect class="payoff-day-pnl-pill-ring"
+              x={spotX - dayChipW / 2 - 2} y={dayChipY - 2}
+              width={dayChipW + 4} height={dayChipH + 4} rx="5"
+              fill="none"
+              stroke="var(--algo-amber, #fbbf24)" stroke-width="1.5"
+              vector-effect="non-scaling-stroke"/>
+        <!-- Solid opaque gold pill — dark navy text for contrast
+             against the bright fill, same pairing as the spot pill. -->
+        <rect class="payoff-day-pnl-pill"
+              x={spotX - dayChipW / 2} y={dayChipY}
+              width={dayChipW} height={dayChipH} rx="4"
+              fill="var(--algo-amber, #fbbf24)"/>
+        <text class="payoff-day-pnl-pill-text" x={spotX} y={dayChipY + dayChipH / 2 + 4}
+              text-anchor="middle"
+              fill="#0c1830"
+              font-size="11" font-weight="800"
+              style="font-family: var(--font-numeric); font-variant-numeric: tabular-nums">
+          {dayLabel}
         </text>
       {/if}
     </svg>

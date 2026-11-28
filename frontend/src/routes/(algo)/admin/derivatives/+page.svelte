@@ -60,7 +60,7 @@
   import {
     loadHedgeProxies, proxiesForTarget, targetsForProxy, getProxyRow,
   } from '$lib/data/hedgeProxies';
-  import { baseDayPnlForPosition } from '$lib/data/nav';
+  import { baseDayPnlForPosition, dayChangePct } from '$lib/data/nav';
   import { portfolioStore } from '$lib/data/portfolioStore.svelte.js';
   import { exportRowsToCsv } from '$lib/utils/csvExport.js';
   import { RISK_FREE_R as _RISK_FREE_R, normCdf as _normCdf, probAbove as _probAbove, expectedValueOnCurve as _expectedValueOnCurve, multilegPopOnCurve as _multilegPopOnCurve } from '$lib/data/riskMath.js';
@@ -2648,6 +2648,47 @@
     }
     // candidatePositions briefly empty during 5s poll refresh — return stale value
     return _lastCandidatesDayPnl;
+  });
+
+  // Day P&L % companion to candidatesDayPnl above (2026-11-28) — feeds
+  // OptionsPayoff's gold Day P&L decoration as the % half of "₹ and %".
+  // Σ day P&L ÷ Σ |prev_close × qty| over the SAME enabled-leg set
+  // (identical gates to candidatesDayPnl, above), via the shared
+  // dayChangePct() helper (nav.js) — the one formula every other Day
+  // P&L % in the app already uses (PositionStrip's P∆ chip,
+  // portfolioStore.svelte.js's per-account/TOTAL rollups, Pulse's own
+  // day_pnl_pct column via pulseColumns.js `_dayPnlPctValueGetter`).
+  // Never re-derives the ₹ numerator — only computes the denominator
+  // (previous market value) this basket doesn't have anywhere else yet.
+  // `netCost` (net option premium) was considered and rejected as the
+  // denominator: it excludes futures/equity legs that `dayPnl` itself
+  // includes, and it's a cost basis, not a market-value basis — using
+  // it here would disagree with every other Day P&L % in the app for
+  // the exact same legs.
+  // null when no enabled leg has a usable prev_close/qty (never a
+  // fabricated 0%) — same sticky-last-value fallback as candidatesDayPnl
+  // so the % doesn't flicker to null during the 5s poll gap while
+  // candidatePositions is briefly empty.
+  let _lastCandidatesDayPnlPct = /** @type {number|null} */ (null);
+  const candidatesDayPnlPct = $derived.by(() => {
+    void _throttledTick;
+    let daySum = 0, mvSum = 0;
+    let hasLegs = false;
+    for (const c of candidatePositions) {
+      if (!_isLegEnabled(c)) continue;
+      if (!_includeHoldings && c.kind === 'eq') continue;
+      hasLegs = true;
+      daySum += _candDayPnl(c);
+      const prevClose = Number(c?.prev_close) || 0;
+      const qty        = Number(c?.qty) || 0;
+      mvSum += Math.abs(prevClose * qty);
+    }
+    if (hasLegs) {
+      const pct = dayChangePct(daySum, mvSum);
+      _lastCandidatesDayPnlPct = pct;
+      return pct;
+    }
+    return _lastCandidatesDayPnlPct;
   });
 
   // Net strategy cost — total premium paid (positive = net debit) or
@@ -5688,6 +5729,7 @@
         realizedPnl={payoffDisplay?.realizedPnl ?? 0}
         expiryPnlOffset={payoffDisplay?.expiryPnlOffset ?? 0}
         dayPnl={candidatesDayPnl}
+        dayPnlPct={candidatesDayPnlPct}
         legSymbols={payoffDisplay?.legSymbols ?? []}
         spotAnchor={payoffDisplay?.spotAnchor ?? null}
         includeHoldings={_includeHoldings}
