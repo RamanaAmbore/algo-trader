@@ -403,6 +403,90 @@ export const reloadGrammarRegistry = () => _post('/admin/grammar/reload', {}, { 
 // proxy-eq leg math. Stage 2 lifted out of the frontend static const.
 export const fetchHedgeProxies   = () => _get('/admin/hedge-proxies/', { auth: true });
 
+// ── Payoff clip (admin/derivatives Payoff card — "Download" action) ────
+// POST /api/derivatives/payoff-clip returns a binary video/mp4 body, not
+// JSON, so this bypasses the shared _request() pipeline (which always
+// calls res.json()) and its 15s default timeout (which silently resolves
+// to null on abort — wrong for a real-money-adjacent action whose whole
+// point is "don't fail silently", and too short for a server-side
+// matplotlib+ffmpeg render that can queue behind a process-wide
+// semaphore). It reuses the same auth-header / 401 / masked-console-log
+// conventions as the shared pipeline.
+//
+// Returns { blob, filename } on success. Throws an Error with
+// `.status` / `.detail` / `.fullMessage` on any non-2xx response, and a
+// plain Error (name='TimeoutError' when the internal timeout — not a
+// caller-supplied signal — fired) on network failure. Status-specific
+// text per the route's own documented error cases (401/403/404/422/500):
+// 401 follows the shared _handle401 (logout + redirect to /signin, same
+// as every other authed call) rather than returning a message, since a
+// toast would not survive the navigation anyway.
+function _payoffClipErrorText(/** @type {number} */ status, /** @type {unknown} */ detail) {
+  if (status === 403) return detail ? _fullDetail(detail) : 'Not authorised for this account.';
+  if (status === 404) return detail ? _fullDetail(detail) : 'No position history to render.';
+  if (status === 422) return detail ? _fullDetail(detail) : 'Invalid date range.';
+  if (status >= 500)  return 'Clip rendering failed — try again.';
+  return detail ? _fullDetail(detail) : 'Request failed.';
+}
+
+/**
+ * @param {{underlying: string, account: string, start_date?: string, end_date?: string}} payload
+ * @param {{signal?: AbortSignal}} [opts] - Pass an AbortSignal (e.g. tied
+ *   to component unmount) to cancel an in-flight render; omitting it
+ *   falls back to an internal 150s ceiling (the render can legitimately
+ *   queue behind another in-progress render on the shared semaphore).
+ * @returns {Promise<{blob: Blob, filename: string}>}
+ */
+export async function fetchPayoffClip(payload, opts = {}) {
+  const path = '/derivatives/payoff-clip';
+  const { signal } = opts;
+  const headers = { ..._authHeaders(), 'Content-Type': 'application/json' };
+  const _ac = signal ? null : new AbortController();
+  const _timeoutId = _ac ? setTimeout(() => _ac.abort(), 150_000) : null;
+  let res;
+  try {
+    res = await fetch(`${BASE}${path}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: signal ?? _ac?.signal,
+    });
+  } catch (e) {
+    if (_timeoutId != null) clearTimeout(_timeoutId);
+    if (/** @type {any} */ (e)?.name === 'AbortError') {
+      if (_ac) {
+        const timeoutErr = new Error('Clip render timed out.');
+        timeoutErr.name = 'TimeoutError';
+        throw timeoutErr;
+      }
+      throw e; // caller-supplied signal (e.g. unmount) — propagate as-is
+    }
+    _logApiError(path, null, /** @type {any} */ (e)?.message || e);
+    throw new Error('No connection.');
+  }
+  if (_timeoutId != null) clearTimeout(_timeoutId);
+  if (res.status === 401) {
+    _handle401();
+    throw new Error('Session expired — sign in again.');
+  }
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    const detail = errBody?.detail || res.statusText || null;
+    _logApiError(path, res.status, detail);
+    const err = new Error(_payoffClipErrorText(res.status, detail));
+    /** @type {any} */ (err).status = res.status;
+    /** @type {any} */ (err).detail = detail;
+    /** @type {any} */ (err).fullMessage = detail ? _fullDetail(detail) : err.message;
+    throw err;
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get('Content-Disposition') || '';
+  const m = /filename="?([^";]+)"?/i.exec(cd);
+  const underlying = String(payload?.underlying || 'clip').trim().toLowerCase() || 'clip';
+  const filename = m ? m[1] : `payoff-clip-${underlying}.mp4`;
+  return { blob, filename };
+}
+
 /** Strategies (slice 6) — list / detail / mutate. Demo can READ. */
 export const fetchStrategies      = ({ activeOnly = false } = {}) =>
   _get(`/strategies/${activeOnly ? '?active_only=1' : ''}`, { auth: _hasToken() });

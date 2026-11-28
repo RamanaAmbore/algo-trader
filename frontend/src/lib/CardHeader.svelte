@@ -55,6 +55,8 @@
     showSearch = true,
     refreshAlwaysVisible = false,
     onDownload = null,
+    downloadLoading = false,
+    downloadTitle = null,
     showControls = true,
     detectOverflow = true,
     hideFullscreen = false,
@@ -142,6 +144,8 @@
         {showSearch}
         {refreshAlwaysVisible}
         {onDownload}
+        {downloadLoading}
+        {downloadTitle}
         hideFullscreen={hideFullscreen || (detectOverflow && !_hasOverflow && !isFullscreen)}
       />
     {/if}

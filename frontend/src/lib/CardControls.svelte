@@ -48,6 +48,14 @@
         already exposes a workspace-wide refresh). Set true to keep
         it visible in non-fullscreen mode for cards that own their
         refresh path independently (e.g. /orders activity log).
+    downloadLoading — boolean (default false, additive — every existing
+        caller unaffected). Forwarded to GridDownloadButton's `loading`
+        prop; set true while a slow non-CSV download (e.g. a server-
+        rendered video clip) is in flight.
+    downloadTitle — string (default null). Forwarded to
+        GridDownloadButton's `title` prop, overriding its default
+        "Download {label} as CSV" tooltip/aria-label for a non-CSV
+        download.
 -->
 <script>
   import DefaultSizeButton from '$lib/DefaultSizeButton.svelte';
@@ -67,6 +75,8 @@
    *   refreshAlwaysVisible?: boolean,
    *   onDownload?: ((...args: any[]) => void) | null,
    *   hideFullscreen?: boolean,
+   *   downloadLoading?: boolean,
+   *   downloadTitle?: string | null,
    * }} */
   let {
     isFullscreen = $bindable(false),
@@ -79,6 +89,8 @@
     refreshAlwaysVisible = false,
     onDownload = null,
     hideFullscreen = false,
+    downloadLoading = false,
+    downloadTitle = null,
   } = $props();
 </script>
 
@@ -88,7 +100,8 @@
 {#if showSearch}
   <GridSearchButton bind:filter {label} />
 {/if}
-<GridDownloadButton onClick={onDownload} {label} autoMargin={false} />
+<GridDownloadButton onClick={onDownload} {label} autoMargin={false}
+  loading={downloadLoading} title={downloadTitle} />
 {#if !hideFullscreen || isFullscreen}
   {#if !isFullscreen}
     <FullscreenButton bind:isFullscreen {label} />

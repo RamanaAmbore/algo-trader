@@ -20,7 +20,9 @@
     fetchSimStatus, fetchStrategyAnalytics,
     fetchAccounts,
     fetchWatchlists, fetchWatchlist, addWatchlistItem,
+    fetchPayoffClip,
   } from '$lib/api';
+  import { has } from '$lib/rbac';
   import { positionsStore, pulsePositionsStore, pulseHoldingsStore } from '$lib/data/marketDataStores.svelte.js';
   import { cachedRead, cachedWrite, cachedDelete } from '$lib/data/persistentCache.js';
   import { holdingsDayPnlStore } from '$lib/data/holdingsDayPnlStore.svelte.js';
@@ -2125,6 +2127,84 @@
       draftStorePositions:  getDraftPositions(),
     });
   });
+
+  // ── Payoff clip (Payoff card's "Download" action, POST
+  // /api/derivatives/payoff-clip — server-rendered MP4 of this
+  // underlying/account's real position-change history) ──────────────
+  //
+  // The backend requires exactly ONE account, but this page's own
+  // account filter (`selectedAccounts`) is multi-select, where "empty"
+  // deliberately means "show every account". Resolution, in order,
+  // never guessing across more than one real candidate:
+  //   1. Exactly one account picked in the page filter → use it.
+  //   2. Otherwise, if `candidatePositions` (already filtered to the
+  //      current underlying + the account filter) touches exactly one
+  //      account, use that — covers the common "filter left at All
+  //      accounts, but this underlying only lives in one of them" case.
+  //   3. Otherwise genuinely ambiguous (two+ accounts hold this
+  //      underlying and none is singled out) — the click handler shows
+  //      an error and sends no request rather than guessing.
+  const _payoffClipAccount = $derived.by(() => {
+    if (selectedAccounts.length === 1) return selectedAccounts[0];
+    const accts = new Set();
+    for (const c of candidatePositions) {
+      if (c.account) accts.add(String(c.account));
+    }
+    return accts.size === 1 ? [...accts][0] : '';
+  });
+
+  // Visible only for a real (non-anonymous) session with the
+  // `view_derivatives` capability — the route itself always 401s an
+  // anonymous/demo caller (strict jwt_guard, no demo fallback unlike
+  // the read-only options/derivatives analytics routes) and 403s any
+  // role outside designated/trader/risk, so a button that reached
+  // either of those for one of those roles would be a guaranteed-
+  // failure click. `$authStore.user` (not `$isDemo`) is the check —
+  // same convention `activity/+page.svelte` / `(algo)/+layout.svelte`
+  // already use for "is this a real logged-in session", and it is
+  // correct on dev too (where the anonymous bootstrap role defaults to
+  // 'partner', not 'demo' — `$isDemo` alone would miss that case).
+  const _payoffClipVisible = $derived(!!$authStore.user && $has('view_derivatives'));
+
+  let _payoffClipBusy = $state(false);
+
+  async function _downloadPayoffClip() {
+    if (_payoffClipBusy || !selectedUnderlying) return;
+    const acct = _payoffClipAccount;
+    if (!acct) {
+      toast.error('Select one account first.');
+      return;
+    }
+    _payoffClipBusy = true;
+    const _toastId = toast.info('Rendering payoff clip…', { timeoutMs: 0 });
+    try {
+      const { blob, filename } = await fetchPayoffClip({
+        underlying: selectedUnderlying.toUpperCase(),
+        account: acct,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      // Deferred revoke (not synchronous) — Safari can abort the
+      // download if the blob URL is revoked before the browser's own
+      // save-dialog hand-off finishes.
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      toast.success(`Payoff clip downloaded — ${selectedUnderlying.toUpperCase()}`);
+    } catch (e) {
+      // fetchPayoffClip() already resolves a distinct, specific message
+      // per status (401 session-expired+redirect / 403 not authorised /
+      // 404 no history / 422 names the frame cap / 500 render failure /
+      // network timeout) — show it verbatim, never a generic fallback.
+      toast.error(e?.fullMessage || e?.message || 'Clip generation failed.');
+    } finally {
+      toast.dismiss(_toastId);
+      _payoffClipBusy = false;
+    }
+  }
 
   /** Count of opt/fut/eq rows that would have matched the underlying +
    *  expiry filter but are hidden by the account filter. Surfaces a
@@ -5584,6 +5664,11 @@
       bind:refreshLoading={_refreshing}
       showSearch={false}
       detectOverflow={false}
+      onDownload={_payoffClipVisible ? _downloadPayoffClip : null}
+      downloadLoading={_payoffClipBusy}
+      downloadTitle={_payoffClipBusy
+        ? 'Rendering payoff clip…'
+        : `Download payoff clip (${selectedUnderlying || 'underlying'}) as MP4`}
     >
       {#snippet middle()}
         <div class="opt-section-chips scroll-x">
