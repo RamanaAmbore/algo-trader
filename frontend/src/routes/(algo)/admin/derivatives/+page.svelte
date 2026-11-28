@@ -2771,6 +2771,48 @@
     return _lastCandidatesDayPnlPct;
   });
 
+  // Cost-basis denominator for the Exp P&L pill's % companion
+  // (2026-11-28, operator: both bottom-of-spot-line pills must show a
+  // percentage, not just the ₹ amount). Σ |avg_cost × qty| over the
+  // SAME enabled-leg set `candidatesDayPnl`/`candidatesDayPnlPct` use
+  // (identical gates), across every leg kind — unlike `_netStrategyCost`
+  // above, which deliberately restricts to options only. That
+  // restriction doesn't apply here: `curveAtSpot.expiry_value` (the
+  // Exp P&L pill's ₹ numerator, computed inside OptionsPayoff.svelte
+  // from the backend curve) already includes futures/equity legs, so
+  // the cost-basis denominator must cover the same set it's being
+  // divided into, or the resulting % would be inflated relative to
+  // what it's actually measuring.
+  // This is ONLY the denominator — never a second, independently-
+  // computed Exp P&L ₹ figure (the C1 invariant: see CLAUDE.md "Payoff
+  // chart Exp P&L basis" and the 2026-10-23 dart-vs-number fix). The
+  // ratio itself (₹ ÷ this) is computed inside OptionsPayoff.svelte,
+  // where the real `curveAtSpot.expiry_value` already lives — mirrors
+  // `legPnlPct()`'s own cost-basis formula (derivativesMath.js), the
+  // same ratio Pulse's P&L% column uses, just aggregated across the
+  // basket instead of per-row.
+  // null when no enabled leg has a usable avg_cost/qty (never a
+  // fabricated 0 basis, which would read as a nonsensical ±∞ or 0%).
+  let _lastCandidatesExpCostBasis = /** @type {number|null} */ (null);
+  const candidatesExpCostBasis = $derived.by(() => {
+    void _throttledTick;
+    let basisSum = 0;
+    let hasLegs = false;
+    for (const c of candidatePositions) {
+      if (!_isLegEnabled(c)) continue;
+      if (!_includeHoldings && c.kind === 'eq') continue;
+      hasLegs = true;
+      const avgCost = Number(c?.avg_cost) || 0;
+      const qty     = Number(c?.qty) || 0;
+      basisSum += Math.abs(avgCost * qty);
+    }
+    if (hasLegs) {
+      _lastCandidatesExpCostBasis = basisSum;
+      return basisSum;
+    }
+    return _lastCandidatesExpCostBasis;
+  });
+
   // Net strategy cost — total premium paid (positive = net debit) or
   // received (negative = net credit) across all ENABLED option legs.
   // Futures and equity legs are excluded: their "cost" is the purchase
@@ -5815,6 +5857,7 @@
         expiryPnlOffset={payoffDisplay?.expiryPnlOffset ?? 0}
         dayPnl={candidatesDayPnl}
         dayPnlPct={candidatesDayPnlPct}
+        expPnlCostBasis={candidatesExpCostBasis}
         legSymbols={payoffDisplay?.legSymbols ?? []}
         spotAnchor={payoffDisplay?.spotAnchor ?? null}
         includeHoldings={_includeHoldings}

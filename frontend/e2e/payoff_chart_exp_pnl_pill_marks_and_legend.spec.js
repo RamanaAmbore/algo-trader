@@ -72,16 +72,24 @@
  * separate-ring construction as the top spot pill, with its fill
  * colour driven by the sign of `curveAtSpot.expiry_value`: green
  * (`--c-long`) for a profit — the same colour this value already
- * renders in, one row up, in the Exp P&L stat row — and, for a loss,
- * gold-family orange (`--algo-orange`), NOT the same amber
- * (`--algo-amber`) the separate, always-gold Day P&L pill uses. The
- * first version of this fix used amber for the loss state too, which
- * made the two pills visually identical whenever this one showed a
- * loss; the operator confirmed the fix on a follow-up pass: pick a
- * distinct tint within the gold family rather than the identical hue.
- * The spot pill itself is UNCHANGED throughout. See the Exp P&L
- * pill's own in-file comment in OptionsPayoff.svelte for the full
- * rationale.
+ * renders in, one row up, in the Exp P&L stat row, UNCHANGED through
+ * every revision of this fix — and, for a loss, a LIGHTER TINT of
+ * amber (`--algo-amber-text`, #fde68a), NOT the same base amber
+ * (`--algo-amber`, #fbbf24) the separate, always-gold Day P&L pill
+ * uses. Two follow-up rounds: the first used the SAME base amber for
+ * both (collided — the two pills read identical whenever this one
+ * showed a loss); the second used `--algo-orange` (a different hue,
+ * which the operator then said was too strong a difference — "look
+ * SIMILAR overall... only a MINOR variation"); this is the settled
+ * shade-of-the-same-colour version. A THIRD follow-up, same day, added
+ * a `%` companion to this pill's ₹ text (operator: BOTH bottom-of-
+ * spot-line pills must show a percentage — the Day P&L pill already
+ * did, via `dayPnlPct`; this one didn't) — `fmtExpPnlPillLabel()`
+ * renders "₹98,150 (+12.34%)", the % computed from the SAME
+ * `curveAtSpot.expiry_value` ÷ a caller-supplied cost-basis
+ * denominator (`expPnlCostBasis`), never a second ₹ figure. The spot
+ * pill itself is UNCHANGED throughout. See the Exp P&L pill's own
+ * in-file comment in OptionsPayoff.svelte for the full rationale.
  *
  * Reuses the same mock-endpoint pattern as
  * `derivatives_payoff_dart_number_parity.spec.js` (flat payoff curve,
@@ -211,19 +219,20 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const src = readFileSync(PAYOFF_PATH, 'utf8');
     const pillIdx = src.indexOf('Exp P&L pill — bottom of chart');
     expect(pillIdx, 'bottom Exp P&L pill comment not found').toBeGreaterThan(-1);
-    // Widened from 4400 → 6400 → 7000 (2026-11-28, loss/profit colour
-    // fix, then the orange-vs-amber follow-up): the pill's own comment
-    // grew again each time to document the sign-driven colour and the
-    // distinct-gold-tint rationale, pushing the actual <rect>/<text>
-    // markup further from the comment's start index.
-    const block = src.slice(pillIdx, pillIdx + 7000);
+    // Widened from 4400 → 6400 → 7000 → 8200 (2026-11-28, through the
+    // loss/profit colour fix, the orange-vs-amber-tint follow-up, and
+    // the both-pills-show-a-% follow-up): the pill's own comment grew
+    // again each time, pushing the actual <rect>/<text> markup further
+    // from the comment's start index.
+    const block = src.slice(pillIdx, pillIdx + 8200);
 
     // Same guard shape as the spot pill (spot >= sMin && spot <= sMax),
     // plus the curve must actually be resolved.
     expect(block).toMatch(/curveAtSpot != null && curveAtSpot\.expiry_value != null && spot >= sMin && spot <= sMax/);
-    // No second, independently-computed figure — reads the identical
-    // value the Exp P&L stat row and the expiry dart's own y-position use.
-    expect(block).toMatch(/\{@const expLabel = fmtMoney\(curveAtSpot\.expiry_value\)\}/);
+    // No second, independently-computed ₹ figure — the % label wraps
+    // the SAME curveAtSpot.expiry_value this pill (and the Exp P&L
+    // stat row, and the expiry dart) already read.
+    expect(block).toMatch(/\{@const expLabel = fmtExpPnlPillLabel\(curveAtSpot\.expiry_value, expPnlPct\)\}/);
     // Sign is derived from the SAME value — no second comparison.
     expect(block).toMatch(/\{@const expIsLoss = curveAtSpot\.expiry_value < 0\}/);
     // Same navy-mask technique as the top spot pill (2026-11-28: now
@@ -310,7 +319,7 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     expect(expTextBlock).not.toMatch(/fill="#7dd3fc"/);
   });
 
-  test('LIVE: bottom Exp P&L pill renders with the exact same text as the Exp P&L stat row', async ({ page }) => {
+  test('LIVE: bottom Exp P&L pill\'s ₹ half is a PREFIX match for the Exp P&L stat row (pill also carries a % suffix the stat row does not)', async ({ page }) => {
     const EXP_PNL = 2345;
     const overlay = await gotoNiftyStrategy(page, { expPnl: EXP_PNL, todayPnl: 1500 });
 
@@ -326,8 +335,21 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     await expect(chartStack).toBeVisible({ timeout: 15_000 });
     const pillTexts = await chartStack.locator('text').allTextContents();
     const cleaned = (s) => s.replace(/[₹,\s]/g, '');
-    const matchFound = pillTexts.some((t) => cleaned(t) !== '' && cleaned(t) === cleaned(expText));
-    expect(matchFound, `expected a chart <text> matching the Exp P&L stat row's own text (${expText}); saw: ${JSON.stringify(pillTexts)}`).toBe(true);
+    // 2026-11-28 (both-pills-show-a-%fix): the pill's ₹ half is still
+    // read from the SAME single-sourced `curveAtSpot.expiry_value` the
+    // stat row renders (C1 invariant) — but the pill text now ALSO
+    // carries a "(±X.XX%)" suffix the stat row doesn't have. A bare
+    // equality check would therefore always fail post-fix; this is a
+    // startsWith check on the cleaned ₹ prefix instead.
+    const matchFound = pillTexts.some((t) => cleaned(expText) !== '' && cleaned(t).startsWith(cleaned(expText)));
+    expect(matchFound, `expected a chart <text> starting with the Exp P&L stat row's own text (${expText}); saw: ${JSON.stringify(pillTexts)}`).toBe(true);
+
+    // The matched pill text must ALSO carry a real "(±X.XX%)" suffix —
+    // the whole point of this fix. A row that happened to startsWith
+    // but carried no % at all would otherwise pass the assertion above
+    // for the wrong reason (e.g. matching a stale, %-less pill).
+    const matchedText = pillTexts.find((t) => cleaned(expText) !== '' && cleaned(t).startsWith(cleaned(expText)));
+    expect(matchedText, 'matched pill text must carry a (+/-X.XX%) suffix').toMatch(/\([+-]\d+\.\d{2}%\)/);
 
     // 2026-11-28: the bottom Exp P&L pill moved from a 2-rect wash
     // (mask + pill) to the spot pill's own 3-rect construction (mask +

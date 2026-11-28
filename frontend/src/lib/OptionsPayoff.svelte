@@ -40,6 +40,7 @@
    *   onToggleHoldings?: (() => void) | null,
    *   netCost?:     number|null,
    *   legSignature?: string,
+   *   expPnlCostBasis?: number|null,
    * }} */
   let {
     payoff = [],
@@ -90,6 +91,19 @@
     // `candidatesDayPnlPct`. null → the gold Day P&L decoration below
     // renders ₹ only, no fabricated 0%.
     dayPnlPct = /** @type {number|null} */ (null),
+    // Cost-basis denominator for the Exp P&L pill's % companion
+    // (2026-11-28, operator: both bottom-of-spot-line pills must show
+    // a percentage, not just the ₹ amount). Σ |avg_cost × qty| over the
+    // same enabled-leg basket `dayPnl`/`dayPnlPct` use — computed by
+    // the caller (+page.svelte's `candidatesExpCostBasis`) because the
+    // per-leg avg_cost/qty live on the raw candidate rows the caller
+    // already iterates, same reasoning as `dayPnlPct` above. This is
+    // ONLY the denominator, never a second Exp P&L ₹ figure — the
+    // ratio is computed below from `curveAtSpot.expiry_value`, the
+    // SAME single-sourced value the pill's ₹ text and the expiry dart
+    // already read (C1 invariant). null → the Exp P&L pill renders ₹
+    // only, no fabricated 0%.
+    expPnlCostBasis = /** @type {number|null} */ (null),
     onRefresh  = /** @type {(() => void) | null} */ (null),
     loading    = false,
     prevClose  = /** @type {number|null|undefined} */ (null),
@@ -678,6 +692,21 @@
   // prop doc above.
   function fmtDayPnlPillLabel(/** @type {number} */ v, /** @type {number|null|undefined} */ pct) {
     const money = `${v >= 0 ? '+' : ''}${fmtMoney(v)}`;
+    if (pct == null || !isFinite(pct)) return money;
+    return `${money} (${fmtPctScaled(pct, 2, true)})`;
+  }
+
+  // Label for the Exp P&L pill (below) — "₹98,150 (+12.34%)". Mirrors
+  // fmtDayPnlPillLabel's shape (money + a signed "(±X.XX%)" suffix when
+  // available) but keeps the Exp P&L ₹ half's EXISTING bare `fmtMoney()`
+  // form with no forced "+" prefix — matching the Exp P&L stat row
+  // immediately above, which this pill's ₹ text has always mirrored
+  // exactly (C1 invariant) and which this fix does not touch. `pct` is
+  // omitted entirely (never a fabricated "—" or "0%") when the caller
+  // has no usable cost-basis denominator — see `expPnlCostBasis`'s own
+  // prop doc above.
+  function fmtExpPnlPillLabel(/** @type {number} */ v, /** @type {number|null|undefined} */ pct) {
+    const money = fmtMoney(v);
     if (pct == null || !isFinite(pct)) return money;
     return `${money} (${fmtPctScaled(pct, 2, true)})`;
   }
@@ -1727,32 +1756,48 @@
            comment for the full root-cause history).
            Colour is sign-driven, computed from the SAME
            `curveAtSpot.expiry_value` this pill already reads — no
-           second comparison, no second figure. A LOSS (`< 0`) fills
-           ORANGE (`--algo-orange`, #fb923c) — still a warm gold-family
-           tone per the operator's original "gold palette" ask, but a
-           DIFFERENT shade from the always-gold/amber (`--algo-amber`,
-           #fbbf24) Day P&L pill stacked 27px above (same construction,
-           see its own comment below). The first version of this fix
-           used `--algo-amber` for the loss state too, which made the
-           two pills visually identical whenever this one showed a
-           loss — flagged in that version's own comment, then resolved
-           here on explicit operator confirmation: pick a distinct
-           tint within the gold family rather than the identical hue.
-           Orange is unclaimed on THIS chart (it is used for ITM-strike
-           wash on the Chain tab, an unrelated surface) and reads as
-           visibly different from amber at a glance while both still
-           sit in the same warm-gold family.
-           A PROFIT (`>= 0`) fills green (`--c-long`) — UNCHANGED by
-           this revision. Still the SAME colour this exact value
-           already renders in, one row up, in the Exp P&L stat-overlay
-           row (`.ps-v.ps-pos`); reused per the operator's own
-           instruction to keep the pill's existing profit colour
-           rather than invent a new one. The two states (and the two
-           pills) are therefore never the same colour.
+           second comparison, no second figure.
+           2026-11-28, second follow-up (operator: the two pills should
+           look SIMILAR overall — same background/border treatment —
+           with only a MINOR variation, not a drastically different
+           scheme; a prior version of this fix used `--algo-orange`,
+           which was too far a hue shift). A LOSS (`< 0`) now fills a
+           LIGHTER TINT of amber (`--algo-amber-text`, #fde68a) — the
+           app's own existing "lighter tint for text on a coloured bg"
+           token for this exact hue family, repurposed here as a fill.
+           Construction (solid fill, dark text, separate ring) is
+           otherwise byte-identical to the Day P&L pill's own, always-
+           gold `--algo-amber` (#fbbf24) fill, stacked 27px above (see
+           its own comment below) — the two pills are now a minor
+           shade apart within the SAME gold family, not two visually
+           unrelated designs, while still staying distinguishable at a
+           glance (pale gold vs. bright gold).
+           A PROFIT (`>= 0`) fills green (`--c-long`) — UNCHANGED
+           throughout every revision of this fix. Still the SAME
+           colour this exact value already renders in, one row up, in
+           the Exp P&L stat-overlay row (`.ps-v.ps-pos`); reused per
+           the operator's own instruction to keep the pill's existing
+           profit colour rather than invent a new one. The two states
+           are therefore never the same colour.
            Sky is no longer used for this pill's FILL. It remains the
            chart-wide meaning for the expiry curve stroke, the expiry
            dart and the legend dart below, none of which this change
            touches.
+           2026-11-28, third follow-up — a `%` companion (operator:
+           BOTH bottom-of-spot-line pills must show a percentage, not
+           just the ₹ amount; the Day P&L pill already did via
+           `dayPnlPct`, this one didn't). `expPnlPct` is `curveAtSpot.
+           expiry_value ÷ |expPnlCostBasis|` — the ₹ numerator is the
+           SAME single-sourced value this pill's text already reads
+           (C1 invariant; never a second, independently-computed Exp
+           P&L figure), and `expPnlCostBasis` is a plain denominator
+           number the caller supplies (`+page.svelte`'s
+           `candidatesExpCostBasis`, Σ |avg_cost × qty| over the same
+           enabled-leg basket) — see that prop's own doc above for why
+           the ratio is computed HERE rather than passed in whole.
+           `fmtExpPnlPillLabel()` renders "₹98,150 (+12.34%)", mirroring
+           `fmtDayPnlPillLabel()`'s shape. null `expPnlPct` (no usable
+           cost basis) renders ₹ only, never a fabricated 0%.
            `payoff-exp-pill--loss`/`--profit` are sign-modifier classes
            via Svelte's `class:` directive (kept separate from the
            static `class="payoff-exp-pill"` attribute so every
@@ -1766,12 +1811,15 @@
            paint straight across this pill. See the spot pill's
            comment above for the full root-cause writeup. -->
       {#if curveAtSpot != null && curveAtSpot.expiry_value != null && spot >= sMin && spot <= sMax}
-        {@const expLabel = fmtMoney(curveAtSpot.expiry_value)}
+        {@const expPnlPct = (expPnlCostBasis != null && Math.abs(expPnlCostBasis) > 0)
+          ? (curveAtSpot.expiry_value / Math.abs(expPnlCostBasis)) * 100
+          : null}
+        {@const expLabel = fmtExpPnlPillLabel(curveAtSpot.expiry_value, expPnlPct)}
         {@const expChipW = expLabel.length * 8 + 14}
         {@const expChipH = 18}
         {@const expChipY = height - PAD_B - expChipH - 3}
         {@const expIsLoss = curveAtSpot.expiry_value < 0}
-        {@const expFillVar = expIsLoss ? 'var(--algo-orange, #fb923c)' : 'var(--c-long, #4ade80)'}
+        {@const expFillVar = expIsLoss ? 'var(--algo-amber-text, #fde68a)' : 'var(--c-long, #4ade80)'}
         <!-- Navy mask underneath — same 4px outset as the spot pill's
              own mask (hosts the ring's navy gap below too). -->
         <rect x={spotX - expChipW / 2 - 4} y={expChipY - 4}
@@ -1861,15 +1909,16 @@
            other with a 1px gap — never overlapping the spot pill at
            the opposite end of the line for any chart height a real
            caller uses. Separately: when the Exp pill above is showing
-           a LOSS, it fills ORANGE (`--algo-orange`), not this pill's
-           own AMBER (`--algo-amber`) — a deliberate, confirmed choice
-           (operator: the two must be visually distinguishable at a
-           glance, while the Exp pill's loss state still stays within
-           the gold family). An earlier version of that fix used the
-           SAME amber as this pill, which collided; see the Exp pill's
-           own comment above for the full history. This pill's own
-           colour is unaffected by, and does not need to match, the
-           Exp pill's. -->
+           a LOSS, it fills a LIGHTER TINT of amber (`--algo-amber-
+           text`, #fde68a), not this pill's own base `--algo-amber`
+           (#fbbf24) — a deliberate, confirmed choice. Two rounds: the
+           first used `--algo-amber` for both (collided, fixed to
+           `--algo-orange`, which the operator then said was too far a
+           hue shift — "look SIMILAR overall... only a MINOR
+           variation"); this is the settled shade-of-the-same-colour
+           version. See the Exp pill's own comment above for the full
+           history. This pill's own colour is unaffected by, and does
+           not need to match, the Exp pill's. -->
       {#if dayPnl != null && spot > sMin && spot < sMax}
         {@const dayLabel = fmtDayPnlPillLabel(dayPnl, dayPnlPct)}
         {@const dayChipW = dayLabel.length * 8 + 14}
