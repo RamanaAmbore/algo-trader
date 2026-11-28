@@ -3979,14 +3979,16 @@ option's own expiry, 11-27, is before Dec future's 12-04):
   (GOLD/SILVER: roughly Dec/Feb/Apr/Jun/Aug/Oct; GOLDM/SILVERM: every other month on a shifted
   cycle). No commodity NAME is special-cased anywhere — the branch a root takes is a pure function
   of its own real, live instrument data.
-- **Four resolvers previously disagreed, confirmed via direct calls against the live prod data
-  before this fix**: `derivatives.lookup_future_for_option('GOLD26DEC125000CE')` returned the WRONG
-  `GOLD26DECFUT`; `derivatives.option_underlying_quote_key('GOLD27JAN125000CE')` returned
-  `MCX:GOLD27FEBFUT` while `lookup_future_for_option` on the SAME symbol returned `None` for the
-  SAME real data; `expiry._mcx_devolvement_future_symbol('GOLD26NOV125000CE')` returned
+- **Four resolvers previously disagreed — confirmed via a direct SSH call to the real still-
+  deployed pre-fix functions on prod (2026-11-28, run from this fix's own development session,
+  before any deploy of the fix), not merely inferred from a prior audit**:
+  `derivatives.lookup_future_for_option('GOLD26DEC125000CE')` returned the WRONG `GOLD26DECFUT`;
+  `derivatives.option_underlying_quote_key('GOLD27JAN125000CE')` returned `MCX:GOLD27FEBFUT` while
+  `lookup_future_for_option` on the SAME symbol returned `None`, both calls against the SAME live
+  prod instruments cache; `expiry._mcx_devolvement_future_symbol('GOLD26NOV125000CE')` returned
   `GOLD26NOVFUT`, a contract that does not exist; `expiry._future_matches_option_devolvement`
-  wrongly rejected the real (Nov option, Dec future) devolvement pair and wrongly accepted
-  (Dec option, Dec future) as a pair.
+  returned `False` for the real (Nov option, Dec future) devolvement pair and `True` for the wrong
+  (Dec option, Dec future) pair.
 - **One shared core, in `derivatives.py`.** `resolve_mcx_option_underlying_future(root,
   option_expiry, items)` is the pure, no-I/O rule — an exact-expiry comparison over the already-
   loaded instruments list, backed by a new per-root sorted-futures index
@@ -4048,13 +4050,28 @@ option's own expiry, 11-27, is before Dec future's 12-04):
   sets `row.underlying_ltp` from `option_underlying_quote_key` once per distinct option symbol — the
   SSOT every other surface (Greeks, IV, Snapshot Exp P&L, NavStrip P.expiry, Payoff overlay) reads
   from the row itself (see "Payoff chart Exp P&L basis" above). The fix therefore propagates to all
-  of them automatically; no separate per-surface change was needed. `paper.py`/`background.py`'s
-  underlying-key builders (`_paper_register_underlying`/`_bg_build_underlying_keys`) get the same
-  fix for free, same call. **Operator-visible consequence**: GOLD, GOLDM and SILVER option Greeks,
-  IV calibration, `spot_anchor_contract` and Snapshot/Payoff spot anchors now move by the real
-  futures BASIS between the wrongly-assumed same-month contract and the real one (confirmed live:
-  about ₹2,100 between GOLD26DECFUT and GOLD27FEBFUT on 2026-11-28) — this is the fix taking effect,
-  not a regression.
+  of them automatically; no separate per-surface change was needed. **Operator-visible consequence**:
+  GOLD, GOLDM and SILVER option Greeks, IV calibration, `spot_anchor_contract` and Snapshot/Payoff
+  spot anchors now move by the real futures BASIS between the wrongly-assumed same-month contract
+  and the real one (confirmed live: about ₹2,100 between GOLD26DECFUT and GOLD27FEBFUT on
+  2026-11-28) — this is the fix taking effect, not a regression.
+- **Confirmed regression, NOT fixed here — the per-root `spot_prices` map can now collide across
+  two held months of the SAME root.** `background.py:_bg_build_underlying_keys`/`paper.py:_paper_
+  register_underlying` do NOT "get the same fix for free" — an earlier draft of this entry claimed
+  they did; that was wrong. Both build `{root: ltp_key}` via `setdefault`, ONE key per root,
+  first-seen wins by `.unique()` iteration order. BEFORE this fix, a GOLD Nov option and a GOLD Dec
+  option both resolved to the SAME `GOLD26DECFUT` — no collision, by coincidence of the old bug.
+  AFTER this fix, Nov resolves to `GOLD26DECFUT` and Dec resolves to `GOLD27FEBFUT` — two genuinely
+  different keys competing for the one `spot_prices["GOLD"]` slot. `expiry.classify_from_context()`
+  (line `o.underlying_ltp = float(spot_prices.get(o.underlying) or 0.0)`) reads this per-root map, so
+  the `expiry-mcx-risk-alert` condition resolver can price one of the two months' expiring legs
+  against the WRONG future — off by the real futures basis (~₹2,100 on GOLD), enough to flip a leg
+  across the 2% NTM band and risk a false all-clear. The live auto-close path
+  (`ExpiryEngine.scan_positions()` → `_fetch_underlying_ltps`/`_mcx_front_month_symbol`) is NOT
+  affected — it resolves its own front-month spot independently, per account, not through this map.
+  This is a residual this fix INTRODUCES, not a pre-existing one — flagged for an operator decision
+  (e.g. keying `spot_prices` by `(root, month)` or reading each row's own `underlying_ltp` where
+  already available), not fixed here.
 - **Known residual, NOT fixed here — `_commodity_spot_4b`'s walk-forward fallback
   (`options_helpers.py`).** Reached only when `lookup_future_for_option`/`lookup_mcx_future_for_
   expiry` both fail to resolve a price (e.g. a transient quote failure, or the option itself isn't
@@ -4071,17 +4088,27 @@ option's own expiry, 11-27, is before Dec future's 12-04):
   (itself correct when given a REAL expiry) could in principle be fed the unsafe approximate date
   and roll a verified-monthly commodity like CRUDEOIL past its own real future. Pre-existing, not
   introduced by this fix; flagged, not fixed.
-- **Frontend.** `resolveUnderlying.js`/`findNearestFuture` (`instruments.js`) deliberately resolve a
-  root to its FRONT-MONTH future for chart-anchor purposes (Snapshot/Payoff/NavStrip spot-line
-  consistency) — an existing, operator-confirmed decision distinct from this fix's per-OPTION
-  devolvement/pricing target, and left unchanged. No frontend code independently reconstructs a
-  `${root}${mon}FUT` resolution the way the backend's broken resolvers did — `decomposeSymbol.js`'s
-  `composeMonthToken` builds only a DISPLAY label, never a quote key. The one real, operator-visible
-  gap this fix surfaces for the frontend: before a GOLD/SILVER option's real settlement future is
-  even listed on MCX (e.g. a Dec option analysed while only the Dec future, not yet Feb, is listed),
-  the frontend's front-month chart anchor and the backend's real per-option pricing anchor can show
-  two different contracts. This is a known, pre-existing front-month-vs-real-underlying gap — an
-  operator decision to resolve, not a defect this fix introduces or closes.
+- **Frontend — one pre-existing deliberate design, one NEW regression risk this fix introduces,
+  both flagged for the frontend agent's domain, neither fixed here.** `resolveUnderlying.js`/
+  `findNearestFuture` (`instruments.js`) deliberately resolve a root to its FRONT-MONTH future for
+  chart-anchor purposes (Snapshot/Payoff/NavStrip spot-line consistency) — an existing,
+  operator-confirmed decision distinct from this fix's per-OPTION devolvement/pricing target, and
+  left unchanged; no frontend code independently reconstructs a `${root}${mon}FUT` resolution the
+  way the backend's broken resolvers did (`decomposeSymbol.js`'s `composeMonthToken` builds only a
+  DISPLAY label, never a quote key). Separately, confirmed by reading the real code (not merely
+  inferred): `pageLoad.js:resolveAnchorPollSpot()` matches a strategy leg to the backend's
+  `spot_anchor_contract` by comparing `decomposeSymbol(...).month` — the LEG's own option-symbol
+  month token — against the anchor future's month token. Before this fix, an MCX option's own month
+  and its (wrongly) same-month-resolved future always matched. After this fix, for GOLD/GOLDM/
+  SILVER/SILVERM specifically, a leg's own month token can never equal its REAL anchor future's
+  month token (that is now exactly the condition under which the two differ), so `anchorMatch` stays
+  `null` and the function silently falls through to "first enabled candidate" instead — reopening,
+  for a MIXED-MONTH GOLD/GOLDM/SILVER/SILVERM basket specifically, the exact TDAY-at-spot-vs-curve-
+  anchor mismatch the 2026-10-23 fix (item 3F, "TDAY-at-spot anchors to the backend's curve anchor")
+  closed. A single-month basket is unaffected (the fallback happens to land on the only candidate
+  present). Display-only (the Payoff chart's TDAY marker), not Greeks/P&L. A correct fix needs each
+  leg's own resolved underlying contract exposed by the backend, which is a cross-layer change —
+  explicitly left for the frontend agent, not attempted here.
 - Tests: `test_mcx_bimonthly_option_underlying_spot_key.py` (rewritten — the skip-list pinning tests
   are gone, replaced with the real rule's behaviour, the GOLD Dec→Feb case, and the CRUDEOIL
   approximate-expiry-hazard regression), `test_mcx_option_future_resolver_unification.py` (new — the
@@ -6669,6 +6696,7 @@ now caches + returns a `stale` flag; `/api/nav/by-account` masks `errors` for no
 | Auto-staged hedge leg (`hedge_pct`) | `backend/api/algo/hedge_strike.py` + `backend/api/algo/actions_live.py:_action_place_order` (hedge helpers) + `frontend/src/lib/order/OptionChainTab.svelte` (Hedge checkbox) + `docs/specs/AGENTS_GRAMMAR_EBNF.md` (spec) |
 | Alert identity line + email subject ("Alert:" label) | `backend/shared/helpers/alert_utils.py:dispatch_payload` (merged `alert_line`) + `_email_alert_body` |
 | MCX real per-contract expiry (live freeze filter) | `expiry_freeze.py:_mcx_future_real_expiry` |
+| MCX option-to-future devolvement/pricing resolution (the one shared rule) | `backend/api/algo/derivatives.py:resolve_mcx_option_underlying_future` (pure core) + `_mcx_futures_by_root_index` (per-root cache) — consumed by `lookup_future_for_option`/`_resolve_monthly_option_future`, `option_underlying_quote_key`/`_mcx_nearest_future_symbol`, and `backend/api/algo/expiry.py:_mcx_devolvement_future_symbol`/`_future_matches_option_devolvement` |
 | MCX DST-aware non-agri close time (23:30 in-DST / 23:55 winter) | `backend/api/algo/derivatives.py:mcx_non_agri_close_time`, used by `options.py` (`/analytics`, `/strategy-analytics`, `/chain-snapshot`) and `backend/api/algo/expiry.py` (`ExpiryEngine._compute_theta`, `_parse_segment_close_times` via `resolve_dst_aware_sessions`). Self-maintaining `exchange_schedule` DB sync wired: `broker_apis.py:_sync_mcx_dst_close_time_coro` in `background.py:_task_holiday_refresh` — confirmed live on dev (`close_time: 23:55:00` queried directly from `exchange_schedule`); prod still on `dev` only, pending the operator's "deploy" (see CLAUDE.md entry's "Live DB state" bullet). Order-placement gate: `date_time_utils.py:resolve_dst_aware_sessions`, used by `_segment_is_open()` and `agent_engine.py:_ae_segment_flags` — confirmed on dev via the real `_ticket_gate_market_hours_and_align_price()` at 23:40/23:56 IST on a genuine future trading day. Ticker connectivity window (idle badge, first-connect restart tick, SessionGuard cold-start catch-up, stop-ticker reason text): `backend/api/background.py:_ticker_window_end`, used by `get_ticker_calendar_status`, `_ds_tick_ticker_restart`, `_sg_recover_ticker_connect`, and `_snapshot_stop_ticker` |
 | Cross-midnight snapshot/settlement trigger resolution (exchange_clock.py) | `backend/api/helpers/exchange_clock.py:_effective_gate_rows_for_date` / `_anchor_snapshot_datetime` / `_effective_snapshot_day_offset` |
 | Options expiry-curve cache (leg-curve cache, bypassed at eval_T<=0) | `backend/api/routes/options.py:_strategy_compute_curves` |
