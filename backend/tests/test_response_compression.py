@@ -30,8 +30,20 @@ def test_compression_config_excludes_the_sse_stream_endpoint():
     """GET /api/quotes/stream must never be compressed — gzip's
     compression middleware buffers output to build compressed chunks,
     which would defeat (or outright break) the stream's whole point of
-    flushing each tick immediately."""
-    assert compression_config.exclude == "/api/quotes/stream"
+    flushing each tick immediately.
+
+    `exclude` became a list (2026-11-28, payoff-clip video generator)
+    when /api/derivatives/payoff-clip was added to it — see the next
+    test. This assertion was updated in the same change, not loosened:
+    it still requires the SSE path to be excluded."""
+    assert "/api/quotes/stream" in compression_config.exclude
+
+
+def test_compression_config_excludes_the_payoff_clip_endpoint():
+    """POST /api/derivatives/payoff-clip's response body is an
+    already-H.264-compressed MP4 (backend/api/algo/payoff_clip.py) —
+    gzipping compressed binary wastes CPU for no size benefit."""
+    assert "/api/derivatives/payoff-clip" in compression_config.exclude
 
 
 @pytest.mark.asyncio

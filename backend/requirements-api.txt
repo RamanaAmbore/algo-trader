@@ -62,3 +62,15 @@ pytest-json-report>=1.5
 # the output. Optional at runtime — the script falls back gracefully
 # if pikepdf is absent.
 pikepdf>=8.0
+
+# Payoff-clip video generator (`backend/api/algo/payoff_clip.py`,
+# `POST /api/derivatives/payoff-clip`). matplotlib renders each frame via
+# its object-oriented Figure/FigureCanvasAgg API (never pyplot — not
+# thread-safe under asyncio.to_thread); imageio-ffmpeg bundles its own
+# ffmpeg binary so no system ffmpeg install is required on the server.
+# matplotlib was already present in the dev venv (likely a transitive
+# dependency of something else in this file) but had never been declared
+# explicitly before this — pinning the floor here so a fresh venv install
+# doesn't silently lose it.
+matplotlib>=3.8
+imageio-ffmpeg>=0.5

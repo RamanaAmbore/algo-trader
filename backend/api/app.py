@@ -68,6 +68,7 @@ from backend.api.routes.lab import (
 from backend.api.routes.economic import EconomicController
 from backend.api.routes.charts import ChartsController
 from backend.api.routes.options import OptionsController
+from backend.api.routes.derivatives import DerivativesController
 from backend.api.routes.alerts import AlertsController
 from backend.api.routes.health import HealthController, PersistenceAdminController, BrokerHealthController, BrokerConnectionEventsController
 from backend.api.routes.pnl import PnLController
@@ -233,6 +234,7 @@ _route_handlers = [
     PerfController,
     ChartsController,
     OptionsController,
+    DerivativesController,
     BrokersController,
     HedgeProxiesController,
     ExchangeScheduleController,
@@ -808,7 +810,15 @@ if _perf_stats.is_enabled():
 # an HTTP response under the hood, not WEBSOCKET, so it is NOT
 # auto-excluded by scope) — this exclude pattern is the only thing that
 # actually protects it.
-compression_config = CompressionConfig(backend="gzip", exclude="/api/quotes/stream")
+#
+# Also excludes /api/derivatives/payoff-clip — its response body is an
+# already-H.264-compressed MP4 (backend/api/algo/payoff_clip.py); gzipping
+# compressed binary wastes CPU for no size benefit and the operator-facing
+# cost of that waste scales with RENDER_SEMAPHORE's own concurrency cap.
+compression_config = CompressionConfig(
+    backend="gzip",
+    exclude=["/api/quotes/stream", "/api/derivatives/payoff-clip"],
+)
 
 app = Litestar(
     route_handlers=_route_handlers,
