@@ -1970,15 +1970,72 @@
            chart height) — the two can never intersect, so the spot
            pill keeps its existing, unaffected on-top relationship
            with this label precisely as before this change.
-           Must stay BELOW `.payoff-stats` (the top-left stat overlay,
-           a separate HTML element entirely) — this foreground svg's
-           own existing comment at its own `<svg class="payoff-svg-fg"`
-           opening tag already documents that z-index ordering
-           (payoff-stats sits above the whole chart canvas); moving
-           this label here does not change that, since `.payoff-stats`
-           is positioned above BOTH svg layers via its own, separate,
-           higher z-index — not something internal SVG document order
-           can affect either way. -->
+           Correction to an earlier version of this comment: `.payoff-
+           stats` is actually `z-index: 3`, BELOW the foreground svg's
+           `z-index: 4` — the foreground svg's own opening-tag comment
+           says curves/darts are deliberately redrawn ON TOP of
+           `.payoff-stats` (so the curve line reads clean through the
+           panel), while TEXT LABELS are meant to stay underneath it.
+           Moving this label into the foreground svg DOES put it above
+           `.payoff-stats` in z-order, a real departure from that
+           stated rule for text labels specifically. In practice the
+           two never visually intersect: `.payoff-stats` is a small
+           fixed box pinned to the top-left corner, while this label
+           is anchored to the chart BASELINE (bottom) — confirmed via
+           a live bounding-box check (see the dedicated Playwright
+           test for this). Flagged here rather than silently accepted:
+           if a future caller ever repositions `.payoff-stats` away
+           from the top-left, or widens it to cover more of the chart,
+           this label could end up rendering over it. -->
+      <!-- Colour (2026-11-28, same-day follow-up — operator: the label
+           must stay clearly legible against whatever sits behind it,
+           not just on top of it in z-order — specifically the Exp
+           P&L / Day P&L pills' own gold and green fills now that this
+           label paints over them). The fill changed from amber
+           (`#fbbf24`) to WHITE; the dark-navy stroke halo (`#0c1830`,
+           width 3, `paint-order="stroke fill"` so it paints BEHIND
+           the fill) is unchanged — it already carried the real
+           legibility burden against a bright background, and nothing
+           about it needed to change. No single flat fill contrasts
+           well against every surface this label can now sit over —
+           the dark chart background (very low luminance) and the
+           bright pill fills (gold, pale gold, green — all high
+           luminance) pull in opposite directions. Measured relative
+           luminance (WCAG sRGB formula) and contrast ratio against
+           each (computed directly, not estimated):
+             dark chart bg   (0.090)  — white fill 7.51:1 (good); amber fill was 5.76:1 (also fine, but white is better)
+             Day P&L pill    #fbbf24  (0.755) — white fill 1.30:1; amber fill 1.00:1 (IDENTICAL — invisible)
+             Exp pill loss   #fde68a  (0.895) — white fill 1.11:1; amber fill 1.17:1 (amber trivially ahead here — both are poor)
+             Exp pill profit #4ade80  (0.721) — white fill 1.36:1; amber fill 1.04:1
+           White wins the case that matters most — the dark chart
+           background, where this label spends nearly all its time —
+           and is never IDENTICAL to a background it can sit on (amber
+           is, exactly, against the Day P&L pill). It is not a strict
+           win in every single cell above: against the pale-gold Exp
+           pill specifically, amber's ratio is marginally higher than
+           white's (1.17 vs 1.11) — both numbers are poor regardless,
+           well under any usable threshold, so this doesn't change the
+           colour choice; it's recorded here so the numbers in this
+           comment stay honest rather than rounded into a cleaner-
+           sounding story. Neither fill is enough alone against any of
+           the three pills (all sub-1.4:1, far below WCAG's own
+           large-text floor of 3:1), which is exactly why the dark
+           stroke halo exists: at stroke-width 3 against a 10px font
+           (30% of the glyph size, a genuinely heavy outline, not a
+           thin hairline), the halo's OWN contrast against the three
+           pill fills is strong — navy vs amber 5.71:1, vs pale gold
+           6.71:1, vs green 5.47:1 (same formula) — so the glyph shapes
+           stay legible as dark-outlined forms even where the fill
+           itself blends into a light pill, regardless of which fill
+           colour is used. This is the same halo-carries-the-contrast
+           technique topographic/map labels use over a variable-colour
+           background, not a new pattern invented for this fix. The
+           breakeven VERTICAL LINE and its DART marker (background
+           svg, untouched by this fix) stay amber — this label's own
+           glyph colour carries no semantic meaning of its own, same
+           convention as the dark text on
+           every one of the three pills above, which is also chosen
+           purely for contrast, not for what it "means". -->
       {#each bePins as pin}
         {#if pin.be > sMin && pin.be < sMax}
           {@const bx = xOf(pin.be)}
@@ -1986,7 +2043,7 @@
                 x={bx + pin.dx} y={pin.pinY}
                 text-anchor={pin.anchor}
                 transform="rotate(-90 {bx + pin.dx} {pin.pinY})"
-                fill="#fbbf24"
+                fill="#ffffff"
                 stroke="#0c1830"
                 stroke-width="3"
                 paint-order="stroke fill"

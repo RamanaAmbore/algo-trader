@@ -577,6 +577,33 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     expect(beLabelFgIdx, 'BE label must come after the Day P&L pill').toBeGreaterThan(dayPillFgIdx);
   });
 
+  test('SOURCE (2026-11-28 contrast follow-up): the breakeven label fill is white, with its existing dark-navy halo unchanged', () => {
+    // Operator follow-up to the z-order fix above: painting the label
+    // on top of the pills isn't enough — it must also stay legible
+    // against them. The old amber (#fbbf24) fill was IDENTICAL to the
+    // Day P&L pill's own fill (contrast ratio exactly 1.00:1 —
+    // genuinely invisible, not merely "low contrast"). Fixed to white,
+    // which is never identical to any of the three pill fills and is
+    // strictly better against the dark chart background this label
+    // spends most of its time over. See the label's own in-file
+    // comment for the full measured-contrast table and why the dark
+    // stroke halo (unchanged) carries the real legibility burden
+    // against the bright pills regardless of fill colour.
+    const src = readFileSync(PAYOFF_PATH, 'utf8');
+    const labelIdx = src.indexOf('class="payoff-be-label-text"');
+    expect(labelIdx, 'BE label markup not found').toBeGreaterThan(-1);
+    const block = src.slice(labelIdx, labelIdx + 350);
+
+    expect(block).toMatch(/fill="#ffffff"/);
+    expect(block).not.toMatch(/fill="#fbbf24"/);
+    // The halo is unchanged — same colour, same width, same paint
+    // order (stroke painted first/behind, so it reads as an outline
+    // around the fill, not a colour mix).
+    expect(block).toMatch(/stroke="#0c1830"/);
+    expect(block).toMatch(/stroke-width="3"/);
+    expect(block).toMatch(/paint-order="stroke fill"/);
+  });
+
   test('LIVE (2026-11-28 z-order fix): the breakeven label, when rendered, comes after both the Exp and Day P&L pills in real DOM order (not element-at-point — the fg svg is pointer-events:none)', async ({ page }) => {
     // breakevens: [spot] in gotoNiftyStrategy is meant to put the BE
     // line (and its label) at the SAME x as the pills, reproducing the
@@ -664,6 +691,40 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
       statsBox.y + statsBox.height <= beBox.y
     );
     expect(overlaps, `BE label box ${JSON.stringify(beBox)} must not intersect .payoff-stats box ${JSON.stringify(statsBox)}`).toBe(false);
+  });
+
+  test('LIVE (2026-11-28 contrast follow-up): the breakeven label, when rendered, computes to white fill with its dark-navy halo — never the Day P&L pill\'s own amber', async ({ page }) => {
+    // Same tolerant pattern as the two z-order LIVE tests above — this
+    // harness does not reliably render a breakeven marker (a pre-
+    // existing, unrelated gap; see those tests' own comments). When a
+    // label IS present, this confirms the real computed style, not
+    // just the source text, actually resolves to white-on-dark-halo —
+    // and is never literally the Day P&L pill's own amber, which was
+    // the exact invisible-text defect this fix closes.
+    await gotoNiftyStrategy(page, { expPnl: 2345, todayPnl: 1500 });
+
+    const beLabel = page.locator('.payoff-be-label-text').first();
+    const beCount = await beLabel.count();
+    if (beCount === 0) {
+      test.info().annotations.push({
+        type: 'skip-reason',
+        description: 'No breakeven label rendered under this fixture — a pre-existing, unrelated pipeline gap; the colour assertion cannot run without a real label.',
+      });
+      return;
+    }
+    const style = await beLabel.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { fill: cs.fill, stroke: cs.stroke, strokeWidth: cs.strokeWidth };
+    });
+    const dayPill = page.locator('.payoff-day-pnl-pill').first();
+    const dayFill = await dayPill.evaluate((el) => getComputedStyle(el).fill).catch(() => null);
+
+    expect(style.fill, 'BE label fill must be white').toBe('rgb(255, 255, 255)');
+    expect(style.stroke, 'BE label halo must be the unchanged dark navy').toBe('rgb(12, 24, 48)');
+    expect(parseFloat(style.strokeWidth)).toBeGreaterThan(0);
+    if (dayFill != null) {
+      expect(style.fill, 'BE label fill must never equal the Day P&L pill\'s own amber fill').not.toBe(dayFill);
+    }
   });
 
   test('LIVE (2026-11-27 same-day follow-up): a curve forced to the pill\'s own y-band no longer paints across it', async ({ page }) => {
