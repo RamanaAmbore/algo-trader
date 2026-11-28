@@ -70,13 +70,18 @@
  * construction. The bottom Exp P&L pill is therefore no longer a
  * translucent sky wash — it is now the SAME solid-fill + dark-text +
  * separate-ring construction as the top spot pill, with its fill
- * colour driven by the sign of `curveAtSpot.expiry_value`: gold
- * (`--algo-amber`) for a loss, green (`--c-long`) for a profit — the
- * same colour this value already renders in, one row up, in the
- * Exp P&L stat row. The spot pill itself is UNCHANGED. See the Exp
- * P&L pill's own in-file comment in OptionsPayoff.svelte for the full
- * rationale, including a flagged (not fixed) collision with the
- * separate, always-gold Day P&L pill.
+ * colour driven by the sign of `curveAtSpot.expiry_value`: green
+ * (`--c-long`) for a profit — the same colour this value already
+ * renders in, one row up, in the Exp P&L stat row — and, for a loss,
+ * gold-family orange (`--algo-orange`), NOT the same amber
+ * (`--algo-amber`) the separate, always-gold Day P&L pill uses. The
+ * first version of this fix used amber for the loss state too, which
+ * made the two pills visually identical whenever this one showed a
+ * loss; the operator confirmed the fix on a follow-up pass: pick a
+ * distinct tint within the gold family rather than the identical hue.
+ * The spot pill itself is UNCHANGED throughout. See the Exp P&L
+ * pill's own in-file comment in OptionsPayoff.svelte for the full
+ * rationale.
  *
  * Reuses the same mock-endpoint pattern as
  * `derivatives_payoff_dart_number_parity.spec.js` (flat payoff curve,
@@ -206,11 +211,12 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const src = readFileSync(PAYOFF_PATH, 'utf8');
     const pillIdx = src.indexOf('Exp P&L pill — bottom of chart');
     expect(pillIdx, 'bottom Exp P&L pill comment not found').toBeGreaterThan(-1);
-    // Widened from 4400 → 6400 (2026-11-28, loss/profit colour fix):
-    // the pill's own comment grew again to document the sign-driven
-    // colour and the known Day-P&L-pill collision, pushing the actual
-    // <rect>/<text> markup further from the comment's start index.
-    const block = src.slice(pillIdx, pillIdx + 6400);
+    // Widened from 4400 → 6400 → 7000 (2026-11-28, loss/profit colour
+    // fix, then the orange-vs-amber follow-up): the pill's own comment
+    // grew again each time to document the sign-driven colour and the
+    // distinct-gold-tint rationale, pushing the actual <rect>/<text>
+    // markup further from the comment's start index.
+    const block = src.slice(pillIdx, pillIdx + 7000);
 
     // Same guard shape as the spot pill (spot >= sMin && spot <= sMax),
     // plus the curve must actually be resolved.
@@ -431,6 +437,29 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const profitFill = await expPillProfit.evaluate((el) => getComputedStyle(el).fill);
 
     expect(lossFill, 'loss and profit fills must never be the same colour').not.toBe(profitFill);
+  });
+
+  test('LIVE (2026-11-28 follow-up): the Exp P&L pill\'s loss colour is distinct from the separate, always-gold Day P&L pill', async ({ page }) => {
+    // Regression guard for the exact collision the operator flagged:
+    // the first version of this fix used `--algo-amber` for the Exp
+    // pill's loss state too, making it visually identical to the
+    // separate Day P&L pill (gold, sign-independent, stacked 27px
+    // above) whenever the Exp pill was in a loss. `dayPnl` must be set
+    // too so the Day P&L pill actually renders alongside the loss Exp
+    // pill, reproducing the real stacked-collision scenario, not just
+    // checking each pill in isolation.
+    await gotoNiftyStrategy(page, { expPnl: -2345, todayPnl: -1500 });
+
+    const expPill = page.locator('.payoff-exp-pill').first();
+    const dayPill = page.locator('.payoff-day-pnl-pill').first();
+    await expect(expPill).toBeVisible({ timeout: 15_000 });
+    await expect(dayPill).toBeVisible({ timeout: 15_000 });
+
+    const fillOf = async (locator) => locator.evaluate((el) => getComputedStyle(el).fill);
+    const expFill = await fillOf(expPill);
+    const dayFill = await fillOf(dayPill);
+
+    expect(expFill, 'Exp pill (loss) must not share the Day P&L pill\'s always-gold fill').not.toBe(dayFill);
   });
 
   test('SOURCE (2026-11-27 same-day follow-up): both pills live in the foreground svg, never the background one, so a curve/dart/vertical-spot-line can never paint over them', () => {

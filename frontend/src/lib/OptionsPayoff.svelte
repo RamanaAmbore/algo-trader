@@ -1728,21 +1728,27 @@
            Colour is sign-driven, computed from the SAME
            `curveAtSpot.expiry_value` this pill already reads — no
            second comparison, no second figure. A LOSS (`< 0`) fills
-           gold/amber (`--algo-amber`) — the operator's explicit ask.
-           A PROFIT (`>= 0`) fills green (`--c-long`) — the SAME colour
-           this exact value already renders in, one row up, in the
-           Exp P&L stat-overlay row (`.ps-v.ps-pos`); reused per the
-           operator's own instruction to keep the pill's existing
-           profit colour rather than invent a new one. The two states
-           are therefore never the same colour.
-           Known collision, flagged not fixed (out of scope for this
-           change): the Day P&L pill below is a SEPARATE pill that is
-           always gold regardless of its own sign (by deliberate,
-           separately-confirmed design — see its own comment below).
-           When THIS pill is in a loss, it is visually identical in
-           hue to that always-gold pill stacked 27px above it. Fixing
-           that, if wanted, needs an explicit operator decision on the
-           Day P&L pill's own design — not made here.
+           ORANGE (`--algo-orange`, #fb923c) — still a warm gold-family
+           tone per the operator's original "gold palette" ask, but a
+           DIFFERENT shade from the always-gold/amber (`--algo-amber`,
+           #fbbf24) Day P&L pill stacked 27px above (same construction,
+           see its own comment below). The first version of this fix
+           used `--algo-amber` for the loss state too, which made the
+           two pills visually identical whenever this one showed a
+           loss — flagged in that version's own comment, then resolved
+           here on explicit operator confirmation: pick a distinct
+           tint within the gold family rather than the identical hue.
+           Orange is unclaimed on THIS chart (it is used for ITM-strike
+           wash on the Chain tab, an unrelated surface) and reads as
+           visibly different from amber at a glance while both still
+           sit in the same warm-gold family.
+           A PROFIT (`>= 0`) fills green (`--c-long`) — UNCHANGED by
+           this revision. Still the SAME colour this exact value
+           already renders in, one row up, in the Exp P&L stat-overlay
+           row (`.ps-v.ps-pos`); reused per the operator's own
+           instruction to keep the pill's existing profit colour
+           rather than invent a new one. The two states (and the two
+           pills) are therefore never the same colour.
            Sky is no longer used for this pill's FILL. It remains the
            chart-wide meaning for the expiry curve stroke, the expiry
            dart and the legend dart below, none of which this change
@@ -1765,7 +1771,7 @@
         {@const expChipH = 18}
         {@const expChipY = height - PAD_B - expChipH - 3}
         {@const expIsLoss = curveAtSpot.expiry_value < 0}
-        {@const expFillVar = expIsLoss ? 'var(--algo-amber, #fbbf24)' : 'var(--c-long, #4ade80)'}
+        {@const expFillVar = expIsLoss ? 'var(--algo-orange, #fb923c)' : 'var(--c-long, #4ade80)'}
         <!-- Navy mask underneath — same 4px outset as the spot pill's
              own mask (hosts the ring's navy gap below too). -->
         <rect x={spotX - expChipW / 2 - 4} y={expChipY - 4}
@@ -1855,9 +1861,15 @@
            other with a 1px gap — never overlapping the spot pill at
            the opposite end of the line for any chart height a real
            caller uses. Separately: when the Exp pill above is showing
-           a LOSS, it is now the same gold hue as this pill — a known,
-           flagged collision documented on the Exp pill's own comment,
-           not fixed here. -->
+           a LOSS, it fills ORANGE (`--algo-orange`), not this pill's
+           own AMBER (`--algo-amber`) — a deliberate, confirmed choice
+           (operator: the two must be visually distinguishable at a
+           glance, while the Exp pill's loss state still stays within
+           the gold family). An earlier version of that fix used the
+           SAME amber as this pill, which collided; see the Exp pill's
+           own comment above for the full history. This pill's own
+           colour is unaffected by, and does not need to match, the
+           Exp pill's. -->
       {#if dayPnl != null && spot > sMin && spot < sMax}
         {@const dayLabel = fmtDayPnlPillLabel(dayPnl, dayPnlPct)}
         {@const dayChipW = dayLabel.length * 8 + 14}

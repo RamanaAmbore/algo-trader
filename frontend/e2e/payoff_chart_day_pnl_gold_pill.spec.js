@@ -196,7 +196,11 @@ test.describe('Payoff chart — gold Day P&L bottom-of-spot-line decoration (202
     const src = readFileSync(PAYOFF_PATH, 'utf8');
     const pillIdx = src.indexOf('Z-layer 13: Day P&L');
     expect(pillIdx, 'gold Day P&L pill comment block not found').toBeGreaterThan(-1);
-    const block = src.slice(pillIdx, pillIdx + 4200);
+    // Widened 4200 → 4500 (2026-11-28, Exp-pill orange-vs-amber
+    // follow-up): this pill's own comment grew a cross-reference
+    // paragraph explaining why the Exp pill's loss state is orange,
+    // not this pill's amber, pushing the actual markup further out.
+    const block = src.slice(pillIdx, pillIdx + 4500);
 
     expect(block).toMatch(/\{#if dayPnl != null && spot > sMin && spot < sMax\}/);
     expect(block).toMatch(/\{@const dayLabel = fmtDayPnlPillLabel\(dayPnl, dayPnlPct\)\}/);
