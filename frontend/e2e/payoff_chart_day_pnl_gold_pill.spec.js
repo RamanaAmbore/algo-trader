@@ -192,14 +192,15 @@ test.describe('Payoff chart — gold Day P&L bottom-of-spot-line decoration (202
     expect(textBlock).not.toMatch(/fill="var\(--algo-amber/);
   });
 
-  test('SOURCE: the gold pill is gated the same way as the spot/Exp pills, positioned above the Exp P&L pill, and is the LAST child painted in the foreground svg', () => {
+  test('SOURCE: the gold pill is gated the same way as the spot/Exp pills, positioned above the Exp P&L pill, and paints after both of them in the foreground svg', () => {
     const src = readFileSync(PAYOFF_PATH, 'utf8');
     const pillIdx = src.indexOf('Z-layer 13: Day P&L');
     expect(pillIdx, 'gold Day P&L pill comment block not found').toBeGreaterThan(-1);
-    // Widened 4200 → 4500 (2026-11-28, Exp-pill orange-vs-amber
-    // follow-up): this pill's own comment grew a cross-reference
-    // paragraph explaining why the Exp pill's loss state is orange,
-    // not this pill's amber, pushing the actual markup further out.
+    // Widened 4200 → 4500 (2026-11-28, Exp-pill colour-tint follow-up):
+    // this pill's own comment grew a cross-reference paragraph
+    // explaining why the Exp pill's loss state is a lighter amber
+    // tint, not this pill's base amber, pushing the actual markup
+    // further out.
     const block = src.slice(pillIdx, pillIdx + 4500);
 
     expect(block).toMatch(/\{#if dayPnl != null && spot > sMin && spot < sMax\}/);
@@ -214,8 +215,12 @@ test.describe('Payoff chart — gold Day P&L bottom-of-spot-line decoration (202
     expect(fgBlock).toMatch(/class="payoff-day-pnl-pill"/);
 
     // Document order inside the fg svg: spot pill, then Exp P&L pill,
-    // then the new gold pill — each later one painting on top of the
-    // ones before it, and the gold pill last of all three.
+    // then the gold pill — each later one painting on top of the ones
+    // before it. The gold pill is no longer the LAST child of the
+    // whole foreground svg as of 2026-11-28 (the breakeven label text
+    // now follows it — see payoff_chart_exp_pnl_pill_marks_and_legend
+    // .spec.js for that test), but it must still paint after both the
+    // spot and Exp pills.
     const spotPillIdx = fgBlock.indexOf('class="payoff-spot-pill"');
     const expPillIdx  = fgBlock.indexOf('class="payoff-exp-pill"');
     const dayPillIdx  = fgBlock.indexOf('class="payoff-day-pnl-pill"');

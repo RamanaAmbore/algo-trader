@@ -1339,12 +1339,14 @@
       {/if}
 
       <!-- Breakeven markers — full-height amber vertical line + a
-           horizontal pill pinned ABOVE the chart top edge so the
-           label reads left-to-right without any head-tilt.
-           A thin connector line drops from the pill bottom to PAD_T
-           to visually link pill → vertical. Two BEs within 60 px
-           stack vertically (level-0 at PAD_T-14, level-1 at PAD_T-36)
-           so their pills never collide. -->
+           Kite-style dart at the curve intersection. The LABEL
+           itself is NOT rendered here any more — see the dedicated
+           foreground-svg block near the Day P&L pill below, and that
+           block's own comment for why. (Historical note: an older
+           version of this comment said the label sat "pinned ABOVE
+           the chart top edge"; the real `pinY` formula below has
+           always anchored it to the BASELINE, growing upward INTO
+           the plot — the comment was stale, not the code.) -->
       {#each bePins as pin}
         {#if pin.be > sMin && pin.be < sMax}
           {@const bx = xOf(pin.be)}
@@ -1372,23 +1374,6 @@
                   fill="#fbbf24" stroke="#0c1830" stroke-width="0.75"
                   fill-opacity="0.85"
                   pointer-events="none"/>
-          <!-- BE label — vertical (reads bottom-to-top), pivot 4px
-               left/right of the BE line so adjacent BEs alternate
-               sides and never collide with each other or with the
-               spot marker between them. text-anchor="start" + a
-               -90° rotation around the pivot makes the text grow
-               UPWARD from pinY into the plot area. -->
-          <text x={bx + pin.dx} y={pin.pinY}
-                text-anchor={pin.anchor}
-                transform="rotate(-90 {bx + pin.dx} {pin.pinY})"
-                fill="#fbbf24"
-                stroke="#0c1830"
-                stroke-width="3"
-                paint-order="stroke fill"
-                font-size="10" font-weight="700"
-                style="font-family: var(--font-numeric)">
-            {pin.label}
-          </text>
         {/if}
       {/each}
 
@@ -1953,6 +1938,64 @@
           {dayLabel}
         </text>
       {/if}
+
+      <!-- Breakeven LABEL text, moved here from the background svg
+           (2026-11-28, operator: the Exp P&L and Day P&L pills must
+           sit BEHIND the breakeven label — it must never be
+           obscured/covered by either pill). Root cause: `bePins`'s
+           own `pinY = (height - PAD_B) - 6` anchors the label to the
+           chart BASELINE, growing UPWARD into the plot from there
+           (see the bePins derivation's own comment) — directly into
+           the exact vertical band the Exp P&L pill (`expChipY` ≈
+           baseline−21) and Day P&L pill (`dayChipY` ≈ baseline−48)
+           occupy, not near the chart's top edge as an older, since-
+           corrected comment on the background block used to claim.
+           When a breakeven coincides with (or sits near) the current
+           spot — the exact fixture every Playwright spec in this
+           suite already uses, `breakevens: [spot]` — the vertical
+           line and its label land at the SAME x as the pills too.
+           The dashed vertical line and the three dart circle markers
+           stay in the BACKGROUND svg (`.payoff-svg`), unchanged — only the
+           label TEXT moves. There is no background copy of the text
+           left behind: rendering it twice would double-paint the
+           stroke halo and give the label two render sites, which
+           this file's C1-invariant convention (one render site per
+           value) explicitly rejects elsewhere.
+           Placed as the LAST children of this foreground svg — AFTER
+           the Exp P&L and Day P&L pills above, so the label paints on
+           top of both of them. The SPOT pill does NOT need to move:
+           it sits at `spotChipY = PAD_T + 3`, while even the
+           tallest/longest BE label reaches only to roughly
+           baseline−22 at most (a short vertical run, not the whole
+           chart height) — the two can never intersect, so the spot
+           pill keeps its existing, unaffected on-top relationship
+           with this label precisely as before this change.
+           Must stay BELOW `.payoff-stats` (the top-left stat overlay,
+           a separate HTML element entirely) — this foreground svg's
+           own existing comment at its own `<svg class="payoff-svg-fg"`
+           opening tag already documents that z-index ordering
+           (payoff-stats sits above the whole chart canvas); moving
+           this label here does not change that, since `.payoff-stats`
+           is positioned above BOTH svg layers via its own, separate,
+           higher z-index — not something internal SVG document order
+           can affect either way. -->
+      {#each bePins as pin}
+        {#if pin.be > sMin && pin.be < sMax}
+          {@const bx = xOf(pin.be)}
+          <text class="payoff-be-label-text"
+                x={bx + pin.dx} y={pin.pinY}
+                text-anchor={pin.anchor}
+                transform="rotate(-90 {bx + pin.dx} {pin.pinY})"
+                fill="#fbbf24"
+                stroke="#0c1830"
+                stroke-width="3"
+                paint-order="stroke fill"
+                font-size="10" font-weight="700"
+                style="font-family: var(--font-numeric)">
+            {pin.label}
+          </text>
+        {/if}
+      {/each}
     </svg>
     <!-- HTML hover tooltip overlay — SPOT / TDAY / EXP values at hover
          spot. Positioned absolutely inside .payoff-svg-stack (position:
