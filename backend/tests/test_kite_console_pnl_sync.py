@@ -1469,6 +1469,143 @@ def _patch_playwright_errors(monkeypatch):
     monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_module)
 
 
+def _fake_chunk(segment, report_type, start, end, *, scrape_error=None, raw_bytes=None):
+    return {
+        "segment": segment, "report_type": report_type, "start": start, "end": end,
+        "raw_bytes": raw_bytes, "scrape_error": scrape_error,
+        "diagnostics": {} if scrape_error else None,
+    }
+
+
+class TestConfirmedEmptyPnlFallback:
+    """`_ingest_confirmed_empty_pnl_row()` / its wiring into
+    `sync_account()` — the Kite Console UI-quirk fallback (see that
+    function's own docstring): a genuinely empty pnl chunk that
+    exhausted its retries gets a synthesized zero-value marker row
+    INSTEAD of a permanent gap, but ONLY when this SAME run's tradebook
+    chunk for the identical window already confirmed, cleanly, zero
+    real rows. Drives `sync_account()` end-to-end via a stubbed
+    `_console_login_and_scrape_sync()` returning hand-built chunks —
+    bypasses the Playwright layer entirely, matching the precedent in
+    `test_sync_account_runs_scrape_off_the_main_event_loop_thread`."""
+
+    @pytest.mark.asyncio
+    async def test_pnl_fallback_fires_when_same_run_tradebook_confirmed_empty(
+        self, recon_session_factory, monkeypatch,
+    ):
+        start, end = date(2026, 8, 1), date(2026, 8, 31)
+        chunks = [
+            _fake_chunk("commodities", "tradebook", start, end, raw_bytes=b"irrelevant"),
+            _fake_chunk("commodities", "pnl", start, end, scrape_error="stale export, retries exhausted"),
+        ]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        monkeypatch.setattr(mod, "parse_tradebook_csv", lambda raw: [])  # genuinely empty
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        row = _fake_broker_account_row("ZCONFEMPTY1")
+        outcome = await mod.sync_account(row, plan={"commodities": (start, end)})
+
+        assert outcome.ok is True
+        assert outcome.segment_errors == []
+        alert_mock.assert_not_called()
+
+        from sqlalchemy import select
+        from backend.api.models import BrokerPnlHistory as T
+        async with recon_session_factory() as session:
+            result = await session.execute(
+                select(T.symbol, T.realized_pnl, T.pull_range_start, T.pull_range_end, T.raw_row)
+            )
+            all_rows = result.all()
+        matches = [r for r in all_rows if r[0] == mod._CONFIRMED_EMPTY_PNL_SYMBOL]
+        assert len(matches) == 1
+        symbol, pnl, p_start, p_end, raw_row = matches[0]
+        assert float(pnl) == 0.0
+        assert p_start == start and p_end == end
+        assert raw_row.get("synthesized") is True
+
+    @pytest.mark.asyncio
+    async def test_pnl_fallback_never_fires_when_tradebook_itself_failed(self, monkeypatch):
+        """If THIS run's own tradebook chunk for the same window also
+        failed (or was never attempted), the fallback must NOT fire —
+        that would fabricate a confirmed-empty claim with no actual
+        confirmation behind it."""
+        start, end = date(2026, 8, 1), date(2026, 8, 31)
+        chunks = [
+            _fake_chunk("commodities", "tradebook", start, end, scrape_error="tradebook also failed"),
+            _fake_chunk("commodities", "pnl", start, end, scrape_error="stale export, retries exhausted"),
+        ]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        ingest_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "ingest_rows", ingest_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        row = _fake_broker_account_row("ZCONFEMPTY2")
+        outcome = await mod.sync_account(row, plan={"commodities": (start, end)})
+
+        assert outcome.ok is False
+        assert len(outcome.segment_errors) == 2  # both tradebook AND pnl alert normally
+        assert alert_mock.await_count == 2
+        ingest_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_pnl_fallback_never_fires_when_tradebook_had_real_rows(self, monkeypatch):
+        """A tradebook chunk that genuinely ingested real rows must never
+        be mistaken for 'confirmed empty' -- only n==0 with no errors
+        counts."""
+        start, end = date(2026, 7, 1), date(2026, 7, 31)
+        chunks = [
+            _fake_chunk("derivatives", "tradebook", start, end, raw_bytes=b"irrelevant"),
+            _fake_chunk("derivatives", "pnl", start, end, scrape_error="stale export, retries exhausted"),
+        ]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        monkeypatch.setattr(
+            mod, "parse_tradebook_csv",
+            lambda raw: [{"symbol": "BHEL26JULFUT", "trade_date": "2026-07-15",
+                          "exchange": "NFO", "quantity": "1", "price": "100",
+                          "trade_id": "T1", "order_id": "O1", "trade_type": "buy"}],
+        )
+        ingest_tradebook_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "ingest_rows", ingest_tradebook_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        row = _fake_broker_account_row("ZCONFEMPTY3")
+        outcome = await mod.sync_account(row, plan={"derivatives": (start, end)})
+
+        assert outcome.ok is False
+        # pnl chunk's failure is alerted normally -- fallback never fires
+        # because tradebook had a real row, not a confirmed-empty one.
+        assert any("pnl" in e for e in outcome.segment_errors)
+        alert_mock.assert_awaited_once()
+
+    def test_synthesized_row_is_excluded_from_duplicate_and_accumulation_math(self):
+        """The sentinel row must be numerically and structurally inert:
+        zero contribution to any real total, and invisible to the
+        stale-content signature (same all-zero exclusion rule every
+        other genuinely-empty chunk already gets)."""
+        sig = mod._pnl_content_signature(
+            [{"symbol": mod._CONFIRMED_EMPTY_PNL_SYMBOL, "realized_pnl": 0.0}]
+        )
+        assert sig is None
+
+
 def _get_by_role_dispatcher(button_mock, link_mock):
     """Real `page.get_by_role()` returns a DIFFERENT locator per
     (role, name) pair — a single blanket `return_value` conflates the

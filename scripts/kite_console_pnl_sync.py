@@ -2653,6 +2653,71 @@ async def check_pnl_duplicates_and_gaps() -> dict:
     return summary
 
 
+# Sentinel symbol for a synthesized confirmed-empty pnl marker row — never
+# a real Kite tradingsymbol, so a grep/audit of `broker_pnl_history` can
+# always tell a synthesized row apart from a genuine export at a glance.
+_CONFIRMED_EMPTY_PNL_SYMBOL = "__NO_ACTIVITY__"
+
+
+async def _ingest_confirmed_empty_pnl_row(
+    masked: str, segment: str, start: date, end: date,
+) -> int:
+    """Synthesizes and ingests one confirmed-empty `report_type='pnl'`
+    marker row for a chunk whose REAL scrape exhausted its retries, when
+    the tradebook for the SAME exact window was independently confirmed —
+    in THIS SAME sync run — to have zero real trades. See
+    `sync_account()`'s own call site for the exact condition; this never
+    fires on a guess, only on a fresh, same-run confirmation.
+
+    Root cause this exists for (confirmed live, 2026-11-28): Kite
+    Console's P&L-statement export, for a genuinely empty/zero-activity
+    date range, repeatedly re-serves a PRIOR, unrelated month's export —
+    observed persisting across 30+ minutes and many distinct chunk
+    requests within one browser session, well beyond this script's own
+    bounded 3-attempt retry (`_CHUNK_SCRAPE_MAX_ATTEMPTS`). This is a
+    genuine Kite Console backend behaviour, not a navigation bug in this
+    script — `navigate_to_reports()` already does a real `page.goto()`
+    (a true reload, not an SPA-internal route change) on every attempt.
+    The existing stale-content detectors (`_make_pnl_dup_check` /
+    `_assert_pnl_not_cross_run_duplicate` / the embedded-header
+    assertion) correctly REFUSE this repeated stale content every time —
+    that refusal is correct and must stay. Without this fallback, a
+    genuinely quiet month then has NO row at all, forever
+    indistinguishable in the DB from "never attempted".
+
+    The synthesized row carries `realized_pnl=0.0` and a sentinel symbol
+    that `classify_instrument()` cannot match to any real F&O/equity
+    pattern, so it lands in its own, harmless `symbol_root` group —
+    confirmed to never contribute to any real total
+    (`get_accumulated_pnl()` sums `0.0`) and to be excluded outright by
+    every duplicate detector's own all-zero-signature rule
+    (`_pnl_content_signature()`'s own docstring)."""
+    from backend.api.database import async_session
+
+    synthetic_row = {
+        "symbol": _CONFIRMED_EMPTY_PNL_SYMBOL,
+        "realized_pnl": 0.0,
+        "synthesized": True,
+        "reason": (
+            "pnl scrape exhausted retries (Kite Console repeatedly served "
+            "a stale, non-matching month); tradebook for this exact "
+            "window was confirmed empty in the same sync run"
+        ),
+    }
+    async with async_session() as session:
+        n = await ingest_rows(
+            session, masked, segment, "pnl", [synthetic_row],
+            pull_start=start, pull_end=end,
+        )
+    logger.info(
+        "[KITE-CONSOLE-SYNC] %s/%s pnl %s..%s: scrape exhausted retries but "
+        "tradebook confirmed zero trades this window — recorded a "
+        "confirmed-empty marker row instead of leaving a gap",
+        masked, segment, start, end,
+    )
+    return n
+
+
 async def _ingest_one_report(
     masked: str, segment: str, report_type: str,
     start: date, end: date, raw_bytes: bytes,
@@ -2773,12 +2838,29 @@ async def sync_account(
 
     total_rows = 0
     segment_errors: "list[str]" = []
+    # (segment, start, end) -> True once THIS run's own tradebook chunk for
+    # that exact window has scraped, validated and ingested cleanly with
+    # zero real rows — the one condition the confirmed-empty pnl fallback
+    # below is allowed to trust. Never populated from a cross-run guess.
+    tradebook_confirmed_empty: "dict[tuple, bool]" = {}
     for c in result["chunks"]:
         segment, report_type = c["segment"], c["report_type"]
         label = {"tradebook": "tradebook", "pnl": "pnl", "ledger": "ledger"}.get(
             report_type, report_type,
         )
         if c["scrape_error"] is not None:
+            # Kite Console UI quirk fallback (see
+            # `_ingest_confirmed_empty_pnl_row()`'s own docstring) — only
+            # for pnl, and only when THIS SAME run's tradebook chunk for
+            # the identical window already confirmed zero real trades.
+            if report_type == "pnl" and tradebook_confirmed_empty.get(
+                (segment, c["start"], c["end"]), False,
+            ):
+                n = await _ingest_confirmed_empty_pnl_row(
+                    masked, segment, c["start"], c["end"],
+                )
+                total_rows += n
+                continue
             await alert_critical(
                 f"Kite Console scraping failed ({segment}/{label})", masked,
                 detail=c["scrape_error"], diagnostics=c["diagnostics"],
@@ -2790,6 +2872,8 @@ async def sync_account(
         )
         total_rows += n
         segment_errors.extend(errs)
+        if report_type == "tradebook" and n == 0 and not errs:
+            tradebook_confirmed_empty[(segment, c["start"], c["end"])] = True
     return SyncOutcome(
         account=masked, ok=not segment_errors, rows_ingested=total_rows,
         reason="" if not segment_errors else "segment_errors",
