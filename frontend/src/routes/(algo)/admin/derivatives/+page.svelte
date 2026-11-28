@@ -8561,13 +8561,48 @@
     max-height: 22rem;
     margin-top: 0;
     border-top: none;
-    /* Scrollbar styling — operator: "add scroll bars so that newly
-       added columns get the space required in legs". Bumped from
-       6 px to 10 px so the horizontal track reads as a clear
-       affordance ("there's more grid off-screen") instead of a
-       hairline that's easy to miss. */
-    scrollbar-width: auto;
-    scrollbar-color: var(--algo-amber-border) rgba(15, 25, 45, 0.6);
+  }
+  /* Scrollbar styling — operator: "add scroll bars so that newly
+     added columns get the space required in legs". Bumped from
+     6 px to 10 px so the horizontal track reads as a clear
+     affordance ("there's more grid off-screen") instead of a
+     hairline that's easy to miss.
+     Fix (2026-11-28, operator-reported + screenshot-confirmed: the
+     horizontal scrollbar rendered DIRECTLY ON TOP of a row's text,
+     with the row's own symbol/value cells visible on both sides of
+     the thumb) — root cause confirmed via direct measurement:
+     declaring the standards-track `scrollbar-color`/`scrollbar-width`
+     properties on THIS element made Chromium ignore the
+     `::-webkit-scrollbar` pseudo-element rules below and substitute
+     its own native scrollbar instead. Measured directly against this
+     exact element: with `scrollbar-color` declared, the real reserved
+     gutter was 15px (Chromium's own built-in default), not the 10px
+     our pseudo-elements ask for; removing only `scrollbar-color`
+     (confirmed via a live `getComputedStyle`/offsetWidth-clientWidth
+     probe) restored the pseudo-element's 10px. On a platform/browser
+     where that native substitute is a zero-gutter OVERLAY scrollbar
+     (macOS Chrome/Safari with "Show scroll bars: Automatically based
+     on mouse or trackpad" and a trackpad present — the operator's own
+     environment, and the themed amber/gold pill look in their
+     screenshot is consistent with scrollbar-color still tinting that
+     native overlay), the substitute reserves NO space at all and
+     paints its thumb straight over whatever row happens to sit at
+     that pixel band — exactly the reported defect. `::-webkit-
+     scrollbar` ALWAYS reserves real layout space for its own thumb/
+     track and is never silently swapped for a platform default, so
+     restricting to that path closes the gap. The standards-track
+     properties are kept ONLY inside `@supports not
+     selector(::-webkit-scrollbar)` — i.e. for a browser (Firefox) that
+     has no pseudo-element path at all and so cannot hit this bypass;
+     every browser that DOES support `::-webkit-scrollbar` (Chromium,
+     WebKit/Safari) now gets ONLY the pseudo-element rules, which this
+     project's own live measurement confirms are honored (and reserve
+     real space) once `scrollbar-color`/`scrollbar-width` are absent. */
+  @supports not selector(::-webkit-scrollbar) {
+    .cand-scroll {
+      scrollbar-width: auto;
+      scrollbar-color: var(--algo-amber-border) rgba(15, 25, 45, 0.6);
+    }
   }
   .cand-scroll::-webkit-scrollbar { height: 10px; width: 10px; }
   .cand-scroll::-webkit-scrollbar-track {
