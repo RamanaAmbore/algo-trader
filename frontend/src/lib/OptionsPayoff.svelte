@@ -1703,67 +1703,97 @@
            the Exp P&L stat row and the expiry dart's own y-position
            already use (C1 invariant, see CLAUDE.md "Payoff chart Exp
            P&L basis") — no second, independently-computed figure.
-           Decoration (2026-11-27, operator: bottom pill must use a
-           genuinely different background scheme from the top pill,
-           not just a shade variant, plus a visible border) — the
-           original version kept the spot pill's EXACT structure
-           (solid bright fill + dark text), only swapping hue from
-           cyan (#22d3ee) to sky (#7dd3fc). Those two hues are close
-           enough in both channels (same B, similar G) that at a
-           glance the two pills read as near-identical blue chips —
-           the "shade variant" the operator flagged.
-           This now reuses the app's own translucent "info pill"
-           convention instead (`--algo-sky-bg-strong`/`--algo-sky-
-           border`/`--algo-sky` — see `.algo-status-pill` in app.css
-           and `.payoff-anchor-chip` in this file's own CSS below, the
-           same soft-tint-fill + full-colour-border + full-colour-text
-           shape), rather than moving to a different hue entirely —
-           sky already means "Exp P&L" everywhere else on this chart
-           (the expiry curve stroke, the expiry dart, the legend dart),
-           and picking a different accent here would break that
-           colour-to-meaning mapping chart-wide. The result is a dark,
-           sky-tinted WASH pill (not a solid bright fill) with a bright
-           sky rim and bright sky text. Border weight (1.5px) matches
-           the spot pill's own.
-           (2026-11-27, later the same day — a follow-up briefly made
-           the spot pill above copy this exact wash recipe, swapped to
-           the cyan hue, which fixed that pill's own low-contrast rim
-           but reintroduced the "shade variant" problem this comment's
-           own instruction rejects: two near-identical light-blue
-           pills (cyan ≈190° vs sky ≈199°) distinguished only by hue.
-           Reverted 2026-11-28 — the spot pill above is now a solid
-           opaque fill with dark text and a separate bright ring
-           border, a genuinely different CONSTRUCTION from this
-           translucent-wash pill, not just a different hue. See that
-           pill's own "Fill/border scheme, final" comment for the
-           full history and root-cause screenshot description.) See
-           that pill's comment for the `vector-effect`/class-hook
-           rationale, applied identically here.
-           Z-order (2026-11-27, later same day) — moved here from the
-           background svg for the identical reason as the spot pill
-           above: this foreground svg's own today/expiry curves could
-           otherwise paint straight across this pill. See the spot
-           pill's comment above for the full root-cause writeup. -->
+           History (2026-11-26 through 2026-11-28, prior to this
+           change): this pill cycled between the spot pill's solid
+           construction (rejected as a "shade variant" — cyan vs sky
+           are two near-identical light blues) and the app's
+           translucent "info pill" wash convention (sky-tinted fill +
+           bright sky border/text), which is where it settled as of
+           2026-11-28 morning. See the SPOT pill's own "Fill/border
+           scheme, final" comment above for the full back-and-forth.
+           2026-11-28 (this change, operator: the pill's loss/profit
+           states must render in two DIFFERENT colours — gold for a
+           loss, a distinct colour for a profit, never the same colour
+           for both — AND the pill's shape/style should match the
+           spot-price pill's construction, not the translucent wash).
+           Construction now mirrors the spot pill EXACTLY: a navy mask
+           with the SAME 4px outset (hosts the ring's gap, same as the
+           spot pill), a SOLID opaque pill fill (not a wash), dark
+           `#0c1830` text, and a SEPARATE ring element 2 units outside
+           the pill with a navy gap on both sides — a stroke drawn on
+           the pill's own edge would blend into the `#0d1829` navy
+           mask the identical way the spot pill's original rim
+           vanished into its own bright fill (see that pill's own
+           comment for the full root-cause history).
+           Colour is sign-driven, computed from the SAME
+           `curveAtSpot.expiry_value` this pill already reads — no
+           second comparison, no second figure. A LOSS (`< 0`) fills
+           gold/amber (`--algo-amber`) — the operator's explicit ask.
+           A PROFIT (`>= 0`) fills green (`--c-long`) — the SAME colour
+           this exact value already renders in, one row up, in the
+           Exp P&L stat-overlay row (`.ps-v.ps-pos`); reused per the
+           operator's own instruction to keep the pill's existing
+           profit colour rather than invent a new one. The two states
+           are therefore never the same colour.
+           Known collision, flagged not fixed (out of scope for this
+           change): the Day P&L pill below is a SEPARATE pill that is
+           always gold regardless of its own sign (by deliberate,
+           separately-confirmed design — see its own comment below).
+           When THIS pill is in a loss, it is visually identical in
+           hue to that always-gold pill stacked 27px above it. Fixing
+           that, if wanted, needs an explicit operator decision on the
+           Day P&L pill's own design — not made here.
+           Sky is no longer used for this pill's FILL. It remains the
+           chart-wide meaning for the expiry curve stroke, the expiry
+           dart and the legend dart below, none of which this change
+           touches.
+           `payoff-exp-pill--loss`/`--profit` are sign-modifier classes
+           via Svelte's `class:` directive (kept separate from the
+           static `class="payoff-exp-pill"` attribute so every
+           existing `class="payoff-exp-pill"` string match still
+           resolves) — selector hooks for Playwright only, carrying no
+           `<style>` rule of their own, same convention as the other
+           pills' class hooks.
+           Z-order (2026-11-27) — moved here from the background svg
+           for the identical reason as the spot pill above: this
+           foreground svg's own today/expiry curves could otherwise
+           paint straight across this pill. See the spot pill's
+           comment above for the full root-cause writeup. -->
       {#if curveAtSpot != null && curveAtSpot.expiry_value != null && spot >= sMin && spot <= sMax}
         {@const expLabel = fmtMoney(curveAtSpot.expiry_value)}
         {@const expChipW = expLabel.length * 8 + 14}
         {@const expChipH = 18}
         {@const expChipY = height - PAD_B - expChipH - 3}
-        <!-- Navy mask underneath, same technique as the spot pill. -->
-        <rect x={spotX - expChipW / 2 - 1} y={expChipY - 1}
-              width={expChipW + 2} height={expChipH + 2} rx="5"
+        {@const expIsLoss = curveAtSpot.expiry_value < 0}
+        {@const expFillVar = expIsLoss ? 'var(--algo-amber, #fbbf24)' : 'var(--c-long, #4ade80)'}
+        <!-- Navy mask underneath — same 4px outset as the spot pill's
+             own mask (hosts the ring's navy gap below too). -->
+        <rect x={spotX - expChipW / 2 - 4} y={expChipY - 4}
+              width={expChipW + 8} height={expChipH + 8} rx="7"
               fill="#0d1829"/>
-        <!-- Sky-tinted wash pill — translucent fill (not a solid bright
-             fill), bright sky border + bright sky text. -->
+        <!-- Bright ring — the pill's visible border, a separate
+             element with a navy gap on both sides, same reasoning as
+             the spot pill's own ring. Colour follows the sign (gold
+             for a loss, green for a profit). -->
+        <rect class="payoff-exp-pill-ring"
+              class:payoff-exp-pill--loss={expIsLoss}
+              class:payoff-exp-pill--profit={!expIsLoss}
+              x={spotX - expChipW / 2 - 2} y={expChipY - 2}
+              width={expChipW + 4} height={expChipH + 4} rx="5"
+              fill="none"
+              stroke={expFillVar} stroke-width="1.5"
+              vector-effect="non-scaling-stroke"/>
+        <!-- Solid opaque pill — dark navy text for contrast against
+             the bright fill, same pairing as the spot pill. -->
         <rect class="payoff-exp-pill"
+              class:payoff-exp-pill--loss={expIsLoss}
+              class:payoff-exp-pill--profit={!expIsLoss}
               x={spotX - expChipW / 2} y={expChipY}
               width={expChipW} height={expChipH} rx="4"
-              fill="var(--algo-sky-bg-strong, rgba(125,211,252,0.22))"
-              stroke="#7dd3fc" stroke-width="1.5"
-              vector-effect="non-scaling-stroke"/>
+              fill={expFillVar}/>
         <text class="payoff-exp-pill-text" x={spotX} y={expChipY + expChipH / 2 + 4}
               text-anchor="middle"
-              fill="#7dd3fc"
+              fill="#0c1830"
               font-size="12" font-weight="800"
               style="font-family: var(--font-numeric); font-variant-numeric: tabular-nums">
           {expLabel}
@@ -1819,10 +1849,15 @@
            keep the two formulas in sync if the Exp pill's height/margin
            above ever changes. Stacked far enough above Exp's chip-top
            that the two pills' navy masks (4px outset here, matching the
-           spot pill, vs Exp's 1px outset) clear each other with a 4px
-           gap even at that wider outset — never overlapping the spot
-           pill at the opposite end of the line for any chart height a
-           real caller uses. -->
+           spot pill — and, since 2026-11-28, ALSO matching the Exp
+           pill's own mask, which adopted the same 4px outset when it
+           moved to the spot pill's solid construction) clear each
+           other with a 1px gap — never overlapping the spot pill at
+           the opposite end of the line for any chart height a real
+           caller uses. Separately: when the Exp pill above is showing
+           a LOSS, it is now the same gold hue as this pill — a known,
+           flagged collision documented on the Exp pill's own comment,
+           not fixed here. -->
       {#if dayPnl != null && spot > sMin && spot < sMax}
         {@const dayLabel = fmtDayPnlPillLabel(dayPnl, dayPnlPct)}
         {@const dayChipW = dayLabel.length * 8 + 14}

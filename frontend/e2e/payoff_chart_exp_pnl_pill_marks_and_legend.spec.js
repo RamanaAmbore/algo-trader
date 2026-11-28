@@ -62,6 +62,22 @@
  * OptionsPayoff.svelte for the full history and root-cause screenshot
  * description.
  *
+ * 2026-11-28, later the same day, loss/profit colour fix — supersedes
+ * the "revert" paragraph above for the Exp P&L pill specifically. The
+ * operator asked for the pill's loss/profit states to render in two
+ * DIFFERENT colours (gold for a loss, a different distinct colour for
+ * a profit) AND for its shape/style to match the spot-price pill's
+ * construction. The bottom Exp P&L pill is therefore no longer a
+ * translucent sky wash — it is now the SAME solid-fill + dark-text +
+ * separate-ring construction as the top spot pill, with its fill
+ * colour driven by the sign of `curveAtSpot.expiry_value`: gold
+ * (`--algo-amber`) for a loss, green (`--c-long`) for a profit — the
+ * same colour this value already renders in, one row up, in the
+ * Exp P&L stat row. The spot pill itself is UNCHANGED. See the Exp
+ * P&L pill's own in-file comment in OptionsPayoff.svelte for the full
+ * rationale, including a flagged (not fixed) collision with the
+ * separate, always-gold Day P&L pill.
+ *
  * Reuses the same mock-endpoint pattern as
  * `derivatives_payoff_dart_number_parity.spec.js` (flat payoff curve,
  * `blockLiveTicks`, `mockCommonEndpoints`) — local copies per this
@@ -190,11 +206,11 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const src = readFileSync(PAYOFF_PATH, 'utf8');
     const pillIdx = src.indexOf('Exp P&L pill — bottom of chart');
     expect(pillIdx, 'bottom Exp P&L pill comment not found').toBeGreaterThan(-1);
-    // Widened from 3600 → 4400 (2026-11-27 same-day follow-up): the
-    // pill's own comment grew a "Z-order" paragraph explaining the
-    // foreground-svg relocation fix, pushing the actual <rect>/<text>
-    // markup further from the comment's start index.
-    const block = src.slice(pillIdx, pillIdx + 4400);
+    // Widened from 4400 → 6400 (2026-11-28, loss/profit colour fix):
+    // the pill's own comment grew again to document the sign-driven
+    // colour and the known Day-P&L-pill collision, pushing the actual
+    // <rect>/<text> markup further from the comment's start index.
+    const block = src.slice(pillIdx, pillIdx + 6400);
 
     // Same guard shape as the spot pill (spot >= sMin && spot <= sMax),
     // plus the curve must actually be resolved.
@@ -202,22 +218,25 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     // No second, independently-computed figure — reads the identical
     // value the Exp P&L stat row and the expiry dart's own y-position use.
     expect(block).toMatch(/\{@const expLabel = fmtMoney\(curveAtSpot\.expiry_value\)\}/);
-    // Same navy-mask technique as the top spot pill (2 <rect>s + 1
-    // <text>, rx 5 mask / rx 4 pill).
-    expect(block).toMatch(/rx="5"\s*\n\s*fill="#0d1829"/);
+    // Sign is derived from the SAME value — no second comparison.
+    expect(block).toMatch(/\{@const expIsLoss = curveAtSpot\.expiry_value < 0\}/);
+    // Same navy-mask technique as the top spot pill (2026-11-28: now
+    // the SAME 4px outset / rx="7" the spot pill's own mask uses, not
+    // the old wash pill's 1px outset / rx="5").
+    expect(block).toMatch(/rx="7"\s*\n\s*fill="#0d1829"/);
     expect(block).toMatch(/text-anchor="middle"/);
     // Positioned at the BOTTOM of the plot area (height - PAD_B), not the top.
     expect(block).toMatch(/expChipY = height - PAD_B - expChipH - 3/);
   });
 
-  test('SOURCE: the top spot pill and bottom Exp P&L pill use genuinely different background schemes (2026-11-28 revert)', () => {
+  test('SOURCE (2026-11-28 loss/profit colour fix): the bottom Exp P&L pill now shares the top spot pill\'s SOLID construction, coloured by sign', () => {
     const src = readFileSync(PAYOFF_PATH, 'utf8');
 
-    // The pill fill itself is a SOLID opaque cyan (dark-on-bright), not
-    // the translucent wash the bottom pill uses — this is the actual
-    // regression guard: a prior intermediate fix made this element read
-    // `fill="var(--algo-cyan-bg-strong, ...)"` (a wash), which would be
-    // the exact "shade variant" of the bottom pill this test rejects.
+    // The pill fill itself is a SOLID opaque cyan (dark-on-bright) —
+    // unchanged, confirms this test still targets the spot pill's real
+    // construction (regression guard against a prior intermediate fix
+    // that made this element a wash, `fill="var(--algo-cyan-bg-strong,
+    // ...)"`).
     const spotIdx = src.indexOf('class="payoff-spot-pill"');
     expect(spotIdx, 'top spot pill (.payoff-spot-pill) not found').toBeGreaterThan(-1);
     const spotBlock = src.slice(spotIdx, spotIdx + 250);
@@ -228,12 +247,6 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     // is a separate ring element instead (asserted below).
     expect(spotBlock).not.toMatch(/stroke=/);
 
-    // The border is a dedicated ring, drawn OUTSIDE the pill with a
-    // navy gap on both sides, in the same bright cyan the fill uses —
-    // genuinely visible against both the fill and the dark backdrop,
-    // unlike a dark stroke (which would blend into the navy mask) or a
-    // bright stroke on the fill's own edge (which would blend into the
-    // fill, the original bug).
     const ringIdx = src.indexOf('class="payoff-spot-pill-ring"');
     expect(ringIdx, 'top spot pill ring (.payoff-spot-pill-ring) not found').toBeGreaterThan(-1);
     const ringBlock = src.slice(ringIdx, ringIdx + 300);
@@ -246,31 +259,49 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const spotTextIdx = src.indexOf('class="payoff-spot-pill-text"');
     expect(spotTextIdx, 'top spot pill text (.payoff-spot-pill-text) not found').toBeGreaterThan(-1);
     const spotTextBlock = src.slice(spotTextIdx, spotTextIdx + 150);
-    // Dark navy text (readable against the SOLID bright fill) — the
-    // opposite of the bottom pill's bright-on-dark text.
     expect(spotTextBlock).toMatch(/fill="#0c1830"/);
     expect(spotTextBlock).not.toMatch(/fill="#22d3ee"/);
     expect(spotTextBlock).not.toMatch(/fill="var\(--algo-cyan/);
 
-    const expIdx = src.indexOf('class="payoff-exp-pill"');
+    // Bottom Exp P&L pill: SOLID construction (no more translucent
+    // wash), coloured by sign — gold for a loss, green for a profit —
+    // never the sky hue the old wash used.
+    // The ring is searched for FIRST and anchors the pill search —
+    // this file's own long explanatory comment just above the markup
+    // quotes the literal string `class="payoff-exp-pill"` in prose
+    // (documenting the `class:` directive convention), so a bare
+    // `indexOf('class="payoff-exp-pill"')` would match inside that
+    // comment instead of the real <rect>. The ring's class string
+    // (`-ring`) never appears quoted in the comment, so it is a safe,
+    // unambiguous anchor; searching for the pill AFTER the ring's own
+    // index skips past the comment entirely.
+    const expRingIdx = src.indexOf('class="payoff-exp-pill-ring"');
+    expect(expRingIdx, 'bottom Exp P&L pill ring (.payoff-exp-pill-ring) not found').toBeGreaterThan(-1);
+    const expRingBlock = src.slice(expRingIdx, expRingIdx + 420);
+    expect(expRingBlock).toMatch(/fill="none"/);
+    expect(expRingBlock).toMatch(/stroke=\{expFillVar\}/);
+    expect(expRingBlock).toMatch(/stroke-width="1\.5"/);
+    expect(expRingBlock).toMatch(/vector-effect="non-scaling-stroke"/);
+
+    const expIdx = src.indexOf('class="payoff-exp-pill"', expRingIdx + 1);
     expect(expIdx, 'bottom Exp P&L pill (.payoff-exp-pill) not found').toBeGreaterThan(-1);
     const expBlock = src.slice(expIdx, expIdx + 400);
-    // Bottom pill: translucent sky-tinted WASH fill (soft info-pill
-    // convention) — the SAME recipe as the top pill above, just the
-    // sky hue (still means "Exp P&L" chart-wide) instead of cyan.
-    expect(expBlock).toMatch(/fill="var\(--algo-sky-bg-strong/);
+    expect(expBlock).toMatch(/fill=\{expFillVar\}/);
+    expect(expBlock).not.toMatch(/fill="var\(--algo-sky-bg-strong/);
     expect(expBlock).not.toMatch(/fill="#7dd3fc"/);
-    expect(expBlock).toMatch(/stroke="#7dd3fc"/);
-    expect(expBlock).toMatch(/stroke-width="1\.5"/);
-    expect(expBlock).toMatch(/vector-effect="non-scaling-stroke"/);
+    expect(expBlock).not.toMatch(/stroke="#7dd3fc"/);
+    // No stroke on the pill's own edge — same two-layer convention as
+    // the spot pill (border lives on the separate ring, asserted above).
+    expect(expBlock).not.toMatch(/stroke=\{expFillVar\}/);
 
-    // Bottom pill's TEXT is bright sky (readable against the dark
-    // translucent fill), not the dark "#0c1830" text the old
-    // solid-fill version used.
+    // Bottom pill's TEXT is now dark navy (readable against the SOLID
+    // bright fill) — the SAME treatment as the spot pill, not the old
+    // wash pill's bright sky text.
     const expTextIdx = src.indexOf('class="payoff-exp-pill-text"');
     expect(expTextIdx, 'bottom Exp P&L pill text (.payoff-exp-pill-text) not found').toBeGreaterThan(-1);
     const expTextBlock = src.slice(expTextIdx, expTextIdx + 150);
-    expect(expTextBlock).toMatch(/fill="#7dd3fc"/);
+    expect(expTextBlock).toMatch(/fill="#0c1830"/);
+    expect(expTextBlock).not.toMatch(/fill="#7dd3fc"/);
   });
 
   test('LIVE: bottom Exp P&L pill renders with the exact same text as the Exp P&L stat row', async ({ page }) => {
@@ -292,25 +323,27 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const matchFound = pillTexts.some((t) => cleaned(t) !== '' && cleaned(t) === cleaned(expText));
     expect(matchFound, `expected a chart <text> matching the Exp P&L stat row's own text (${expText}); saw: ${JSON.stringify(pillTexts)}`).toBe(true);
 
-    // Three <rect>s for the top spot pill (mask + ring + solid fill),
-    // two more for the bottom Exp P&L pill (mask + pill) — now in the
-    // foreground svg layer, still inside the same .payoff-svg-stack
-    // wrapper.
+    // 2026-11-28: the bottom Exp P&L pill moved from a 2-rect wash
+    // (mask + pill) to the spot pill's own 3-rect construction (mask +
+    // ring + solid pill), so this is now 3 + 3 = 6, still comfortably
+    // above the ">=5" floor this test already asserted.
     const rectCount = await chartStack.locator('rect').count();
-    expect(rectCount, 'expected at least 5 <rect> elements (3 top spot pill + 2 bottom Exp P&L pill)').toBeGreaterThanOrEqual(5);
+    expect(rectCount, 'expected at least 5 <rect> elements (3 top spot pill + 3 bottom Exp P&L pill)').toBeGreaterThanOrEqual(5);
   });
 
-  test('LIVE (2026-11-28 revert): the top spot pill and bottom Exp P&L pill use genuinely different, each-visible background schemes', async ({ page }) => {
+  test('LIVE (2026-11-28 loss/profit colour fix): the bottom Exp P&L pill now shares the top spot pill\'s SOLID construction', async ({ page }) => {
     await gotoNiftyStrategy(page, { expPnl: 2345, todayPnl: 1500 });
 
     const spotPill = page.locator('.payoff-spot-pill').first();
     const spotRing = page.locator('.payoff-spot-pill-ring').first();
     const spotText = page.locator('.payoff-spot-pill-text').first();
     const expPill = page.locator('.payoff-exp-pill').first();
+    const expRing = page.locator('.payoff-exp-pill-ring').first();
     const expText = page.locator('.payoff-exp-pill-text').first();
     await expect(spotPill).toBeVisible({ timeout: 15_000 });
     await expect(spotRing).toBeVisible({ timeout: 15_000 });
     await expect(expPill).toBeVisible({ timeout: 15_000 });
+    await expect(expRing).toBeVisible({ timeout: 15_000 });
 
     const styleOf = async (locator) => locator.evaluate((el) => {
       const cs = getComputedStyle(el);
@@ -320,6 +353,7 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const spotRingStyle = await styleOf(spotRing);
     const spotTextStyle = await styleOf(spotText);
     const expPillStyle = await styleOf(expPill);
+    const expRingStyle = await styleOf(expRing);
     const expTextStyle = await styleOf(expText);
 
     const alphaOf = (rgbaStr) => {
@@ -328,10 +362,8 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
       const parts = m[1].split(',').map((s) => parseFloat(s.trim()));
       return parts.length === 4 ? parts[3] : 1;
     };
-    // Luminance of an "r, g, b" (or "r, g, b, a") string — used below to
-    // confirm the top pill's text is genuinely DARK and the bottom
-    // pill's text is genuinely BRIGHT, not just two different colour
-    // strings that happen to both be "blue".
+    // Luminance of an "r, g, b" (or "r, g, b, a") string — confirms both
+    // pills' text is genuinely DARK, reading against a bright solid fill.
     const luminanceOf = (rgbaStr) => {
       const m = rgbaStr.match(/rgba?\(([^)]+)\)/);
       if (!m) return 0;
@@ -339,36 +371,66 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
       return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
     };
 
-    // The top pill's FILL is a solid, opaque colour (the badge itself);
-    // the bottom pill's fill is a translucent wash. This is the real
-    // regression guard for "genuinely different background scheme, not
-    // just a shade variant" — a hue-only difference (e.g. cyan vs sky,
-    // both still washes) would pass a bare string-inequality check but
-    // fail this alpha-based one.
+    // Both pills are now the SAME construction: solid, opaque fill
+    // (the badge itself), not a translucent wash — the real regression
+    // guard for "match the spot pill's shape/style" (2026-11-28).
     expect(alphaOf(spotPillStyle.fill), 'top pill fill must be solid/opaque').toBeGreaterThan(0.9);
-    expect(alphaOf(expPillStyle.fill), 'bottom pill fill must be a translucent wash').toBeLessThan(0.5);
+    expect(alphaOf(expPillStyle.fill), 'bottom pill fill must now ALSO be solid/opaque, not a wash').toBeGreaterThan(0.9);
 
-    // Text contrast is reversed between the two pills: dark text on the
-    // top pill's bright solid fill, bright text on the bottom pill's
-    // dark translucent fill.
-    expect(luminanceOf(spotTextStyle.fill), 'top pill text must be dark (reads against a bright solid fill)').toBeLessThan(0.3);
-    expect(luminanceOf(expTextStyle.fill), 'bottom pill text must be bright (reads against a dark translucent fill)').toBeGreaterThan(0.5);
+    // Both pills' text is dark navy, reading against their own bright
+    // solid fill — no more bright-on-dark wash text on the bottom pill.
+    expect(luminanceOf(spotTextStyle.fill), 'top pill text must be dark').toBeLessThan(0.3);
+    expect(luminanceOf(expTextStyle.fill), 'bottom pill text must now ALSO be dark').toBeLessThan(0.3);
 
-    // Both pills must carry a real, visible border — the top pill's
-    // border lives on the separate ring element, not the pill itself.
+    // Both pills carry their border on a SEPARATE ring element, never a
+    // stroke on the pill's own edge (the two-layer gap-ring convention).
     expect(parseFloat(spotRingStyle.strokeWidth), 'top pill ring border width').toBeGreaterThan(0);
-    expect(parseFloat(expPillStyle.strokeWidth), 'bottom pill border width').toBeGreaterThan(0);
+    expect(parseFloat(expRingStyle.strokeWidth), 'bottom pill ring border width').toBeGreaterThan(0);
     expect(spotRingStyle.stroke, 'top pill ring must have a stroke colour').not.toBe('none');
-    expect(expPillStyle.stroke, 'bottom pill must have a stroke colour').not.toBe('none');
-    // Same border WEIGHT across both pills ("consistent treatment"),
-    // compared via the top pill's ring (its actual border element).
-    expect(parseFloat(spotRingStyle.strokeWidth)).toBeCloseTo(parseFloat(expPillStyle.strokeWidth), 1);
+    expect(expRingStyle.stroke, 'bottom pill ring must have a stroke colour').not.toBe('none');
+    expect(parseFloat(spotRingStyle.strokeWidth)).toBeCloseTo(parseFloat(expRingStyle.strokeWidth), 1);
 
-    // The top pill's own rect carries no stroke at all — its border is
-    // exclusively the separate ring element (confirms the two-layer
-    // gap-ring construction, not a stroke drawn on the fill's own edge).
+    // Neither pill's own rect carries a stroke of its own.
     expect(spotPillStyle.strokeWidth === '0px' || spotPillStyle.stroke === 'none',
       'top pill rect itself must have no stroke of its own').toBe(true);
+    expect(expPillStyle.strokeWidth === '0px' || expPillStyle.stroke === 'none',
+      'bottom pill rect itself must have no stroke of its own').toBe(true);
+  });
+
+  for (const fixture of [
+    { label: 'loss', expPnl: -2345 },
+    { label: 'profit', expPnl: 2345 },
+  ]) {
+    test(`LIVE (2026-11-28 loss/profit colour fix): the bottom Exp P&L pill colours a ${fixture.label} distinctly from the spot pill's cyan`, async ({ page }) => {
+      await gotoNiftyStrategy(page, { expPnl: fixture.expPnl, todayPnl: 1500 });
+
+      const spotPill = page.locator('.payoff-spot-pill').first();
+      const expPill = page.locator('.payoff-exp-pill').first();
+      await expect(spotPill).toBeVisible({ timeout: 15_000 });
+      await expect(expPill).toBeVisible({ timeout: 15_000 });
+
+      const fillOf = async (locator) => locator.evaluate((el) => getComputedStyle(el).fill);
+      const spotFill = await fillOf(spotPill);
+      const expFill = await fillOf(expPill);
+
+      // The Exp pill's colour is never the spot pill's cyan, in either
+      // sign state.
+      expect(expFill, `Exp pill (${fixture.label}) must not share the spot pill's cyan fill`).not.toBe(spotFill);
+    });
+  }
+
+  test('LIVE (2026-11-28 loss/profit colour fix): the bottom Exp P&L pill\'s loss colour and profit colour are never the same', async ({ page }) => {
+    await gotoNiftyStrategy(page, { expPnl: -2345, todayPnl: 1500 });
+    const expPillLoss = page.locator('.payoff-exp-pill').first();
+    await expect(expPillLoss).toBeVisible({ timeout: 15_000 });
+    const lossFill = await expPillLoss.evaluate((el) => getComputedStyle(el).fill);
+
+    await gotoNiftyStrategy(page, { expPnl: 2345, todayPnl: 1500 });
+    const expPillProfit = page.locator('.payoff-exp-pill').first();
+    await expect(expPillProfit).toBeVisible({ timeout: 15_000 });
+    const profitFill = await expPillProfit.evaluate((el) => getComputedStyle(el).fill);
+
+    expect(lossFill, 'loss and profit fills must never be the same colour').not.toBe(profitFill);
   });
 
   test('SOURCE (2026-11-27 same-day follow-up): both pills live in the foreground svg, never the background one, so a curve/dart/vertical-spot-line can never paint over them', () => {
