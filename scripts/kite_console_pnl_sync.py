@@ -2085,6 +2085,92 @@ def _make_pnl_dup_check(seen: "dict[frozenset, tuple[date, date]]"):
     return _check
 
 
+# Kite Console's own P&L-statement XLSX carries a one-line embedded header
+# a few rows above the per-symbol table (confirmed live, e.g. "P&L
+# Statement for Equity from 2026-04-01 to 2026-04-30" at row 10 of a real
+# export) -- this is Kite's OWN claim of what range this export covers,
+# independent of (and a stronger check than) the already-existing
+# content-signature stale-export detectors above, which only catch
+# SUSPICIOUSLY DUPLICATE content, never a mislabeled-but-content-unique
+# export. `_locate_pnl_header_row()`'s own per-symbol table search starts
+# well past this line, so it has never read or validated it.
+_PNL_EMBEDDED_RANGE_RE = re.compile(
+    r"P&L Statement for \S+ from (\d{4}-\d{2}-\d{2}) to (\d{4}-\d{2}-\d{2})"
+)
+
+
+def _extract_pnl_embedded_date_range(raw_bytes: bytes) -> "tuple[date, date] | None":
+    """Reads the P&L-statement XLSX's own embedded header line and
+    returns the (start, end) it states, or `None` when no such line is
+    found in the first 20 rows -- a future Console export format change,
+    or an unrelated/corrupt workbook. Callers MUST treat `None` as
+    "cannot verify this export's own claimed range", never as a
+    mismatch -- the missing-vs-zero convention this codebase applies
+    everywhere (see CLAUDE.md's "Alert evaluation" entry)."""
+    import io as _io
+
+    from openpyxl import load_workbook
+
+    try:
+        wb = load_workbook(_io.BytesIO(raw_bytes), data_only=True, read_only=False)
+    except Exception:
+        return None
+    if not wb.sheetnames:
+        return None
+    ws = wb[wb.sheetnames[0]]
+    for i, row in enumerate(ws.iter_rows(values_only=True)):
+        if i > 20:
+            break
+        for cell in row:
+            if not isinstance(cell, str):
+                continue
+            m = _PNL_EMBEDDED_RANGE_RE.search(cell)
+            if not m:
+                continue
+            try:
+                return (
+                    datetime.strptime(m.group(1), "%Y-%m-%d").date(),
+                    datetime.strptime(m.group(2), "%Y-%m-%d").date(),
+                )
+            except ValueError:
+                return None
+    return None
+
+
+def _assert_pnl_embedded_range_matches(
+    raw_bytes: bytes, *, start: date, end: date, segment: str,
+) -> None:
+    """Asserts the P&L-statement XLSX's own embedded header date range
+    matches the chunk's own INTENDED pull range. Raises
+    `ReportValidationError` on a confirmed mismatch -- caught by the same
+    retry (`_scrape_one_chunk()`) and alert-then-refuse
+    (`_ingest_one_report()`) paths as any other validation failure (see
+    both call sites below). A missing header (`None` from
+    `_extract_pnl_embedded_date_range()`) is explicitly NOT a mismatch --
+    see that function's own docstring.
+
+    This is a DIFFERENT failure class from the content-signature stale-
+    export detectors above: those catch Kite silently serving duplicate
+    CONTENT under a correctly-requested label; this catches an export
+    whose own embedded LABEL disagrees with what was requested, whatever
+    the content. The two are complementary, not redundant -- a 2026-11-28
+    audit of a real duplicate-P&L incident found every affected file's
+    own embedded header correctly labeled (so this check alone would not
+    have caught THAT specific incident), but this remains real
+    defense-in-depth against a different, not-yet-observed failure mode
+    (e.g. a Console-side mislabeling bug, not just a stale-content race)."""
+    embedded = _extract_pnl_embedded_date_range(raw_bytes)
+    if embedded is None:
+        return
+    e_start, e_end = embedded
+    if e_start != start or e_end != end:
+        raise ReportValidationError(
+            f"{segment}: pnl statement's own embedded header says "
+            f"{e_start}..{e_end}, but this chunk requested {start}..{end} "
+            "-- refusing to ingest a mislabeled export"
+        )
+
+
 def _validate_raw_report(report_type: str, segment: str, start: date, end: date,
                           raw_bytes: bytes) -> "list[dict]":
     """Re-used by the retry loop (to decide whether to retry) AND, via
@@ -2102,6 +2188,7 @@ def _validate_raw_report(report_type: str, segment: str, start: date, end: date,
     elif report_type == "pnl":
         rows = parse_pnl_statement_xlsx(raw_bytes)
         validate_pnl_rows(rows, segment=segment)
+        _assert_pnl_embedded_range_matches(raw_bytes, start=start, end=end, segment=segment)
     else:
         rows = parse_ledger_csv(raw_bytes)
         rows = validate_ledger_rows(rows, start=start, end=end, drop_out_of_range=True)
@@ -2329,6 +2416,243 @@ async def _assert_pnl_not_cross_run_duplicate(
             )
 
 
+# ---------------------------------------------------------------------------
+# Daily resilient duplicate + missing-month gap check — the standing
+# requirement queued in CLAUDE.md's NEEDS_OPERATOR_INPUT item 13 (2026-11-28):
+# once the dedup/scraper fixes land, every refresh/sync of the P&L table
+# needs a daily, resilient self-check for BOTH duplicate rows and
+# missing-month gaps — alerting, never silently passing, and never crashing
+# the sync job it rides along with. `_assert_pnl_not_cross_run_duplicate()`
+# above prevents an EXACT content-signature duplicate from being ingested
+# going forward, but a 2026-11-28 audit found it misses a SUPERSET-shaped
+# partial duplicate (one batch's content mostly or fully contained in
+# another's) — the exact bug class behind 54 of 171 real duplicate groups
+# that incident's exact-match detector slipped past. This check is a
+# standing TABLE-WIDE audit, not a per-ingest gate — it catches anything
+# that slipped through before, or any future anomaly outside the gates
+# above, every time `main()` runs.
+# ---------------------------------------------------------------------------
+
+# Minimum shared (symbol, realized_pnl) pairs before a superset-shaped
+# overlap is even considered — guards against two genuinely tiny, unrelated
+# batches (e.g. one real trade each) coincidentally sharing a single pair.
+_SUPERSET_DUP_MIN_SHARED_PAIRS = 3
+
+# How much of the SMALLER batch's content must be present, byte-identical,
+# in the other batch before two different-month batches are flagged as a
+# probable stale-replay duplicate rather than two months that happen to
+# share a few genuinely identical symbol+pnl combinations by coincidence.
+_SUPERSET_DUP_OVERLAP_RATIO = 0.9
+
+
+def _pnl_batch_signature_from_db_rows(rows: "list[tuple]") -> "frozenset":
+    """Same normalization `_pnl_content_signature()` applies to freshly
+    parsed rows, but over `(symbol, realized_pnl)` tuples read back from
+    `BrokerPnlHistory` — `realized_pnl` here is a `Decimal` (or `None`)
+    read off the model, never a raw dict with a `"realized_pnl"` key, so
+    this takes the tuple shape directly rather than routing through
+    `_pnl_content_signature()`. `_pnl_value_token()` already normalizes
+    across both representations — see its own docstring."""
+    pairs: "set[tuple[str, str]]" = set()
+    for symbol, pnl in rows:
+        pairs.add(((symbol or "").strip(), _pnl_value_token(pnl)))
+    return frozenset(pairs)
+
+
+async def _find_pnl_duplicate_groups() -> "list[dict]":
+    """Scans every `report_type='pnl'` row, grouped into (account,
+    segment, pull_range_start, pull_range_end) batches, and flags any pair
+    of DIFFERENT-dated batches for the same (account, segment) whose
+    content overlaps enough to be a probable stale-export duplicate —
+    EXACT (the shape `_assert_pnl_not_cross_run_duplicate()` already
+    prevents going forward) AND SUPERSET-shaped (the 54-group bug class
+    exact-equality alone missed — see the module section above). A real
+    multi-month position legitimately produces DIFFERENT (symbol, pnl)
+    pairs per month (Kite's monthly exports are incremental, not
+    cumulative — see `BrokerPnlHistory`'s own `realized_pnl` accumulation
+    docstring), so two months sharing a FEW pairs by coincidence is
+    expected and never flagged; only a disproportionately large shared
+    fraction is (`_SUPERSET_DUP_OVERLAP_RATIO`)."""
+    from sqlalchemy import select
+
+    from backend.api.database import async_session
+    from backend.api.models import BrokerPnlHistory
+
+    T = BrokerPnlHistory
+    async with async_session() as session:
+        result = await session.execute(
+            select(
+                T.account, T.segment, T.pull_range_start, T.pull_range_end,
+                T.symbol, T.realized_pnl,
+            ).where(T.report_type == "pnl", T.pull_range_start.isnot(None))
+        )
+        all_rows = result.all()
+
+    # (account, segment) -> {(start, end): [(symbol, pnl), ...]}
+    by_scope: "dict[tuple, dict[tuple, list]]" = {}
+    for account, segment, p_start, p_end, symbol, pnl in all_rows:
+        scope = (account, segment)
+        batch_key = (p_start, p_end)
+        by_scope.setdefault(scope, {}).setdefault(batch_key, []).append((symbol, pnl))
+
+    findings: "list[dict]" = []
+    for (account, segment), batches in by_scope.items():
+        batch_items = list(batches.items())
+        sigs = {
+            key: _pnl_batch_signature_from_db_rows(rows)
+            for key, rows in batch_items
+        }
+        for i in range(len(batch_items)):
+            (start_a, end_a), _rows_a = batch_items[i]
+            sig_a = sigs[(start_a, end_a)]
+            if not sig_a:
+                continue
+            for j in range(i + 1, len(batch_items)):
+                (start_b, end_b), _rows_b = batch_items[j]
+                if start_a == start_b:
+                    continue  # same month, different end -- not a cross-month dup
+                sig_b = sigs[(start_b, end_b)]
+                if not sig_b:
+                    continue
+                exact = sig_a == sig_b
+                shared = sig_a & sig_b
+                smaller = min(len(sig_a), len(sig_b))
+                overlap_ratio = len(shared) / smaller if smaller else 0.0
+                # An EXACT match is flagged at any size -- the same no-
+                # threshold rule `_assert_pnl_not_cross_run_duplicate()`
+                # already applies at ingest time, so a two-symbol batch
+                # byte-identical to another month is just as real a
+                # signal as a twenty-symbol one. The min-shared-pairs /
+                # overlap-ratio thresholds exist ONLY to keep a
+                # SUPERSET-shaped (non-exact) match from flagging two
+                # genuinely different months that happen to share a
+                # couple of symbol+pnl pairs by coincidence.
+                if not exact and (
+                    len(shared) < _SUPERSET_DUP_MIN_SHARED_PAIRS
+                    or overlap_ratio < _SUPERSET_DUP_OVERLAP_RATIO
+                ):
+                    continue
+                findings.append({
+                    "account": account,
+                    "segment": segment,
+                    "batch_a": {"start": str(start_a), "end": str(end_a), "size": len(sig_a)},
+                    "batch_b": {"start": str(start_b), "end": str(end_b), "size": len(sig_b)},
+                    "shared_pairs": len(shared),
+                    "overlap_ratio": round(overlap_ratio, 4),
+                    "exact": exact,
+                })
+    return findings
+
+
+async def _find_pnl_missing_month_gaps() -> "list[dict]":
+    """For every (account, segment) that has ever had a pnl row, reports
+    any calendar month between `_BACKFILL_START` and the most recently
+    COMPLETED calendar month with zero rows. A genuine no-trade month
+    produces a real, well-formed EMPTY or all-zero pnl batch (see
+    `_pnl_content_signature()`'s own docstring) — a row still exists for
+    it, so this only flags a month that was never pulled at all, never a
+    quiet trading month."""
+    from sqlalchemy import select
+
+    from backend.api.database import async_session
+    from backend.api.models import BrokerPnlHistory
+    from backend.shared.helpers.date_time_utils import timestamp_indian
+
+    T = BrokerPnlHistory
+    async with async_session() as session:
+        result = await session.execute(
+            select(T.account, T.segment, T.pull_range_start)
+            .where(T.report_type == "pnl", T.pull_range_start.isnot(None))
+            .distinct()
+        )
+        covered = result.all()
+
+    covered_months: "dict[tuple, set]" = {}
+    for account, segment, p_start in covered:
+        covered_months.setdefault((account, segment), set()).add((p_start.year, p_start.month))
+
+    today = timestamp_indian().date()
+    last_complete_month_end = date(today.year, today.month, 1) - timedelta(days=1)
+
+    gaps: "list[dict]" = []
+    for (account, segment), months in covered_months.items():
+        cursor = _BACKFILL_START
+        while cursor <= last_complete_month_end:
+            key = (cursor.year, cursor.month)
+            if key not in months:
+                gaps.append({
+                    "account": account, "segment": segment,
+                    "month": f"{cursor.year:04d}-{cursor.month:02d}",
+                })
+            cursor = date(cursor.year + (cursor.month // 12), (cursor.month % 12) + 1, 1)
+    return gaps
+
+
+async def check_pnl_duplicates_and_gaps() -> dict:
+    """The standing daily resilient check — see the module section above.
+    Runs both sub-checks independently (one's exception never blinds the
+    other) and alerts via `alert_critical()` when either finds something
+    or itself fails, exactly once per invocation, never silently. Never
+    raises — a sub-check's own exception is caught, logged, and reflected
+    in the returned dict's `*_check_failed` flag rather than propagating
+    into the caller's sync job (see `main()`'s own call site)."""
+    duplicate_groups: "list[dict]" = []
+    duplicates_check_failed = False
+    try:
+        duplicate_groups = await _find_pnl_duplicate_groups()
+    except Exception:
+        logger.exception("[KITE-CONSOLE-SYNC] duplicate-group check failed (non-fatal)")
+        duplicates_check_failed = True
+
+    gaps: "list[dict]" = []
+    gaps_check_failed = False
+    try:
+        gaps = await _find_pnl_missing_month_gaps()
+    except Exception:
+        logger.exception("[KITE-CONSOLE-SYNC] missing-month gap check failed (non-fatal)")
+        gaps_check_failed = True
+
+    summary = {
+        "duplicate_groups": duplicate_groups,
+        "gaps": gaps,
+        "duplicates_check_failed": duplicates_check_failed,
+        "gaps_check_failed": gaps_check_failed,
+    }
+
+    if not (duplicate_groups or gaps or duplicates_check_failed or gaps_check_failed):
+        return summary
+
+    detail_lines = []
+    if duplicate_groups:
+        detail_lines.append(f"{len(duplicate_groups)} probable duplicate batch pair(s)")
+    if gaps:
+        detail_lines.append(f"{len(gaps)} missing-month gap(s)")
+    if duplicates_check_failed:
+        detail_lines.append("duplicate-group check itself failed -- see logs")
+    if gaps_check_failed:
+        detail_lines.append("missing-month gap check itself failed -- see logs")
+
+    # `account` is already the masked form on every row this table holds
+    # (see `BrokerPnlHistory`'s own docstring) — never re-mask here.
+    accounts_involved = sorted(
+        {g["account"] for g in duplicate_groups} | {g["account"] for g in gaps}
+    )
+    try:
+        await alert_critical(
+            "Kite Console P&L table health check found issues",
+            ", ".join(accounts_involved) if accounts_involved else "unknown",
+            detail="; ".join(detail_lines),
+            alert_event="kite_console_pnl_duplicate_or_gap",
+        )
+    except Exception:
+        # The alert pipeline itself failing must never crash the sync job
+        # this check rides along with — the finding is still returned in
+        # `summary` for the caller's own logging either way.
+        logger.exception("[KITE-CONSOLE-SYNC] health-check alert dispatch failed (non-fatal)")
+
+    return summary
+
+
 async def _ingest_one_report(
     masked: str, segment: str, report_type: str,
     start: date, end: date, raw_bytes: bytes,
@@ -2349,6 +2673,14 @@ async def _ingest_one_report(
         elif report_type == "pnl":
             parsed_rows = parse_pnl_statement_xlsx(raw_bytes)
             validate_pnl_rows(parsed_rows, segment=segment)
+            # Embedded-header assertion — see
+            # `_assert_pnl_embedded_range_matches()`'s own docstring. Runs
+            # again here (already checked once per attempt inside
+            # `_scrape_one_chunk()`'s retry loop via `_validate_raw_report()`)
+            # as the final gate immediately before a real write, the same
+            # belt-and-suspenders precedent `validate_pnl_rows()` itself
+            # already follows in this function.
+            _assert_pnl_embedded_range_matches(raw_bytes, start=start, end=end, segment=segment)
             # Layer 2 of the stale-pnl-export fix — see this function's
             # own docstring above.
             await _assert_pnl_not_cross_run_duplicate(masked, segment, start, parsed_rows)
@@ -3055,6 +3387,15 @@ async def main(argv: "list[str] | None" = None) -> int:
             await alert_pnl_reconciliation_disagreement(summary)
         except Exception:
             logger.exception("[KITE-CONSOLE-SYNC] reconciliation summary failed (non-fatal)")
+
+    # Daily resilient duplicate + missing-month gap check (see
+    # `check_pnl_duplicates_and_gaps()`'s own docstring) — runs for BOTH
+    # modes, regardless of `exit_code`, because a duplicate or a gap can
+    # exist independently of whatever THIS run's own outcome was. The
+    # function itself never raises; this bare call is deliberately not
+    # wrapped in a second try/except — see that function's own docstring
+    # for why it already guards both of its sub-checks independently.
+    await check_pnl_duplicates_and_gaps()
 
     return exit_code
 

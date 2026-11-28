@@ -3523,6 +3523,501 @@ class TestPnlCrossRunDuplicateDetection:
         alert_mock.assert_awaited_once()
 
 
+def _pnl_xlsx_bytes_with_header(
+    rows: "list[dict]", *, segment_label: str = "Equity",
+    start: "date | None" = None, end: "date | None" = None,
+) -> bytes:
+    """Same minimal real XLSX shape as `_pnl_xlsx_bytes()`, but with the
+    real export's own embedded header line prepended (confirmed live,
+    e.g. row 10 of a real export: "P&L Statement for Equity from
+    2026-04-01 to 2026-04-30") — `_pnl_xlsx_bytes()` deliberately omits
+    this (see its own docstring), so every EXISTING test built on it
+    exercises `_assert_pnl_embedded_range_matches()`'s "no header found"
+    branch, never the match/mismatch branches this helper is for."""
+    import io as _io
+
+    from openpyxl import Workbook
+
+    start = start or date(2026, 4, 1)
+    end = end or date(2026, 4, 30)
+    wb = Workbook()
+    ws = wb.active
+    ws.append([None])
+    ws.append([f"P&L Statement for {segment_label} from {start.isoformat()} to {end.isoformat()}"])
+    ws.append([None])
+    ws.append(["Symbol", "Realized P&L"])
+    for r in rows:
+        ws.append([r.get("symbol", ""), float(r.get("realized_pnl", 0) or 0)])
+    ws.append([])  # blank row -- end-of-table sentinel
+    buf = _io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+class TestPnlEmbeddedHeaderRangeAssertion:
+    """`_extract_pnl_embedded_date_range()` / `_assert_pnl_embedded_range_
+    matches()` — the embedded-header defense added alongside the
+    content-signature stale-export detectors above. See both functions'
+    own docstrings for how this differs from (and complements) those."""
+
+    def test_extracts_the_real_export_header_line(self):
+        raw = _pnl_xlsx_bytes_with_header(
+            [{"symbol": "GOLDM26DECFUT", "realized_pnl": "100"}],
+            segment_label="Equity", start=date(2026, 4, 1), end=date(2026, 4, 30),
+        )
+        assert mod._extract_pnl_embedded_date_range(raw) == (
+            date(2026, 4, 1), date(2026, 4, 30),
+        )
+
+    def test_no_header_line_returns_none_never_a_mismatch(self):
+        raw = _pnl_xlsx_bytes([{"symbol": "GOLDM26DECFUT", "realized_pnl": "100"}])
+        assert mod._extract_pnl_embedded_date_range(raw) is None
+        # Must never raise just because the header is absent.
+        mod._assert_pnl_embedded_range_matches(
+            raw, start=date(2026, 4, 1), end=date(2026, 4, 30), segment="equity",
+        )
+
+    def test_corrupt_bytes_returns_none(self):
+        assert mod._extract_pnl_embedded_date_range(b"not an xlsx file") is None
+
+    def test_matching_range_does_not_raise(self):
+        raw = _pnl_xlsx_bytes_with_header(
+            [{"symbol": "GOLDM26DECFUT", "realized_pnl": "100"}],
+            start=date(2026, 4, 1), end=date(2026, 4, 30),
+        )
+        mod._assert_pnl_embedded_range_matches(
+            raw, start=date(2026, 4, 1), end=date(2026, 4, 30), segment="equity",
+        )
+
+    def test_mismatched_range_raises_report_validation_error(self):
+        raw = _pnl_xlsx_bytes_with_header(
+            [{"symbol": "GOLDM26DECFUT", "realized_pnl": "100"}],
+            start=date(2026, 4, 1), end=date(2026, 4, 30),
+        )
+        with pytest.raises(mod.ReportValidationError, match="embedded header"):
+            mod._assert_pnl_embedded_range_matches(
+                raw, start=date(2026, 5, 1), end=date(2026, 5, 31), segment="equity",
+            )
+
+    def test_scrape_retry_loop_retries_on_a_mismatched_embedded_header(self, monkeypatch):
+        """Wired into `_validate_raw_report()` -> consumed by
+        `_scrape_one_chunk()`'s existing bounded retry loop, exactly like
+        any other validation failure -- never a new, separate retry
+        mechanism."""
+        mismatched = _pnl_xlsx_bytes_with_header(
+            [{"symbol": "GOLDM26DECFUT", "realized_pnl": "100"}],
+            start=date(2026, 3, 1), end=date(2026, 3, 31),
+        )
+        with pytest.raises(mod.ReportValidationError, match="embedded header"):
+            mod._validate_raw_report(
+                "pnl", "equity", date(2026, 4, 1), date(2026, 4, 30), mismatched,
+            )
+
+    @pytest.mark.asyncio
+    async def test_ingest_one_report_refuses_a_mismatched_embedded_header(
+        self, recon_session_factory, monkeypatch,
+    ):
+        """The final gate immediately before a real write -- confirms the
+        mismatch is caught even if it somehow reached ingestion without
+        having been retried away."""
+        ingest_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "ingest_rows", ingest_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        mismatched = _pnl_xlsx_bytes_with_header(
+            [{"symbol": "GOLDM26DECFUT", "realized_pnl": "100"}],
+            start=date(2026, 3, 1), end=date(2026, 3, 31),
+        )
+        n, errs = await mod._ingest_one_report(
+            "ZXHDR1###", "equity", "pnl",
+            date(2026, 4, 1), date(2026, 4, 30), mismatched,
+        )
+
+        assert n == 0
+        assert errs and "validation failed" in errs[0]
+        ingest_mock.assert_not_called()
+        alert_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_ingest_one_report_accepts_a_matching_embedded_header(
+        self, recon_session_factory, monkeypatch,
+    ):
+        ingest_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "ingest_rows", ingest_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        matching = _pnl_xlsx_bytes_with_header(
+            [{"symbol": "GOLDM26DECFUT", "realized_pnl": "100"}],
+            start=date(2026, 4, 1), end=date(2026, 4, 30),
+        )
+        n, errs = await mod._ingest_one_report(
+            "ZXHDR2###", "equity", "pnl",
+            date(2026, 4, 1), date(2026, 4, 30), matching,
+        )
+
+        assert errs == []
+        ingest_mock.assert_awaited_once()
+        alert_mock.assert_not_called()
+
+
+class TestPnlBatchSignatureFromDbRows:
+    """`_pnl_batch_signature_from_db_rows()` — the DB-tuple-shaped sibling
+    of `_pnl_content_signature()`, used only by the daily duplicate/gap
+    checker below."""
+
+    def test_normalizes_decimal_and_none_like_the_dict_based_signature(self):
+        from decimal import Decimal
+        sig = mod._pnl_batch_signature_from_db_rows(
+            [("GOLDM26DECFUT", Decimal("100.0000")), ("SILVER26DECFUT", None)]
+        )
+        assert ("GOLDM26DECFUT", "100.0000") in sig
+        assert ("SILVER26DECFUT", mod._PNL_SIG_NONE_TOKEN) in sig
+
+    def test_empty_rows_yields_empty_signature(self):
+        assert mod._pnl_batch_signature_from_db_rows([]) == frozenset()
+
+
+class TestFindPnlDuplicateGroups:
+    """`_find_pnl_duplicate_groups()` — the standing table-wide audit that
+    catches EXACT duplicates (the shape `_assert_pnl_not_cross_run_
+    duplicate()` already prevents going forward) AND SUPERSET-shaped
+    partial duplicates, the 54-group bug class exact-equality alone
+    missed (see the module section preceding
+    `_SUPERSET_DUP_MIN_SHARED_PAIRS`)."""
+
+    @pytest.mark.asyncio
+    async def test_exact_duplicate_across_two_months_is_flagged(self, recon_session_factory):
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account="ZXDUP1###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+                realized_pnl=60860.0,
+            )
+            await _insert_pnl_row(
+                session, account="ZXDUP1###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 6, 1), pull_range_end=date(2026, 6, 30),
+                realized_pnl=60860.0,
+            )
+            await session.commit()
+
+        findings = await mod._find_pnl_duplicate_groups()
+        hit = [f for f in findings if f["account"] == "ZXDUP1###"]
+        assert len(hit) == 1
+        assert hit[0]["exact"] is True
+        assert hit[0]["overlap_ratio"] == 1.0
+
+    @pytest.mark.asyncio
+    async def test_superset_shaped_duplicate_is_flagged(self, recon_session_factory):
+        """The 54-group bug class: one batch's content is mostly (not
+        byte-identical) contained in another batch's, at a DIFFERENT
+        `pull_range_start` -- `_assert_pnl_not_cross_run_duplicate()`'s
+        exact frozenset-equality check would never catch this."""
+        async with recon_session_factory() as session:
+            for sym, pnl in [
+                ("GOLDM26DECFUT", 60860.0), ("SILVER26DECFUT", 1000.0),
+                ("CRUDEOIL26DECFUT", 2000.0), ("NATURALGAS26DECFUT", 3000.0),
+            ]:
+                await _insert_pnl_row(
+                    session, account="ZXDUP2###", segment="commodities", symbol=sym,
+                    pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+                    realized_pnl=pnl,
+                )
+            # June repeats all 4 April pairs, plus one genuinely new one.
+            for sym, pnl in [
+                ("GOLDM26DECFUT", 60860.0), ("SILVER26DECFUT", 1000.0),
+                ("CRUDEOIL26DECFUT", 2000.0), ("NATURALGAS26DECFUT", 3000.0),
+                ("COPPER26DECFUT", 999.0),
+            ]:
+                await _insert_pnl_row(
+                    session, account="ZXDUP2###", segment="commodities", symbol=sym,
+                    pull_range_start=date(2026, 6, 1), pull_range_end=date(2026, 6, 30),
+                    realized_pnl=pnl,
+                )
+            await session.commit()
+
+        findings = await mod._find_pnl_duplicate_groups()
+        hit = [f for f in findings if f["account"] == "ZXDUP2###"]
+        assert len(hit) == 1
+        assert hit[0]["exact"] is False
+        assert hit[0]["shared_pairs"] == 4
+        assert hit[0]["overlap_ratio"] == 1.0  # 4/4 of the smaller (April) batch
+
+    @pytest.mark.asyncio
+    async def test_genuinely_different_months_are_not_flagged(self, recon_session_factory):
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account="ZXDUP3###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+                realized_pnl=60860.0,
+            )
+            await _insert_pnl_row(
+                session, account="ZXDUP3###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 5, 1), pull_range_end=date(2026, 5, 31),
+                realized_pnl=84640.0,
+            )
+            await session.commit()
+
+        findings = await mod._find_pnl_duplicate_groups()
+        assert [f for f in findings if f["account"] == "ZXDUP3###"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_few_coincidentally_shared_pairs_is_not_flagged(self, recon_session_factory):
+        """Two genuinely DIFFERENT, otherwise-unrelated months that
+        happen to share only 1-2 identical (symbol, pnl) pairs by
+        coincidence must not be flagged -- `_SUPERSET_DUP_MIN_SHARED_
+        PAIRS` guards this. (A batch that shares EVERY pair with another
+        is an exact match, which is a different, always-flagged case --
+        see `test_exact_duplicate_across_two_months_is_flagged` above.)"""
+        async with recon_session_factory() as session:
+            for sym, pnl in [
+                ("GOLDM26DECFUT", 100.0), ("SILVER26DECFUT", 200.0), ("CRUDEOIL26DECFUT", 300.0),
+            ]:
+                await _insert_pnl_row(
+                    session, account="ZXDUP4###", segment="commodities", symbol=sym,
+                    pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+                    realized_pnl=pnl,
+                )
+            # May shares only GOLDM's exact pair with April, by coincidence;
+            # every other symbol+pnl pair is genuinely different.
+            for sym, pnl in [
+                ("GOLDM26DECFUT", 100.0), ("NATURALGAS26DECFUT", 400.0), ("COPPER26DECFUT", 500.0),
+            ]:
+                await _insert_pnl_row(
+                    session, account="ZXDUP4###", segment="commodities", symbol=sym,
+                    pull_range_start=date(2026, 5, 1), pull_range_end=date(2026, 5, 31),
+                    realized_pnl=pnl,
+                )
+            await session.commit()
+
+        findings = await mod._find_pnl_duplicate_groups()
+        assert [f for f in findings if f["account"] == "ZXDUP4###"] == []
+
+    @pytest.mark.asyncio
+    async def test_same_pull_range_start_different_end_is_never_flagged(self, recon_session_factory):
+        """Two rows sharing the SAME `pull_range_start` (a legitimate
+        same-month re-run with a widened `pull_range_end`) are never
+        compared against each other -- that's the existing 'latest wins'
+        design, not a duplicate signal."""
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account="ZXDUP5###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 15),
+                realized_pnl=100.0,
+            )
+            await _insert_pnl_row(
+                session, account="ZXDUP5###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+                realized_pnl=100.0,
+            )
+            await session.commit()
+
+        findings = await mod._find_pnl_duplicate_groups()
+        assert [f for f in findings if f["account"] == "ZXDUP5###"] == []
+
+    @pytest.mark.asyncio
+    async def test_different_accounts_are_never_cross_compared(self, recon_session_factory):
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account="ZXDUP6AAA", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+                realized_pnl=60860.0,
+            )
+            await _insert_pnl_row(
+                session, account="ZXDUP6BBB", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 6, 1), pull_range_end=date(2026, 6, 30),
+                realized_pnl=60860.0,
+            )
+            await session.commit()
+
+        findings = await mod._find_pnl_duplicate_groups()
+        assert [f for f in findings if f["account"] in ("ZXDUP6AAA", "ZXDUP6BBB")] == []
+
+
+class TestFindPnlMissingMonthGaps:
+    """`_find_pnl_missing_month_gaps()` — flags a calendar month between
+    `_BACKFILL_START` and the most recently completed month with ZERO
+    rows for an (account, segment) that has otherwise synced data."""
+
+    @pytest.mark.asyncio
+    async def test_a_skipped_month_is_flagged(self, recon_session_factory, monkeypatch):
+        import backend.shared.helpers.date_time_utils as _dtu
+        monkeypatch.setattr(mod, "_BACKFILL_START", date(2026, 4, 1))
+        monkeypatch.setattr(_dtu, "timestamp_indian", lambda: datetime(2026, 7, 15, tzinfo=timezone.utc))
+
+        async with recon_session_factory() as session:
+            # April and June covered; May is missing.
+            await _insert_pnl_row(
+                session, account="ZXGAP1###", segment="commodities",
+                pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+            )
+            await _insert_pnl_row(
+                session, account="ZXGAP1###", segment="commodities",
+                pull_range_start=date(2026, 6, 1), pull_range_end=date(2026, 6, 30),
+            )
+            await session.commit()
+
+        gaps = await mod._find_pnl_missing_month_gaps()
+        hit = [g for g in gaps if g["account"] == "ZXGAP1###"]
+        assert hit == [{"account": "ZXGAP1###", "segment": "commodities", "month": "2026-05"}]
+
+    @pytest.mark.asyncio
+    async def test_fully_covered_range_has_no_gaps(self, recon_session_factory, monkeypatch):
+        import backend.shared.helpers.date_time_utils as _dtu
+        monkeypatch.setattr(mod, "_BACKFILL_START", date(2026, 4, 1))
+        monkeypatch.setattr(_dtu, "timestamp_indian", lambda: datetime(2026, 6, 15, tzinfo=timezone.utc))
+
+        async with recon_session_factory() as session:
+            for m_start, m_end in [
+                (date(2026, 4, 1), date(2026, 4, 30)), (date(2026, 5, 1), date(2026, 5, 31)),
+            ]:
+                await _insert_pnl_row(
+                    session, account="ZXGAP2###", segment="commodities",
+                    pull_range_start=m_start, pull_range_end=m_end,
+                )
+            await session.commit()
+
+        gaps = await mod._find_pnl_missing_month_gaps()
+        assert [g for g in gaps if g["account"] == "ZXGAP2###"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_quiet_month_with_a_real_empty_row_is_not_a_gap(self, recon_session_factory, monkeypatch):
+        """A genuine no-trade month still produces a real row (an
+        all-zero/empty pnl batch) -- it must count as covered, never as
+        a gap."""
+        import backend.shared.helpers.date_time_utils as _dtu
+        monkeypatch.setattr(mod, "_BACKFILL_START", date(2026, 4, 1))
+        monkeypatch.setattr(_dtu, "timestamp_indian", lambda: datetime(2026, 5, 15, tzinfo=timezone.utc))
+
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account="ZXGAP3###", segment="commodities",
+                symbol=None, realized_pnl=None,
+                pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+            )
+            await session.commit()
+
+        gaps = await mod._find_pnl_missing_month_gaps()
+        assert [g for g in gaps if g["account"] == "ZXGAP3###"] == []
+
+    @pytest.mark.asyncio
+    async def test_current_incomplete_month_is_never_flagged_as_a_gap(self, recon_session_factory, monkeypatch):
+        """Only calendar months up to the most recently COMPLETED one are
+        checked -- the current, still-in-progress month is never flagged
+        just because it hasn't been pulled yet."""
+        import backend.shared.helpers.date_time_utils as _dtu
+        monkeypatch.setattr(mod, "_BACKFILL_START", date(2026, 4, 1))
+        monkeypatch.setattr(_dtu, "timestamp_indian", lambda: datetime(2026, 4, 15, tzinfo=timezone.utc))
+
+        async with recon_session_factory() as session:
+            await session.commit()  # no rows at all yet
+
+        gaps = await mod._find_pnl_missing_month_gaps()
+        assert gaps == []
+
+
+class TestCheckPnlDuplicatesAndGaps:
+    """`check_pnl_duplicates_and_gaps()` — the top-level orchestrator:
+    independent sub-check isolation, alert dispatch, and the never-raises
+    contract `main()`'s own call site relies on."""
+
+    @pytest.mark.asyncio
+    async def test_no_findings_means_no_alert(self, recon_session_factory, monkeypatch):
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+        async with recon_session_factory() as session:
+            await session.commit()  # empty table
+
+        summary = await mod.check_pnl_duplicates_and_gaps()
+
+        assert summary["duplicate_groups"] == []
+        assert summary["gaps"] == []
+        assert summary["duplicates_check_failed"] is False
+        assert summary["gaps_check_failed"] is False
+        alert_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_duplicate_finding_triggers_one_alert(self, recon_session_factory, monkeypatch):
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account="ZXCHK1###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+                realized_pnl=60860.0,
+            )
+            await _insert_pnl_row(
+                session, account="ZXCHK1###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 6, 1), pull_range_end=date(2026, 6, 30),
+                realized_pnl=60860.0,
+            )
+            await session.commit()
+
+        summary = await mod.check_pnl_duplicates_and_gaps()
+
+        assert len(summary["duplicate_groups"]) == 1
+        alert_mock.assert_awaited_once()
+        _, kwargs_or_args = alert_mock.call_args, alert_mock.call_args
+        assert alert_mock.call_args.args[1] == "ZXCHK1###"
+        assert alert_mock.call_args.kwargs["alert_event"] == "kite_console_pnl_duplicate_or_gap"
+
+    @pytest.mark.asyncio
+    async def test_one_subcheck_failing_does_not_block_the_other(self, recon_session_factory, monkeypatch):
+        """A genuinely broken duplicate-group check must not prevent the
+        gap check from running, or vice versa -- each is isolated in its
+        own try/except (see the function's own docstring)."""
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+        broken = AsyncMock(side_effect=RuntimeError("boom"))
+        monkeypatch.setattr(mod, "_find_pnl_duplicate_groups", broken)
+
+        async with recon_session_factory() as session:
+            await session.commit()
+
+        summary = await mod.check_pnl_duplicates_and_gaps()
+
+        assert summary["duplicates_check_failed"] is True
+        assert summary["gaps_check_failed"] is False
+        alert_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_alert_dispatch_failure_never_raises(self, recon_session_factory, monkeypatch):
+        """Even the alert pipeline itself failing must not crash the
+        caller -- `main()` relies on this function never raising."""
+        monkeypatch.setattr(
+            mod, "alert_critical", AsyncMock(side_effect=RuntimeError("dispatch down")),
+        )
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account="ZXCHK2###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 4, 1), pull_range_end=date(2026, 4, 30),
+                realized_pnl=60860.0,
+            )
+            await _insert_pnl_row(
+                session, account="ZXCHK2###", segment="commodities",
+                symbol="GOLDM26DECFUT",
+                pull_range_start=date(2026, 6, 1), pull_range_end=date(2026, 6, 30),
+                realized_pnl=60860.0,
+            )
+            await session.commit()
+
+        # Must not raise.
+        summary = await mod.check_pnl_duplicates_and_gaps()
+        assert len(summary["duplicate_groups"]) == 1
+
+
 class TestIngestOneReportLedgerFiltering:
     """2026-11-28 fix — the real ingestion caller, `_ingest_one_report()`,
     must pass the FILTERED return value of `validate_ledger_rows(
