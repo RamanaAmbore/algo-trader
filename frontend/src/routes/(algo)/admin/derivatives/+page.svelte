@@ -864,6 +864,21 @@
   // see `.cand-empty`'s own CSS comment for why this is needed instead of
   // the item's own intrinsic width.
   let _candScrollW = $state(0);
+  // Pinned-column math (2026-11-28, operator: "pin symbol/account so they
+  // don't scroll with the rest of the grid, matching pulse's pinned-column
+  // look"). Checkbox (28px) and St (28px, when present) are fixed-width
+  // tracks already, so their cumulative offset is a static expression —
+  // only Symbol's own column is genuinely content-width (`minmax(max-
+  // content, max-content)`, never a fixed px), so ONLY it needs a live
+  // measurement; Account's own sticky `left` is that measured width plus
+  // the static checkbox/St offset. Measured off the HEADER's Symbol cell
+  // (`bind:clientWidth` below) — subgrid guarantees every row type (header/
+  // anchor/leg/TOTAL) resolves the identical column width, so one
+  // measurement covers all of them, the same precedent `_candScrollW`
+  // above already set for `--cand-vw`.
+  let _pinSymbolHeaderW = $state(0);
+  const _pinLeftSymbol = $derived(legsTab === 'legs' ? 28 : 56);
+  const _pinLeftAccount = $derived(_pinLeftSymbol + _pinSymbolHeaderW);
   // Legs/Candidates grid column-sort — shared SSOT (columnSort.svelte.js),
   // matching the Pulse grids' own ag-Grid 3-state click cycle. See
   // CAND_COLUMN_SPECS below (needs legAnalyticsBySymbol/_candDayPnl/
@@ -5991,7 +6006,7 @@
            now the ONLY per-leg inclusion control. -->
       <div class="cand-scroll algo-grid-chrome fs-content-fill"
            bind:clientWidth={_candScrollW}
-           style="--fs-chrome-h: 4.5rem; --cand-vw: {_candScrollW}px;">
+           style="--fs-chrome-h: 4.5rem; --cand-vw: {_candScrollW}px; --pin-left-symbol: {_pinLeftSymbol}px; --pin-left-account: {_pinLeftAccount}px;">
         <div class="cand-grid" class:cand-grid-no-state={legsTab === 'legs'}>
           <!-- Header row checkbox = master toggle. Checked when
                EVERY candidate is on; unchecked when none; the
@@ -6014,7 +6029,7 @@
           {/snippet}
           <div class="cand-headrow">
             <input type="checkbox"
-                   class="cand-check cand-check-master"
+                   class="cand-check cand-check-master cand-pin-cb"
                    aria-label="Toggle all positions"
                    title={allCandidatesOn
                      ? 'Uncheck all positions'
@@ -6047,11 +6062,26 @@
             <!-- Symbol header — hyphenated form below carries the
                  expiry month inline (e.g. NIFTY-26JUN-22000-CE) so a
                  separate Expiry column would be redundant. -->
-            <span role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
+            <span class="cand-sym-acct" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
+                  bind:clientWidth={_pinSymbolHeaderW}
                   aria-sort={candSort.ariaSort('symbol')}
                   onclick={() => _toggleCandSort('symbol')}
                   onkeydown={(e) => _candSortKeydown(e, 'symbol')}>
               Symbol{@render _candSortGlyph('symbol')}
+            </span>
+            <!-- Account header — relocated here (2026-11-28, operator:
+                 "add account column right after symbol, pin symbol +
+                 account like pulse's fixed columns"). Was previously the
+                 17th track (after Extrinsic, before IV); same header cell,
+                 same `acct` sort key — only its position in the DOM/track
+                 order moved, in lockstep with the leg row, underlying-
+                 anchor row and TOTAL row cells below, and with BOTH
+                 `.cand-grid`/`.cand-grid-no-state` track lists. -->
+            <span class="cand-acct-cell" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
+                  aria-sort={candSort.ariaSort('acct')}
+                  onclick={() => _toggleCandSort('acct')}
+                  onkeydown={(e) => _candSortKeydown(e, 'acct')}>
+              Acct{@render _candSortGlyph('acct')}
             </span>
             <span class="num" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
                   aria-sort={candSort.ariaSort('ltp')}
@@ -6138,12 +6168,6 @@
                   onclick={() => _toggleCandSort('extrinsic')}
                   onkeydown={(e) => _candSortKeydown(e, 'extrinsic')}>
               Extrinsic{@render _candSortGlyph('extrinsic')}
-            </span>
-            <span role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
-                  aria-sort={candSort.ariaSort('acct')}
-                  onclick={() => _toggleCandSort('acct')}
-                  onkeydown={(e) => _candSortKeydown(e, 'acct')}>
-              Acct{@render _candSortGlyph('acct')}
             </span>
             <span class="num" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
                   aria-sort={candSort.ariaSort('iv')}
@@ -6232,6 +6256,7 @@
                 </span>
               {/if}
               <span class="cand-anchor-label">{formatPositionSymbol(legsUnderlyingAnchor.resolvedTs || legsUnderlyingAnchor.underlying, legsUnderlyingAnchor.exchange)}</span>
+              <span class="cand-acct-cell"></span><!-- account — not a held position, blank -->
               <span class="num tf-cell {ltpDayClass(legsUnderlyingAnchor.pct)} {flash.classOf(`${legsUnderlyingAnchor.underlying}:ltp`)}">{legsUnderlyingAnchor.ltp != null ? priceFmt(legsUnderlyingAnchor.ltp) : '—'}</span>
               <span class="num tf-cell cand-anchor-chg-sep {ltpDayClass(legsUnderlyingAnchor.pct)} {flash.classOf(`${legsUnderlyingAnchor.underlying}:ltp`)}">{legsUnderlyingAnchor.pct != null ? pctFmt(legsUnderlyingAnchor.pct) + '%' : '—'}</span>
               <span class="num"></span>
@@ -6382,15 +6407,16 @@
             {@const _totalPnl = legPnlTotal(_legsTotalsBase.filter(c => _isLegEnabled(c)))}
             {@const _tg = _mergedGreeks ?? strategy?.aggregate_greeks ?? { delta: 0, gamma: 0, theta: 0, vega: 0, rho: 0 }}
             <div class="cand-row cand-row-total">
-              <span></span>
+              <span class="cand-pin-cb"></span>
               <!-- Checkbox-track filler above; this is the state-track filler —
                    removed from layout on 'legs' in lockstep with the header's
                    and every leg row's own St cell, so the TOTAL row's tracks
                    keep matching the parent grid's. -->
               {#if legsTab !== 'legs'}
-                <span></span>
+                <span class="cand-pin-state"></span>
               {/if}
               <span class="cand-total-label">TOTAL</span>
+              <span class="cand-acct-cell"></span><!-- account — not meaningful across a mixed-account TOTAL, blank -->
               <span class="num"></span>
               <span class="num"></span><!-- chg % -->
               <span class="num"></span>
@@ -6433,8 +6459,7 @@
                     title="Σ Extrinsic value across every selected leg — time value remaining, same scope as Exp P&L above.">
                 {aggCompact(_legsExtrinsicTotal)}
               </span>
-              <span class="num"></span>
-              <span class="num"></span>
+              <span class="num"></span><!-- iv — not a meaningful sum across legs -->
               <span class="num" title="Σ Δ across every selected leg (position-scaled).">{pctFmt(_tg.delta)}</span>
               <span class="num" title="Σ Γ across every selected leg (position-scaled).">{pctFmt(_tg.gamma)}</span>
               <span class="num {_tg.theta < 0 ? 'cell-neg' : 'cell-flat'}"
@@ -8723,6 +8748,14 @@
                                                carries the "what does this mean" text —
                                                no separate "i" trigger) */
       minmax(max-content, max-content)     /* symbol (hyphenated, carries expiry) */
+      minmax(max-content, max-content)     /* account — relocated here 2026-11-28
+                                               (operator: "add account column right
+                                               after symbol, pin symbol + account
+                                               like pulse's fixed columns"); was the
+                                               17th track, after extrinsic. See
+                                               `_pinLeftSymbol`/`_pinLeftAccount`
+                                               above for the sticky-left math this
+                                               move enables. */
       minmax(62px, max-content)            /* ltp */
       minmax(48px, max-content)            /* chg % */
       minmax(44px, max-content)            /* lots */
@@ -8736,7 +8769,6 @@
       minmax(54px, max-content)            /* exp pnl @ current spot */
       minmax(50px, max-content)            /* capt % - pnl as % of exp pnl */
       minmax(54px, max-content)            /* extrinsic (time value in P&L terms) */
-      minmax(max-content, max-content)     /* account */
       minmax(52px, max-content)            /* iv */
       minmax(56px, max-content)            /* delta */
       minmax(56px, max-content)            /* gamma */
@@ -8758,6 +8790,10 @@
     grid-template-columns:
       minmax(28px, max-content)            /* checkbox */
       minmax(max-content, max-content)     /* symbol (hyphenated, carries expiry) */
+      minmax(max-content, max-content)     /* account — relocated here 2026-11-28,
+                                               same move as `.cand-grid` above; KEEP
+                                               IN SYNC with it (St track dropped,
+                                               every other track unchanged). */
       minmax(62px, max-content)            /* ltp */
       minmax(48px, max-content)            /* chg % */
       minmax(44px, max-content)            /* lots */
@@ -8771,13 +8807,93 @@
       minmax(54px, max-content)            /* exp pnl @ current spot */
       minmax(50px, max-content)            /* capt % - pnl as % of exp pnl */
       minmax(54px, max-content)            /* extrinsic (time value in P&L terms) */
-      minmax(max-content, max-content)     /* account */
       minmax(52px, max-content)            /* iv */
       minmax(56px, max-content)            /* delta */
       minmax(56px, max-content)            /* gamma */
       minmax(62px, max-content)            /* theta */
       minmax(56px, max-content)            /* vega */
       minmax(62px, max-content);           /* ev */
+  }
+
+  /* Pinned identity columns — checkbox + St (when present) + Symbol +
+     Account stay fixed while the numeric columns scroll horizontally
+     underneath them (2026-11-28, operator: "pin symbol/account like
+     pulse's fixed columns, off-white separator from the scrollable
+     columns"). Replicates MarketPulse's ag-Grid pinned-left Symbol/St
+     columns (`pulseColumns.js:mkSymColLeft/mkSymColRight`, both `pinned:
+     'left'`, plus the dedicated St column, all `pinned: 'left'`) — this
+     is a hand-rolled CSS-subgrid table, not ag-Grid, so `position:
+     sticky` (not ag-Grid's true frozen-pane split) is the mechanism; both
+     read as "fixed while the rest scrolls" to the operator.
+     Checkbox and St are fixed 28px tracks, so their sticky `left` is a
+     static literal. Symbol is deliberately content-width (`minmax(max-
+     content, max-content)`, never a fixed px — the identifying column
+     must never truncate), so its resolved width can't be known in CSS
+     alone; `_pinSymbolHeaderW` (above, `bind:clientWidth` on the header's
+     own Symbol cell) measures it live, and subgrid guarantees every row
+     type (header/anchor/leg/TOTAL) resolves the IDENTICAL column width,
+     so one measurement correctly positions Account for all of them.
+     `--pin-left-symbol`/`--pin-left-account` are set on `.cand-scroll`
+     itself (see that element's inline `style=` above) — CSS custom
+     properties cascade through the real DOM regardless of Svelte
+     component boundaries, so CandidateLegRow.svelte's own per-leg-row
+     cells (a separate component, separate scoped `<style>`) read the
+     same two variables with no prop needed.
+     Off-white separator — replicates ag-Grid's own built-in pinned-
+     column divider exactly: `.ag-cell.ag-cell-last-left-pinned { border-
+     right: var(--ag-borders-critical) var(--ag-border-color); }`
+     (ag-grid-community/styles/ag-grid.css) where `--ag-border-color:
+     rgba(255,255,255,0.08)` is THIS app's own `.ag-theme-algo` value
+     (app.css) — the exact "off-white" the operator asked to match, not a
+     new invented color. Applied via `box-shadow: inset -1px 0 0 0 ...`
+     (not `border-right`) to match this file's own existing convention
+     for cell-edge decoration (`.cand-sym-acct`'s identical technique,
+     CandidateLegRow.svelte) — an inset box-shadow doesn't add to the
+     cell's own box-sizing width, so it can't perturb the lockstep
+     subgrid track math the way a real border could.
+     z-index: 1 lets the pinned cells paint over whatever numeric-column
+     content scrolls underneath (shared opaque background colour is
+     already guaranteed: `.cand-row`'s own stripe/long-short/TOTAL/hover
+     backgrounds are flat, uniform fills painted on the ROW container,
+     not per-cell, so a pinned cell's own default-transparent background
+     shows the identical colour regardless of scroll position — Symbol's
+     cell is the one exception, and it already paints its OWN opaque
+     account-tint background (`.cand-sym-acct`), so it's self-contained
+     either way). */
+  .cand-headrow > .cand-check-master,
+  .cand-row-underlying-anchor > .cand-anchor-checkbox-cell,
+  .cand-row-total > .cand-pin-cb {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+  }
+  .cand-headrow > .cand-state-hdr,
+  .cand-row-underlying-anchor > .cand-state-cell,
+  .cand-row-total > .cand-pin-state {
+    position: sticky;
+    left: 28px;
+    z-index: 1;
+  }
+  .cand-headrow > .cand-sym-acct,
+  .cand-row-underlying-anchor > .cand-anchor-label,
+  .cand-row-total > .cand-total-label {
+    position: sticky;
+    left: var(--pin-left-symbol, 28px);
+    z-index: 1;
+    /* Right-edge divider, matching CandidateLegRow.svelte's own
+       `.cand-sym-acct` box-shadow (same rgba, same inset technique) —
+       these three row types live in +page.svelte's own template, so
+       that component-scoped rule can't reach them; this is the matching
+       rule for this component's own instances. */
+    box-shadow: inset -1px 0 0 0 rgba(126,151,184,0.40);
+  }
+  .cand-headrow > .cand-acct-cell,
+  .cand-row-underlying-anchor > .cand-acct-cell,
+  .cand-row-total > .cand-acct-cell {
+    position: sticky;
+    left: var(--pin-left-account, 56px);
+    z-index: 1;
+    box-shadow: inset -1px 0 0 0 var(--grid-pin-divider, rgba(255,255,255,0.08));
   }
   /* Body wrapper (markup: see `.cand-body-rows` div above, between
      `.cand-headrow` and `.cand-row-total`) — a grid item of `.cand-grid`
@@ -8999,25 +9115,25 @@
   .cand-row-underlying-anchor .cand-state-badge-btn {
     font-weight: 900;
   }
-  .cand-anchor-label {
-    /* No explicit font-weight (2026-10-19 fix) — real leg rows' symbol
-       text (.sym-main, CandidateLegRow.svelte) has no weight rule of
-       its own and renders at plain/normal weight; this label
-       previously set 700 (bold), making GOLD's symbol visibly bolder
-       than every real row's symbol for no documented reason. */
-    position: relative;
-    /* Always-visible neutral baseline — matches every real leg row's
-       own box-shadow divider (CandidateLegRow.svelte's `.cand-sym-acct`;
-       that rule can't be reused directly here, different component's
-       scoped class). Real rows layer a green/red 2px ::after bar for
-       long/short on TOP of this baseline; the anchor has no long/short
-       direction, so it layers a green/red bar for price UP/DOWN vs
-       prev close instead (2026-10-18 follow-up, operator: "the right
-       side vertical bar color should depend on the price movement from
-       prev closing price like the rest of rows in legs" — supersedes
-       the first version of this row, which used a flat gray bar). */
-    box-shadow: inset -1px 0 0 0 rgba(126,151,184,0.40);
-  }
+  /* .cand-anchor-label — no explicit font-weight (2026-10-19 fix): real
+     leg rows' symbol text (.sym-main, CandidateLegRow.svelte) has no
+     weight rule of its own and renders at plain/normal weight; this
+     label previously set 700 (bold), making GOLD's symbol visibly
+     bolder than every real row's symbol for no documented reason.
+     `position` (now `sticky`, 2026-11-28 pinned-column fix) and the
+     box-shadow divider both now live on the shared pinned-column rule
+     above (`.cand-row-underlying-anchor > .cand-anchor-label`) — moved
+     there so Symbol's sticky `left` applies uniformly across header/
+     anchor/TOTAL, instead of being set here and immediately fighting
+     that rule's `position: sticky` (same specificity; source order
+     would have made THIS rule win and silently revert the pin). Real
+     rows layer a green/red 2px ::after bar for long/short on TOP of
+     this baseline; the anchor has no long/short direction, so it layers
+     a green/red bar for price UP/DOWN vs prev close instead (2026-10-18
+     follow-up, operator: "the right side vertical bar color should
+     depend on the price movement from prev closing price like the rest
+     of rows in legs" — supersedes the first version of this row, which
+     used a flat gray bar). */
   .cand-anchor-label::after {
     content: '';
     position: absolute;
@@ -9937,8 +10053,16 @@
      omission. `.cand-chg-sep-hdr` excluded — it already carries its own
      right-edge decoration (inset box-shadow, immediately above) and a
      plain border-right here would double that line. `:last-child` (EV)
-     excluded to match ag-Grid's own `.ag-column-last` convention. */
-  .cand-headrow > span:not(.cand-chg-sep-hdr):not(:last-child) {
+     excluded to match ag-Grid's own `.ag-column-last` convention.
+     `.cand-acct-cell` excluded (2026-11-28) — its own pinned-column
+     off-white divider (above) already decorates this edge. `.cand-sym-
+     acct` excluded too (2026-11-28, now also used on the header's Symbol
+     cell for the pinned-column treatment) — its own box-shadow divider
+     (CandidateLegRow.svelte's identical rule) already marks this edge;
+     this selector can't reference that component's scoped rule, but the
+     visual effect (an inset 1px line in the same `--sep-color` family)
+     would be redundant with it either way. */
+  .cand-headrow > span:not(.cand-chg-sep-hdr):not(.cand-acct-cell):not(.cand-sym-acct):not(:last-child) {
     border-right: 1px solid var(--sep-color);
   }
   /* Strip cell-level green/red bg from totals — amber container is the signal. */

@@ -334,6 +334,7 @@
        }
      }}>
   <input type="checkbox"
+         class="cand-pin-cb"
          checked={checked}
          onclick={(e) => e.stopPropagation()}
          onchange={(e) => {
@@ -540,6 +541,14 @@
         panel title={c._closeId ?? c._pairId ?? ''} text={_closeIdInfoText} />
     {/if}
   </span>
+  <!-- Account — relocated here (2026-11-28, operator: "add account column
+       right after symbol, pin symbol + account like pulse's fixed
+       columns"). Was previously the 17th cell, right before IV. Same
+       `c.account` value, same `font-mono` styling — only its position in
+       the DOM/track order moved, in lockstep with the header, underlying-
+       anchor row and TOTAL row cells (+page.svelte), and with BOTH
+       `.cand-grid`/`.cand-grid-no-state` track lists. -->
+  <span class="font-mono cand-acct-cell">{c.account}</span>
   <span class="num tf-cell leg-ltp {ltpDayClass(_chgPct)} {flash.classOf(`${_legFlashKey}:ltp`)}">{ltp != null ? priceFmt(ltp) : '—'}</span>
   <span class="num tf-cell cand-chg-sep {ltpDayClass(_chgPct)} {flash.classOf(`${_legFlashKey}:ltp`)}">
     {_chgPct != null ? pctFmt(_chgPct) + '%' : '—'}
@@ -618,7 +627,6 @@
         title="Extrinsic value in P&L terms — Exp P&L minus (ltp−avg)×qty. Positive = paid/received more than current mark-to-market.">
     {_extrinsicLeg == null ? '—' : aggCompact(_extrinsicLeg)}
   </span>
-  <span class="font-mono">{c.account}</span>
   <span class="num">{lg ? pctFmt(lg.iv * 100) + '%' : '—'}</span>
   <span class="num">{lg ? pctFmt(lg.greeks.delta) : '—'}</span>
   <span class="num">{lg ? pctFmt(lg.greeks.gamma) : '—'}</span>
@@ -630,8 +638,34 @@
 </div>
 
 <style>
+  /* ── Pinned identity columns (2026-11-28) ─────────────────────────────
+     Checkbox + St + Symbol + Account stay fixed while the numeric columns
+     scroll underneath, matching MarketPulse's ag-Grid pinned-left Symbol/
+     St columns — see +page.svelte's own matching CSS block (same feature,
+     duplicated here because Svelte component-scoped styles don't cross a
+     child-component boundary) for the full rationale, including why the
+     off-white divider colour (rgba(255,255,255,0.08)) is `--ag-border-
+     color` from Pulse's own ag-Grid theme, not an invented value.
+     `--pin-left-symbol`/`--pin-left-account` are CSS custom properties
+     set on the ANCESTOR `.cand-scroll` element in +page.svelte — custom
+     properties cascade through the real DOM regardless of which
+     component rendered which element, so no prop is needed here. */
+  .cand-pin-cb {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+  }
+  .cand-acct-cell {
+    position: sticky;
+    left: var(--pin-left-account, 56px);
+    z-index: 1;
+    box-shadow: inset -1px 0 0 0 var(--grid-pin-divider, rgba(255,255,255,0.08));
+  }
   /* ── Position state indicator — first column (38px) ─────────────── */
   .cand-state-cell {
+    position: sticky;
+    left: 28px;
+    z-index: 1;
     font-size: var(--fs-xs);
     font-weight: 700;
     text-align: center;
@@ -757,13 +791,16 @@
          decoration on its own right edge, so it DOES get this divider.
        - `:last-child` (EV, the true last column) stays undecorated,
          matching ag-Grid's `.ag-column-last` exclusion.
+       - `.cand-acct-cell` (Account, 2026-11-28): the pinned-column
+         off-white divider (above) already decorates its own right edge —
+         this generic slate divider would double that line.
      The Legs/Exp-close TOTAL row is rendered separately in
      `+page.svelte` (`.cand-row.cand-row-total`, a different component's
      scoped styles) so this rule structurally cannot reach it — same
      "TOTAL row stays a distinct stratum" outcome as ag-Grid's own
      `.ag-row.totals-row` border-right:0, without needing a duplicate
      override here. */
-  .cand-row > span:not(.cand-state-cell):not(.cand-sym-acct):not(.cand-chg-sep):not(:last-child) {
+  .cand-row > span:not(.cand-state-cell):not(.cand-sym-acct):not(.cand-chg-sep):not(.cand-acct-cell):not(:last-child) {
     border-right: 1px solid var(--sep-color);
   }
 
@@ -886,14 +923,15 @@
      `--acct-color` (A2, 2026-09 audit — renamed from `--cand-acct-color`
      to the one shared name every account-identity surface now uses) is
      set per-row via inline style from the account's colour (acctColor
-     from $lib/account). This row has no dedicated account cell — the
-     symbol cell IS its account-identity slot, unlike ag-Grid surfaces
-     which use a separate `.ag-col-acct` column; no left-border stripe
-     added here (would duplicate the existing right-edge direction
-     border below). NOTE: the long/short direction tint immediately
-     below OVERRIDES this identity tint when the row has a position —
-     an existing, documented exception to "state colour never overrides
-     the identity channel"; flagged for the operator, not changed here. */
+     from $lib/account). A dedicated Account cell (`.cand-acct-cell`,
+     2026-11-28) now sits immediately to the right of this one — this
+     cell's own tint is kept regardless, since it's a glanceable colour
+     cue (and the pinned-column divider effectively needs it to stay
+     opaque); the Account cell carries the plain-text account code. NOTE:
+     the long/short direction tint immediately below OVERRIDES this
+     identity tint when the row has a position — an existing, documented
+     exception to "state colour never overrides the identity channel";
+     flagged for the operator, not changed here. */
   .cand-sym {
     display: inline-flex;
     align-items: center;
@@ -901,7 +939,12 @@
     border-bottom: 1px solid rgba(126,151,184,0.25);
   }
   .cand-sym-acct {
-    position: relative;
+    /* `position: sticky` (not `relative`) now establishes the positioned
+       ancestor the `::after` direction-bar pseudo-element below anchors
+       to — sticky satisfies that requirement identically to relative. */
+    position: sticky;
+    left: var(--pin-left-symbol, 28px);
+    z-index: 1;
     background-color: color-mix(in srgb, var(--acct-color, transparent) 14%, transparent);
   }
   .cand-row.cand-row-long  .cand-sym-acct { background-color: rgba(74,  222, 128, 0.10) !important; }

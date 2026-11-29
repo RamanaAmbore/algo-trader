@@ -380,6 +380,21 @@
      canonical token already defined above for this exact hairline. */
   --grid-cell-divider: var(--sep-color);
 
+  /* --grid-pin-divider (2026-11-28, pinned-identity-columns feature) —
+     the off-white boundary a pinned ("frozen") column's right edge shows
+     against the scrollable columns next to it. Value is ag-Grid's own
+     `--ag-border-color` (`.ag-theme-algo`, below) — the SAME variable
+     ag-Grid's built-in pinned-column rule already draws with
+     (`.ag-cell.ag-cell-last-left-pinned { border-right: var(--ag-
+     borders-critical) var(--ag-border-color); }`, ag-grid-community/
+     styles/ag-grid.css) — so a hand-rolled grid's pinned-column divider
+     and MarketPulse's ag-Grid pinned-column divider (Symbol/St,
+     `pulseColumns.js:mkSymColLeft/mkSymColRight`) are visually IDENTICAL,
+     not independently chosen. Defined here (not only inside
+     `.ag-theme-algo`) so a hand-rolled grid can reference it without
+     needing an `.ag-theme-algo` ancestor. */
+  --grid-pin-divider: rgba(255, 255, 255, 0.08);
+
   /* --grid-header-gap (2026-10 CardHeader/grid consistency pass, Part A)
      retired — it put a deliberate gap between a CardHeader's bottom
      border and a grid's own top-edge border so the two wouldn't stack
@@ -1892,6 +1907,60 @@
   scrollbar-width: none;
 }
 .scroll-x.scroll-x::-webkit-scrollbar { display: none; }
+
+/* ── Pinned ("frozen") identity columns — shared mechanism for hand-
+   rolled grids ───────────────────────────────────────────────────────
+   2026-11-28, operator: pin Symbol/Account-style identity columns so
+   they stay fixed while a grid's numeric columns scroll horizontally
+   underneath, "matching pulse's fixed columns... off-white separated
+   from the horizontal scroll bars" — ag-Grid already does this natively
+   via `pinned: 'left'` (MarketPulse's Symbol/St columns,
+   `pulseColumns.js:mkSymColLeft/mkSymColRight` + the St column) with a
+   built-in off-white divider (`.ag-cell.ag-cell-last-left-pinned`,
+   `--ag-border-color` — see `--grid-pin-divider` above). A hand-rolled
+   grid (CSS subgrid, not ag-Grid — e.g. the Derivatives Legs/Paired/Exp
+   Close grid, `.cand-grid`) has no such native mechanism, so these two
+   utility classes are the shared, reusable primitive any CURRENT or
+   FUTURE hand-rolled grid should reach for instead of writing its own
+   bespoke sticky-column CSS from scratch.
+
+   `.grid-pin-sticky` is the POSITIONING half only — every pinned cell in
+   every row type (header/body/total/anchor rows, ...) gets this ONE
+   class, with its own per-cell `left` offset supplied via an inline
+   CSS custom property (`--pin-left`, defaulting to 0 — correct for a
+   grid's very first pinned column). A grid's later pinned columns
+   (Account, here) typically need a LIVE-measured `left` (their
+   predecessor's content-width column can't be hardcoded in CSS alone);
+   `bind:clientWidth` on that predecessor's own header cell, exposed as
+   a CSS custom property on an ancestor, is the established pattern —
+   see `.cand-grid`'s own `_pinSymbolHeaderW`/`--pin-left-symbol`/`--pin-
+   left-account` wiring (+page.svelte) for a complete worked example.
+
+   `.grid-pin-divider` is the VISUAL half only — the off-white boundary
+   on a pinned cell's own right edge, matching ag-Grid's built-in look
+   exactly (`--grid-pin-divider` above). Only the LAST pinned column in
+   a block needs it (ag-Grid's own `.ag-cell-last-left-pinned` is
+   likewise applied to the last pinned cell only, not every one).
+
+   Each is a separate class — not combined into one — because a leading
+   pinned column (e.g. a checkbox or state badge, this grid's own
+   `.cand-check-master`/`.cand-state-cell`) needs `.grid-pin-sticky`
+   alone (no divider; it isn't the last pinned column), while the
+   genuinely LAST pinned column needs both. `z-index: 1` lets a pinned
+   cell paint over whatever scrolls underneath it; this is safe only
+   when the pinned cell's own background is either self-opaque or the
+   row's own background is a uniform flat fill with no per-cell
+   variation elsewhere in that row (true for every current consumer —
+   verify this holds before applying to a new grid; see `.cand-grid`'s
+   own CSS comment for the reasoning in full). */
+.grid-pin-sticky {
+  position: sticky;
+  left: var(--pin-left, 0px);
+  z-index: 1;
+}
+.grid-pin-divider {
+  box-shadow: inset -1px 0 0 0 var(--grid-pin-divider);
+}
 
 /* ── SVG chart grid lines — canonical look, keyed off --algo-slate ───────
    Applied via class= on SVG <line> elements across ALL algo SVG charts
