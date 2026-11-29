@@ -162,6 +162,48 @@ export function mkBaseGridOpts(overrides = {}) {
 }
 
 /**
+ * pinColumnsThrough — returns a NEW column-def array with every column
+ * from the start UP TO AND INCLUDING the one matching `throughField`
+ * (matched against `field` or `colId`) marked `pinned: 'left'`. Columns
+ * after that point are returned UNCHANGED — including their own
+ * `pinned` value, if any, so a column pinned for an unrelated reason
+ * further along the array is never silently un-pinned by this call.
+ *
+ * Built 2026-11-29 (operator: "you specify a column all the columns
+ * including the specified column is pinned... this is reusable code...
+ * this can be applied to algo site") to replace hand-adding `pinned:
+ * 'left'` to each individual column def one at a time — the pattern
+ * every pinned-column grid on PerformancePage.svelte used before this
+ * (and that any algo-site grid can now reuse the same way, passing its
+ * own column-def array and the field/colId it wants pinning to stop
+ * at — e.g. 'account' for a grid that leads with Account, or
+ * 'tradingsymbol' for one that leads with Symbol).
+ *
+ * Never mutates the input array or its column-def objects (each
+ * returned entry up to and including the match is a shallow copy) —
+ * safe to call on a `$derived`'s own column-def array without the
+ * original surviving as a stale alias elsewhere.
+ *
+ * If `throughField` matches no column, every column in the array is
+ * returned pinned (fails toward "more pinned", not silently inert) —
+ * call it with a field you've confirmed exists in the array, the same
+ * way every hand-written `pinned: 'left'` call site already had to.
+ *
+ * @param {Array<object>} colDefs
+ * @param {string} throughField - a `field` or `colId` value present in `colDefs`
+ * @returns {Array<object>}
+ */
+export function pinColumnsThrough(colDefs, throughField) {
+  let reached = false;
+  return colDefs.map((col) => {
+    if (reached) return col;
+    const isMatch = col.field === throughField || col.colId === throughField;
+    if (isMatch) reached = true;
+    return { ...col, pinned: /** @type {'left'} */ ('left') };
+  });
+}
+
+/**
  * syncGridRowHeightVar — sets the --ag-row-height CSS custom property on
  * a grid container element to match the JS rowHeight. Call this immediately
  * after createGrid() to ensure ag-Grid's legacy theme line-height derivation

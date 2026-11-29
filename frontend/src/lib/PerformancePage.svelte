@@ -94,7 +94,7 @@
   // reused here verbatim instead of duplicating it, so the historical
   // pivot's null-vs-zero rendering matches every other aggregate grid
   // in the app (see historicalPnlByMonth.js's own null/zero invariant).
-  import { agAggFmt } from '$lib/data/algoGridUtils.js';
+  import { agAggFmt, pinColumnsThrough } from '$lib/data/algoGridUtils.js';
 
   // ModuleRegistry is registered inside onMount after the dynamic import.
 
@@ -647,7 +647,20 @@
   // next to their header instead of leaving empty space on the
   // LEFT half. Each column gets just enough room for its widest
   // expected value + the ~4 px cell padding from the theme.
-  const holdingsSummaryCols = [
+  // 2026-11-29 (operator: "the first columns which are pinned in grids
+  // can have same background color like position symbol", then "you
+  // specify a column all the columns including the specified column is
+  // pinned... this is reusable code... this can be applied to algo
+  // site") — Account pinned left via the shared `pinColumnsThrough()`
+  // helper (algoGridUtils.js), not a hand-added `pinned: 'left'` on
+  // this one column: pass it any column-def array plus the field/colId
+  // to pin through, reusable by any algo-site grid the same way. Same
+  // `acctFill` class already gave this column the identical background
+  // (`.ag-col-fill`, a flat opaque hex, so there's no color-mix/
+  // transparency bleed-through risk pinning can expose) as the
+  // Breakdown grids' pinned Symbol column below; only the sticky
+  // behavior itself was missing.
+  const holdingsSummaryCols = pinColumnsThrough([
     // Operator: "in summary keep the account number as the first
     // column." Account leads so the row's routing context reads
     // first, matching the Funds grid convention (which already has
@@ -659,7 +672,7 @@
     { field: 'pnl_percentage',        headerName: 'P&L %',    width: 78,  valueFormatter: pctFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
     { field: 'cur_val',               headerName: 'Value',  width: 110, valueFormatter: aggFmtGrid, type: 'numericColumn', headerClass: numericHdr },
     { field: 'inv_val',               headerName: 'Invested',  width: 110, valueFormatter: aggFmtGrid, type: 'numericColumn', headerClass: numericHdr },
-  ];
+  ], 'account');
   // Note: holdings/positions summary grids (per-account aggregates) keep
   // `pnlCls` (no flash) — they are the equivalent of TOTAL rows.
 
@@ -701,12 +714,13 @@
 
   // Positions summary — Account leads (operator: "in summary keep the
   // account number as the first column").
-  const positionsSummaryCols = [
+  // Pinned via pinColumnsThrough() — see holdingsSummaryCols' own comment above for why.
+  const positionsSummaryCols = pinColumnsThrough([
     { field: 'account',               headerName: 'Account', width: 76,  cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
     { field: 'day_change_val',        headerName: 'Day P&L', width: 110, valueFormatter: aggFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
     { field: 'day_change_percentage', headerName: 'Chg %',   width: 78,  valueFormatter: pctFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
     { field: 'pnl',                   headerName: 'P&L',     width: 110, valueFormatter: aggFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
-  ];
+  ], 'account');
 
   // Symbol cell renderer with inline chart-icon button. Used on both
   // Holdings and Positions symbol columns. Opens _chartModalSym; the
@@ -857,7 +871,8 @@
   //   avail_margin  ← net (broker's account value)
   //   used_margin   ← util debits
   //   collateral    ← avail collateral
-  const fundsCols = [
+  // Pinned via pinColumnsThrough() — see holdingsSummaryCols' own comment above for why.
+  const fundsCols = pinColumnsThrough([
     { field: 'account',      headerName: 'Account',      width: 76, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
     { field: 'avail_margin', headerName: 'Net',          flex: 1, valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr },
     { headerName: 'Util %', flex: 1, valueFormatter: pctFmtGrid, type: 'numericColumn', headerClass: numericHdr,
@@ -874,7 +889,7 @@
     { field: 'available_cash',   headerName: 'Avl.Cash',   flex: 1, valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr,
       headerTooltip: 'Available Cash — start-of-day cash minus long-option premiums locked in open positions' },
     { field: 'collateral',       headerName: 'Collateral',      flex: 1, valueFormatter: aggFmtGrid, type: 'numericColumn', headerClass: numericHdr },
-  ];
+  ], 'account');
 
   // Funds grid stale-account row treatment (2026-09 real-money fix —
   // NavStrip "₹0 margin for an extended period" incident). Rows carry
@@ -916,11 +931,12 @@
   //
   // Surfaced live on the client so the operator can see today's
   // NAV without waiting for the 16:00 IST cron.
-  const navCols = [
+  // Pinned via pinColumnsThrough() — see holdingsSummaryCols' own comment above for why.
+  const navCols = pinColumnsThrough([
     { field: 'account',      headerName: 'Account',  width: 76, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
     { field: 'net',          headerName: 'Cash',         flex: 1, valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr },
     ...mkNavBreakdownCols({ RA, numericHdr, aggFmtGrid }),
-  ];
+  ], 'account');
 
   function makeGrid(el, colDefs, rowData = [], onRowClick = null, extraOpts = {}) {
     if (!_createGrid) throw new Error('ag-Grid not yet loaded');
@@ -1756,7 +1772,15 @@
    *  (per-account colour stripe + the backend's already-masked value
    *  passed through unchanged) — never a second, bespoke masking
    *  mechanism for this one grid. */
-  const _histColDefs = $derived.by(() => [
+  // Pinned via pinColumnsThrough() — see holdingsSummaryCols' own
+  // comment above for why. Using the helper also sidesteps the
+  // TypeScript literal-widening issue a raw `pinned: 'left'` hit here
+  // directly (this array mixes several distinct column-def shapes via
+  // the HIST_PNL_SEGMENTS.flatMap spread below, and TS widened the lone
+  // `pinned` field's string literal to `string` when inferring the
+  // resulting union type) — the helper's own return type already
+  // carries the correct `'left'` literal, so the caller needs no cast.
+  const _histColDefs = $derived.by(() => pinColumnsThrough([
     {
       field: 'account', headerName: 'Account', width: 84, minWidth: 72,
       cellClass: acctFill, headerClass: acctFill,
@@ -1771,7 +1795,7 @@
       _histLeafCol(`${seg}_net`,   _HIST_SEG_HEADER[seg].net),
     ]),
     _histLeafCol('total', 'Total'),
-  ]);
+  ], 'account'));
 
   /** One pinned grand-Total row — see `buildTotalsRow()`'s own
    *  docstring (historicalPnlByMonth.js) for the Gross "include what's

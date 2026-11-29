@@ -345,8 +345,12 @@ test.describe('PerformancePage — Historical Performance container', () => {
     await navigateToPerformanceViaShortcut(page);
     const grid = histGrid(page);
     await expect(grid).toBeVisible({ timeout: 10_000 });
-    // All 3 rows present before filtering.
-    await expect(grid.locator('.ag-row:not(.totals-row)')).toHaveCount(3);
+    // All 3 rows present before filtering. Scoped to the center-cols
+    // container: the grid's Account column is now pinned left
+    // (2026-11-29), so ag-Grid renders each logical row as TWO `.ag-row`
+    // DOM elements (one per pinned-left/center section, sharing the row
+    // index) — a bare `.ag-row` locator would double-count every row.
+    await expect(grid.locator('.ag-center-cols-container .ag-row:not(.totals-row)')).toHaveCount(3);
 
     let requestedAccounts = null;
     page.on('request', (req) => {
@@ -364,7 +368,7 @@ test.describe('PerformancePage — Historical Performance container', () => {
     await page.keyboard.press('Escape');
 
     // FIXTURE_FILTERED_Z1 has only Z1####'s 2 rows.
-    await expect(grid.locator('.ag-row:not(.totals-row)')).toHaveCount(2, { timeout: 8000 });
+    await expect(grid.locator('.ag-center-cols-container .ag-row:not(.totals-row)')).toHaveCount(2, { timeout: 8000 });
     expect(requestedAccounts).toBe('Z1####');
   });
 
