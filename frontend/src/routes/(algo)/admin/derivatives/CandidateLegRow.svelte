@@ -334,7 +334,7 @@
        }
      }}>
   <input type="checkbox"
-         class="cand-pin-cb"
+         class="cand-pin-cb grid-pin-sticky grid-pin-bg"
          checked={checked}
          onclick={(e) => e.stopPropagation()}
          onchange={(e) => {
@@ -377,7 +377,7 @@
        stay in the DOM — only the content below is blanked, unchanged
        from the 2026-10-17 decision. -->
   {#if legsTab !== 'legs'}
-    <span class="cand-state-cell"
+    <span class="cand-state-cell grid-pin-sticky grid-pin-bg"
       style:background={legsTab === 'expiry' ? null : (_stateBadge.bg || null)}
       style:color={legsTab === 'expiry' ? null : (_stateBadge.color || null)}
       style:border={legsTab === 'expiry' ? null : (_stateBadge.border || null)}>
@@ -425,7 +425,7 @@
        +page.svelte's onContextMenu prop), the double-call toggled the
        row on then immediately back off — every desktop right-click on a
        draft row did nothing. -->
-  <span class="cand-sym cand-sym-acct"
+  <span class="cand-sym cand-sym-acct grid-pin-sticky"
     use:longPress={(ev) => { onContextMenu(c, ev); }}>
     {#if (() => { const rl = rootOfLabel(c.symbol, c.exchange || ''); return rl !== c.symbol; })()}
       <span class="sym-main {_optClass}" title={c.symbol}>{rootOfLabel(c.symbol, c.exchange || '')}</span>
@@ -548,7 +548,7 @@
        the DOM/track order moved, in lockstep with the header, underlying-
        anchor row and TOTAL row cells (+page.svelte), and with BOTH
        `.cand-grid`/`.cand-grid-no-state` track lists. -->
-  <span class="font-mono cand-acct-cell">{c.account}</span>
+  <span class="font-mono cand-acct-cell grid-pin-sticky grid-pin-bg grid-pin-divider">{c.account}</span>
   <span class="num tf-cell leg-ltp {ltpDayClass(_chgPct)} {flash.classOf(`${_legFlashKey}:ltp`)}">{ltp != null ? priceFmt(ltp) : '—'}</span>
   <span class="num tf-cell cand-chg-sep {ltpDayClass(_chgPct)} {flash.classOf(`${_legFlashKey}:ltp`)}">
     {_chgPct != null ? pctFmt(_chgPct) + '%' : '—'}
@@ -650,44 +650,74 @@
      set on the ANCESTOR `.cand-scroll` element in +page.svelte — custom
      properties cascade through the real DOM regardless of which
      component rendered which element, so no prop is needed here.
-     CORRECTION (2026-11-28, operator bug report, screenshot-confirmed):
-     scrolled numeric-cell text was visibly showing OVER these pinned
-     cells during active horizontal scrolling — a paint-order/stacking
-     issue (browsers can promote scrolled content to its own compositing
-     layer, which plain `z-index` on a non-isolated element doesn't
-     always reliably out-rank mid-scroll), not merely a transparent-
-     background one. `isolation: isolate` forces each cell to establish
-     its OWN stacking context so its `z-index` is compared explicitly;
-     `background-color: #1d2a44` (this app's own card-navy literal — see
-     +page.svelte's identical fix and its own longer rationale) gives
-     every one of these cells a genuinely opaque base, no longer relying
-     on paint-order fallthrough to an ancestor at all. */
+     CORRECTION, ROUND 1 (2026-11-28, operator bug report, screenshot-
+     confirmed): scrolled numeric-cell text was visibly showing OVER
+     these pinned cells. The simple, confirmed root cause: these cells
+     had a TRANSLUCENT background (`color-mix(..., transparent)`, or no
+     background at all), so whatever scrolled underneath showed through
+     — reproduced in a perfectly STATIC frame, not only during an active
+     scroll gesture, so paint-order/compositing-layer timing was never
+     the mechanism. (An earlier version of this comment and the fix both
+     claimed a z-index/compositing-layer story and added `isolation:
+     isolate` plus a z-index bump to 2 — both retracted in round 2
+     below: `position: sticky` combined with a non-`auto` `z-index`
+     already creates its own stacking context on its own, so `isolation:
+     isolate` was inert the whole time, and the z-index bump to 2 was
+     unnecessary and briefly put these cells at the same tie-level as
+     the sticky header's own z-index, confirmed via direct hit-testing
+     to not actually misbehave, but risky to leave in place with no
+     purpose. Both reverted.)
+     CORRECTION, ROUND 2 (2026-11-28, same day, operator follow-up bug
+     report): giving every pinned cell a single HARDCODED opaque colour
+     (`#1d2a44`) fixed the transparency, but ignored which row it was
+     in — a header cell showed flat navy instead of the header's own
+     `--grid-header-bg` gradient, an odd-striped or hovered leg row's
+     pinned cells stayed flat navy instead of showing that row's own
+     stripe/hover tint, and the TOTAL row's cells used `var(--algo-
+     amber-22)` directly — itself only 22% opaque, so TOTAL's own
+     scrolled numbers still partly showed through. Fixed by giving each
+     ROW STATE its own `--row-bg` custom property (mirroring whatever
+     `background`/`background-color` that state ALREADY declares, at the
+     SAME selector — see `.cand-row`'s own comment above), composited
+     over an always-opaque navy floor. Known residual, not fully
+     covered: a few rarer nested row states in this file (draft,
+     disabled, equity/commodity-close, the expiry-band-netted per-pair
+     tints) don't themselves set a `background-color` — they rely on the
+     stripe/default already covered here — so they are not separately
+     enumerated; verify before relying on a pinned cell's look in one of
+     those specific combinations.
+     CORRECTION, ROUND 3, same day (operator reinforcement: "ALL grids
+     in this app should use the SAME shared code... if the Legs grid
+     currently has its OWN z-index value separate from what those shared
+     classes define, that's exactly the drift being flagged"). Rounds 1
+     and 2 fixed the VALUES but still DUPLICATED `position`/`z-index`/
+     the opaque-composite `background` formula here, in this file's own
+     CSS, instead of reading them from the shared `.grid-pin-sticky`/
+     `.grid-pin-bg` classes (app.css) — the exact drift the Snapshot
+     grid (already markup-class-based) didn't have. Every pinned cell
+     below now carries `grid-pin-sticky grid-pin-bg` (+ `grid-pin-
+     divider` on Account) directly in its markup (see the component's
+     template), and this file supplies ONLY what's genuinely per-cell:
+     `--pin-left`, font/layout, and the Symbol cell's own EXTRA identity-
+     tint layer (below), which still needs its own full composite
+     because an identity tint is an ADDITIONAL layer on top of
+     `--row-bg`, not a drop-in replacement for the generic 2-layer
+     `.grid-pin-bg` rule a CSS class alone can't express. */
   .cand-pin-cb {
-    position: sticky;
-    left: 0;
-    z-index: 2;
-    isolation: isolate;
-    background-color: #1d2a44;
+    --pin-left: 0px;
   }
   .cand-acct-cell {
-    position: sticky;
-    left: var(--pin-left-account, 56px);
-    z-index: 2;
-    isolation: isolate;
-    background-color: #1d2a44;
-    box-shadow: inset -1px 0 0 0 var(--grid-pin-divider, rgba(255,255,255,0.08));
+    --pin-left: var(--pin-left-account, 56px);
   }
   /* ── Position state indicator — first column (38px) ─────────────── */
   .cand-state-cell {
-    position: sticky;
-    left: 28px;
-    z-index: 2;
-    isolation: isolate;
-    /* Opaque fallback base (2026-11-28 pinned-column fix) — only applies
-       when no badge state sets its own `style:background` inline (the
-       inline style always wins when present, so a real badge's own
-       colour is unaffected). */
-    background-color: #1d2a44;
+    --pin-left: 28px;
+    /* Opaque, row-tint-aware fallback base (2026-11-28 pinned-column
+       fix) — only applies when no badge state sets its own
+       `style:background` inline (the inline style always wins when
+       present via Svelte's `style:` directive, so a real badge's own
+       colour is unaffected). `.grid-pin-bg` (app.css) supplies the
+       SAME composite every other pinned cell uses. */
     font-size: var(--fs-xs);
     font-weight: 700;
     text-align: center;
@@ -764,6 +794,17 @@
     cursor: pointer;
     transition: background 0.1s;
     border-bottom: 1px solid var(--sep-color);
+    /* --row-bg (2026-11-28, pinned-column scroll-bleed-through fix,
+       round 2) — this row's OWN real background tint, mirrored into a
+       custom property every pinned cell reads to build its own opaque
+       composite (see `.cand-pin-cb`/`.cand-state-cell`/`.cand-acct-cell`
+       below). Default here is `transparent` (this row has no tint of
+       its own; the ambient `.cand-scroll` gradient shows through, same
+       as before) — every row-state selector below that sets a REAL
+       `background`/`background-color` ALSO sets this property to the
+       SAME value, at the SAME selector/specificity, so the two can
+       never drift apart. */
+    --row-bg: transparent;
   }
   /* 2026-11-03 — a leg row's own slate border-bottom stacks against the
      TOTAL row's own 2px amber border-top (+page.svelte, .cand-row-total)
@@ -773,7 +814,7 @@
      :has(+ ...) pattern PnlAnalysis.svelte already uses for this exact
      "suppress the last row's own divider" case. */
   .cand-row:has(+ .cand-row-total) { border-bottom: none; }
-  .cand-row:hover { background: rgba(34,211,238,0.05); }  /* cyan — matches History hover */
+  .cand-row:hover { background: rgba(34,211,238,0.05); --row-bg: rgba(34,211,238,0.05); }  /* cyan — matches History hover */
   /* All cells fill the full row track height and restore 0.2rem vertical
      breathing room at cell level (moved from container padding). */
   .cand-row > span {
@@ -961,36 +1002,59 @@
     border-bottom: 1px solid rgba(126,151,184,0.25);
   }
   .cand-sym-acct {
-    /* `position: sticky` (not `relative`) now establishes the positioned
-       ancestor the `::after` direction-bar pseudo-element below anchors
-       to — sticky satisfies that requirement identically to relative. */
-    position: sticky;
-    left: var(--pin-left-symbol, 28px);
-    z-index: 2;
-    isolation: isolate;
-    /* CORRECTION (2026-11-28, operator bug report) — `color-mix(in srgb,
-       X 14%, transparent)` does NOT produce an opaque tint at 14% of X's
-       hue; mixing with the literal keyword `transparent` interpolates
-       the ALPHA channel too, so the result itself was only ~14% opaque
-       (alpha = 0.14×X_alpha + 0.86×0). That was invisible before this
-       cell was sticky — nothing ever scrolled underneath it — but once
-       pinned, the ~86% "missing" opacity let scrolled numeric-cell text
-       show through during active horizontal scroll. Mixing against the
-       app's own opaque card-navy (`#1d2a44`, matching +page.svelte's
-       identical fix) instead of `transparent` keeps the EXACT same
-       visual tint (alpha now composites to ~1.0 either way) while
-       actually being opaque. */
-    background-color: color-mix(in srgb, var(--acct-color, transparent) 14%, #1d2a44);
+    /* `position: sticky` comes from the `grid-pin-sticky` markup class
+       (app.css) now, not a bespoke rule here — it establishes the
+       positioned ancestor the `::after` direction-bar pseudo-element
+       below anchors to, identically to a local `position: relative`. */
+    --pin-left: var(--pin-left-symbol, 28px);
+    /* ROUND 1 correction (2026-11-28, operator bug report) — `color-mix(
+       in srgb, X 14%, transparent)` does NOT produce an opaque tint at
+       14% of X's hue; mixing with the literal keyword `transparent`
+       interpolates the ALPHA channel too, so the result itself was only
+       ~14% opaque. That was invisible before this cell was sticky —
+       nothing ever scrolled underneath it — but once pinned, scrolled
+       numeric-cell text showed through, confirmed in a static frame
+       (not an active-scroll-only artifact; see `.cand-pin-cb`'s own
+       comment above for the retracted z-index/isolation story).
+       ROUND 2 correction, same day (operator follow-up) — the round-1
+       fix mixed the identity tint against OPAQUE NAVY directly, which
+       fixed the opacity but discarded the row's own real background
+       (stripe/hover/band) entirely, replacing it with flat navy
+       regardless of row state — the SAME class of bug as the header/
+       TOTAL row cells (see `.cand-pin-cb`'s own comment). Now a proper
+       THREE-layer composite: this cell's own identity tint (top, still
+       semi-transparent — it's meant to show whatever's beneath it
+       through, which is now `--row-bg`, not nothing), the row's own
+       `--row-bg` (middle), and the opaque navy floor (bottom, always
+       wins where the two tints above don't fully cover it). */
+    background:
+      linear-gradient(color-mix(in srgb, var(--acct-color, transparent) 14%, transparent),
+                       color-mix(in srgb, var(--acct-color, transparent) 14%, transparent)),
+      linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)),
+      #1d2a44;
   }
-  /* Same fix, same reasoning, for the three !important row-state
-     overrides below — each previously a flat low-alpha rgba() (10-12%),
-     genuinely translucent on its own; now mixed against the same opaque
-     navy base so the pinned cell is never translucent regardless of
-     row state, with an UNCHANGED visual result (these already visually
-     blended against this exact navy backdrop before pinning existed). */
-  .cand-row.cand-row-long  .cand-sym-acct { background-color: color-mix(in srgb, rgb(74, 222, 128) 10%, #1d2a44) !important; }
-  .cand-row.cand-row-short .cand-sym-acct { background-color: color-mix(in srgb, rgb(248, 113, 113) 10%, #1d2a44) !important; }
-  .cand-row.expiry-band-close .cand-sym-acct { background-color: color-mix(in srgb, rgb(251, 191, 36) 12%, #1d2a44) !important; }
+  /* Same three-layer composite for the row-state overrides below — each
+     is a semi-transparent identity tint (10-12% alpha) that must show
+     the row's own `--row-bg` through it, not replace it with flat navy;
+     only the OPAQUE FLOOR (bottom layer) is non-negotiable. */
+  .cand-row.cand-row-long  .cand-sym-acct {
+    background:
+      linear-gradient(rgba(74, 222, 128, 0.10), rgba(74, 222, 128, 0.10)),
+      linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)),
+      #1d2a44 !important;
+  }
+  .cand-row.cand-row-short .cand-sym-acct {
+    background:
+      linear-gradient(rgba(248, 113, 113, 0.10), rgba(248, 113, 113, 0.10)),
+      linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)),
+      #1d2a44 !important;
+  }
+  .cand-row.expiry-band-close .cand-sym-acct {
+    background:
+      linear-gradient(rgba(251, 191, 36, 0.12), rgba(251, 191, 36, 0.12)),
+      linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)),
+      #1d2a44 !important;
+  }
   /* CE / PE text tint on the symbol main (Sensibull / Streak convention). */
   :global(.cand-sym .sym-main)        { color: var(--algo-slate); font-weight: 500; }
   :global(.cand-sym .sym-main.sym-ce) { color: var(--c-long); }
@@ -1139,6 +1203,7 @@
      the new band classes are the canonical path going forward. */
   .cand-row.expiry-band-close {
     background-color: var(--algo-amber-bg-soft);
+    --row-bg: var(--algo-amber-bg-soft);
     box-shadow: inset 2px 0 0 rgba(251, 191, 36, 0.65);
   }
   .cand-row.expiry-band-netted {
@@ -1181,6 +1246,7 @@
   .cand-row.expiry-band-close.cand-row-long,
   .cand-row.expiry-band-close.cand-row-short {
     background-color: var(--algo-amber-bg-soft);
+    --row-bg: var(--algo-amber-bg-soft);
     box-shadow: inset 2px 0 0 rgba(251, 191, 36, 0.65);
   }
   .cand-row.expiry-band-netted.cand-row-long,
@@ -1196,6 +1262,7 @@
   .cand-row.expiry-band-close.cand-row-long:hover,
   .cand-row.expiry-band-close.cand-row-short:hover {
     background-color: var(--algo-amber-bg-soft);
+    --row-bg: var(--algo-amber-bg-soft);
   }
   .cand-row.expiry-band-netted.cand-row-long:hover,
   .cand-row.expiry-band-netted.cand-row-short:hover {

@@ -6029,7 +6029,7 @@
           {/snippet}
           <div class="cand-headrow">
             <input type="checkbox"
-                   class="cand-check cand-check-master cand-pin-cb"
+                   class="cand-check cand-check-master cand-pin-cb grid-pin-sticky grid-pin-bg"
                    aria-label="Toggle all positions"
                    title={allCandidatesOn
                      ? 'Uncheck all positions'
@@ -6047,7 +6047,7 @@
                  and on 'expiry' (the track stays, but each row's own cell renders
                  empty — CandidateLegRow.svelte's own decision). -->
             {#if legsTab !== 'legs'}
-              <span class="cand-state-hdr" title="Position state: GTT (green) / Paired (cyan) / Orphan (amber)">St</span>
+              <span class="cand-state-hdr grid-pin-sticky grid-pin-bg" title="Position state: GTT (green) / Paired (cyan) / Orphan (amber)">St</span>
             {/if}
             <!-- Column-sort headers (2026-11, column-sort plan) —
                  role="columnheader" (not "button" — ag-Grid's own a11y
@@ -6062,7 +6062,7 @@
             <!-- Symbol header — hyphenated form below carries the
                  expiry month inline (e.g. NIFTY-26JUN-22000-CE) so a
                  separate Expiry column would be redundant. -->
-            <span class="cand-sym-acct" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
+            <span class="cand-sym-acct grid-pin-sticky grid-pin-bg" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
                   bind:clientWidth={_pinSymbolHeaderW}
                   aria-sort={candSort.ariaSort('symbol')}
                   onclick={() => _toggleCandSort('symbol')}
@@ -6077,7 +6077,7 @@
                  order moved, in lockstep with the leg row, underlying-
                  anchor row and TOTAL row cells below, and with BOTH
                  `.cand-grid`/`.cand-grid-no-state` track lists. -->
-            <span class="cand-acct-cell" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
+            <span class="cand-acct-cell grid-pin-sticky grid-pin-bg grid-pin-divider" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
                   aria-sort={candSort.ariaSort('acct')}
                   onclick={() => _toggleCandSort('acct')}
                   onkeydown={(e) => _candSortKeydown(e, 'acct')}>
@@ -6240,7 +6240,7 @@
                  class:cand-anchor-up={_anchorDir === 'up'}
                  class:cand-anchor-down={_anchorDir === 'down'}
                  title="{legsUnderlyingAnchor.underlying} — underlying spot, not a held position">
-              <span class="cand-anchor-checkbox-cell">
+              <span class="cand-anchor-checkbox-cell grid-pin-sticky grid-pin-bg">
                 <input type="checkbox" checked disabled
                   title="Always included — underlying reference, not a tradable leg" />
               </span>
@@ -6249,14 +6249,14 @@
                    gate above), so the only other mode it can appear in is
                    'paired', where the badge still shows. -->
               {#if legsTab !== 'legs'}
-                <span class="cand-state-cell"
+                <span class="cand-state-cell grid-pin-sticky grid-pin-bg"
                   style:background={_anchorBadge.bg}
                   style:color={_anchorBadge.color}>
                   <span class="cand-state-badge-btn" data-pos-state={_anchorBadge.state} title={_anchorBadge.tooltip}>{_anchorBadge.glyph}</span>
                 </span>
               {/if}
-              <span class="cand-anchor-label">{formatPositionSymbol(legsUnderlyingAnchor.resolvedTs || legsUnderlyingAnchor.underlying, legsUnderlyingAnchor.exchange)}</span>
-              <span class="cand-acct-cell"></span><!-- account — not a held position, blank -->
+              <span class="cand-anchor-label grid-pin-sticky grid-pin-bg">{formatPositionSymbol(legsUnderlyingAnchor.resolvedTs || legsUnderlyingAnchor.underlying, legsUnderlyingAnchor.exchange)}</span>
+              <span class="cand-acct-cell grid-pin-sticky grid-pin-bg grid-pin-divider"></span><!-- account — not a held position, blank -->
               <span class="num tf-cell {ltpDayClass(legsUnderlyingAnchor.pct)} {flash.classOf(`${legsUnderlyingAnchor.underlying}:ltp`)}">{legsUnderlyingAnchor.ltp != null ? priceFmt(legsUnderlyingAnchor.ltp) : '—'}</span>
               <span class="num tf-cell cand-anchor-chg-sep {ltpDayClass(legsUnderlyingAnchor.pct)} {flash.classOf(`${legsUnderlyingAnchor.underlying}:ltp`)}">{legsUnderlyingAnchor.pct != null ? pctFmt(legsUnderlyingAnchor.pct) + '%' : '—'}</span>
               <span class="num"></span>
@@ -6407,16 +6407,16 @@
             {@const _totalPnl = legPnlTotal(_legsTotalsBase.filter(c => _isLegEnabled(c)))}
             {@const _tg = _mergedGreeks ?? strategy?.aggregate_greeks ?? { delta: 0, gamma: 0, theta: 0, vega: 0, rho: 0 }}
             <div class="cand-row cand-row-total">
-              <span class="cand-pin-cb"></span>
+              <span class="cand-pin-cb grid-pin-sticky grid-pin-bg"></span>
               <!-- Checkbox-track filler above; this is the state-track filler —
                    removed from layout on 'legs' in lockstep with the header's
                    and every leg row's own St cell, so the TOTAL row's tracks
                    keep matching the parent grid's. -->
               {#if legsTab !== 'legs'}
-                <span class="cand-pin-state"></span>
+                <span class="cand-pin-state grid-pin-sticky grid-pin-bg"></span>
               {/if}
-              <span class="cand-total-label">TOTAL</span>
-              <span class="cand-acct-cell"></span><!-- account — not meaningful across a mixed-account TOTAL, blank -->
+              <span class="cand-total-label grid-pin-sticky grid-pin-bg">TOTAL</span>
+              <span class="cand-acct-cell grid-pin-sticky grid-pin-bg grid-pin-divider"></span><!-- account — not meaningful across a mixed-account TOTAL, blank -->
               <span class="num"></span>
               <span class="num"></span><!-- chg % -->
               <span class="num"></span>
@@ -8486,6 +8486,30 @@
        MarketPulse's ag-Grid pinned-column divider exactly, instead of
        three independently-chosen values for the same visual concept. */
   }
+  /* Odd-stripe and hover overrides for THIS one cell (2026-11-28,
+     follow-up to the fix immediately above — found during the same
+     audit, not separately reported): `.byund-row:nth-of-type(odd) >
+     span` and `.byund-row:hover > span` both target EVERY span,
+     including `.byund-und`, at higher specificity than `.byund-und`'s
+     own rule — so on an odd row, or on hover, this cell silently fell
+     back to that rule's own TRANSLUCENT colour instead of the opaque
+     composite above, reopening the exact bleed-through this file's own
+     comment just described as fixed. Same three-layer composite as
+     CandidateLegRow.svelte's `.cand-sym-acct` row-state overrides: this
+     cell's own identity tint (top), the row's real state colour
+     (middle), opaque navy (bottom, non-negotiable floor). */
+  .byund-row:nth-of-type(odd) > .byund-und {
+    background:
+      linear-gradient(rgba(126, 151, 184, 0.10), rgba(126, 151, 184, 0.10)),
+      linear-gradient(var(--ag-odd-row-background-color, var(--grid-row-alt-bg)), var(--ag-odd-row-background-color, var(--grid-row-alt-bg))),
+      #1d2a44;
+  }
+  .byund-row:hover > .byund-und {
+    background:
+      linear-gradient(rgba(126, 151, 184, 0.10), rgba(126, 151, 184, 0.10)),
+      linear-gradient(rgba(34, 211, 238, 0.05), rgba(34, 211, 238, 0.05)),
+      #1d2a44 !important;
+  }
   .byund-row > .cell-pos { color: var(--c-long); }
   .byund-row > .cell-neg { color: var(--c-short); }
   .byund-row > .cell-flat { color: var(--c-muted); }
@@ -8746,9 +8770,11 @@
      do not consume nth-child positions and corrupt the pattern. */
   :global(.cand-row.row-tint-odd):not(:global(.cand-row-total)) {
     background-color: var(--row-tint-odd-bg);
+    --row-bg: var(--row-tint-odd-bg);
   }
   :global(.cand-row.row-tint-even):not(:global(.cand-row-total)) {
     background-color: transparent;
+    --row-bg: transparent;
   }
 
   .cand-grid {
@@ -8884,97 +8910,89 @@
      CandidateLegRow.svelte) — an inset box-shadow doesn't add to the
      cell's own box-sizing width, so it can't perturb the lockstep
      subgrid track math the way a real border could.
-     z-index + isolation let the pinned cells paint reliably over
-     whatever numeric-column content scrolls underneath. CORRECTION
-     (2026-11-28, operator bug report, screenshot-confirmed): an EARLIER
-     version of this comment claimed a pinned cell's own default-
-     transparent background was enough, reasoning that `.cand-row`'s
-     stripe/long-short/TOTAL/hover backgrounds are flat, uniform fills on
-     the ROW container that would "show through" identically regardless
-     of scroll position. That reasoning covers a STATIC (settled) frame,
-     but the reported symptom was scrolled numeric-cell TEXT visibly
-     showing OVER the pinned cells while actively scrolling — a paint-
-     order / stacking issue, not merely a transparent-background one:
-     during active horizontal scrolling, browsers commonly promote the
-     scrolled content to its own compositing layer, and plain `z-index`
-     on an element with no local stacking context does not always
-     reliably out-rank that layer on every scroll frame. Two independent
-     fixes, both applied:
-       1. `isolation: isolate` forces each pinned cell to establish its
-          OWN stacking context, so its `z-index` is compared explicitly
-          rather than left to the browser's own compositing heuristics
-          during an active scroll gesture.
-       2. Every pinned cell also gets an explicit, OPAQUE base
-          `background-color` — header/anchor/leg-row instances get
-          `#1d2a44` (this file's own established card-navy literal, the
-          dark stop of `--card-bg-elevated`'s gradient every un-striped
-          row already shows through from); TOTAL-row instances get
-          `var(--algo-amber-22)` instead, matching that row's own amber
-          stratum (TOTAL already had a genuinely opaque `!important`
-          container background, but its PINNED cells need their own
-          layer now too, and it must be amber, not navy, or the pinned
-          cells would visibly punch navy holes in the TOTAL row's amber
-          background). Each row-state's own existing tint (stripe/
-          long-short/hover) still layers ON TOP of the navy floor
-          exactly as before — those rules are unchanged. */
-  .cand-headrow > .cand-check-master,
-  .cand-row-underlying-anchor > .cand-anchor-checkbox-cell,
-  .cand-headrow > .cand-state-hdr,
-  .cand-row-underlying-anchor > .cand-state-cell,
-  .cand-headrow > .cand-sym-acct,
-  .cand-row-underlying-anchor > .cand-anchor-label,
-  .cand-headrow > .cand-acct-cell,
-  .cand-row-underlying-anchor > .cand-acct-cell,
-  .cand-row-total > .cand-pin-cb,
-  .cand-row-total > .cand-pin-state,
-  .cand-row-total > .cand-total-label,
-  .cand-row-total > .cand-acct-cell {
-    position: sticky;
-    z-index: 2;
-    isolation: isolate;
-  }
-  .cand-headrow > .cand-check-master,
-  .cand-row-underlying-anchor > .cand-anchor-checkbox-cell,
-  .cand-headrow > .cand-state-hdr,
-  .cand-row-underlying-anchor > .cand-state-cell,
-  .cand-headrow > .cand-sym-acct,
-  .cand-row-underlying-anchor > .cand-anchor-label,
-  .cand-headrow > .cand-acct-cell,
-  .cand-row-underlying-anchor > .cand-acct-cell {
-    background-color: #1d2a44;
-  }
-  .cand-row-total > .cand-pin-cb,
-  .cand-row-total > .cand-pin-state,
-  .cand-row-total > .cand-total-label,
-  .cand-row-total > .cand-acct-cell {
-    background-color: var(--algo-amber-22);
-  }
+     z-index lets the pinned cells paint over whatever numeric-column
+     content scrolls underneath. CORRECTION, ROUND 1 (2026-11-28,
+     operator bug report, screenshot-confirmed): an EARLIER version of
+     this comment claimed a pinned cell's own default-transparent
+     background was enough. The real, confirmed root cause was simpler:
+     a transparent sticky cell lets whatever scrolls underneath it show
+     through — reproduced in a static, settled frame, not only during an
+     active scroll gesture. (A round-1 fix also added `isolation:
+     isolate` and bumped z-index to 2, on a theory that compositing-
+     layer promotion during active scrolling was the mechanism. Direct
+     hit-testing during a real vertical scroll found no actual paint-
+     order problem at z-index 1, and `position: sticky` combined with a
+     non-`auto` z-index already creates its own stacking context on its
+     own — `isolation: isolate` was inert. Both reverted; z-index is 1.)
+     CORRECTION, ROUND 2, same day (operator follow-up bug report): the
+     round-1 fix gave every pinned cell a single HARDCODED opaque
+     colour, which fixed the transparency but ignored which row it was
+     actually in — a header cell showed flat navy instead of this file's
+     OWN header gradient (`--grid-header-bg`), an odd-striped or
+     hovered leg row's pinned cells stayed flat navy regardless of that
+     row's real tint, and the TOTAL row's cells used `var(--algo-
+     amber-22)` ALONE — itself only 22% opaque on its own, so TOTAL's
+     own scrolled numbers still partly showed through. Fixed, unified,
+     ONE mechanism for every row type (header/anchor/leg/TOTAL — this
+     is also the "one shared pattern, not per-column copies" the
+     operator asked for): every row-state selector sets ONE shared
+     `--row-bg` custom property to whatever its OWN real background
+     already is (`.cand-headrow` → `--grid-header-bg`; `.cand-row.row-
+     tint-odd`/`-even` → the stripe colour; `.cand-row:hover` → the cyan
+     tint; `.cand-row.cand-row-total` → `--algo-amber-22`; `.cand-row-
+     underlying-anchor` → `--c-underlying-bg`; see each selector's own
+     rule for its `--row-bg` line), and EVERY pinned cell reads
+     `var(--row-bg, transparent)` as the top layer of a two-layer
+     composite over the opaque navy floor — never a hardcoded colour of
+     its own.
+     CORRECTION, ROUND 3, same day (operator reinforcement: "ALL grids
+     in this app should use the SAME shared code... if the Legs grid
+     currently has its OWN z-index value separate from what those shared
+     classes define, that's exactly the drift being flagged"). Rounds 1
+     and 2 above fixed the VALUES but still DUPLICATED the mechanism —
+     `position`/`z-index`/`background` were declared again here, in this
+     file's own CSS, instead of being read from the shared
+     `.grid-pin-sticky`/`.grid-pin-bg` classes (app.css) the Snapshot
+     grid already used via markup. Now every one of these 12 cells
+     carries `grid-pin-sticky grid-pin-bg` (+ `grid-pin-divider` on
+     Account, the genuinely last pinned column) directly in its markup,
+     and this file supplies ONLY what's genuinely per-cell-type: which
+     `--pin-left` offset each cell needs, and Symbol's own distinct
+     (non-off-white) right-edge divider, below — position, z-index and
+     the opaque-composite background formula now live in exactly one
+     place (app.css), used by every grid with zero per-grid override. A
+     future row-state addition that sets a real background but forgets
+     to also set `--row-bg` still fails safe to plain navy (visibly
+     flat, easy to notice), not a silent drift. */
   .cand-headrow > .cand-check-master,
   .cand-row-underlying-anchor > .cand-anchor-checkbox-cell,
   .cand-row-total > .cand-pin-cb {
-    left: 0;
+    --pin-left: 0px;
   }
   .cand-headrow > .cand-state-hdr,
   .cand-row-underlying-anchor > .cand-state-cell,
   .cand-row-total > .cand-pin-state {
-    left: 28px;
+    --pin-left: 28px;
   }
   .cand-headrow > .cand-sym-acct,
   .cand-row-underlying-anchor > .cand-anchor-label,
   .cand-row-total > .cand-total-label {
-    left: var(--pin-left-symbol, 28px);
+    --pin-left: var(--pin-left-symbol, 28px);
     /* Right-edge divider, matching CandidateLegRow.svelte's own
        `.cand-sym-acct` box-shadow (same rgba, same inset technique) —
        these three row types live in +page.svelte's own template, so
        that component-scoped rule can't reach them; this is the matching
-       rule for this component's own instances. */
+       rule for this component's own instances. Deliberately NOT the
+       shared `.grid-pin-divider` class/token — that's the off-white
+       divider reserved for the genuinely LAST pinned column (Account,
+       immediately below); Symbol sits one column before it and needs
+       its own, visually distinct boundary. */
     box-shadow: inset -1px 0 0 0 rgba(126,151,184,0.40);
   }
   .cand-headrow > .cand-acct-cell,
   .cand-row-underlying-anchor > .cand-acct-cell,
   .cand-row-total > .cand-acct-cell {
-    left: var(--pin-left-account, 56px);
-    box-shadow: inset -1px 0 0 0 var(--grid-pin-divider, rgba(255,255,255,0.08));
+    --pin-left: var(--pin-left-account, 56px);
   }
   /* Body wrapper (markup: see `.cand-body-rows` div above, between
      `.cand-headrow` and `.cand-row-total`) — a grid item of `.cand-grid`
@@ -9000,6 +9018,13 @@
     background:
       linear-gradient(var(--algo-amber-22), var(--algo-amber-22)),
       #1d2a44 !important;
+    /* Read by every pinned TOTAL-row identity cell below so its own
+       background composite matches the REAL (already two-layer-opaque)
+       amber stratum here, instead of a flat `var(--algo-amber-22)` on
+       its own (which was itself only 22% opaque, doubling the amber
+       tint over this already-opaque background and still not blocking
+       scrolled content on its own — 2026-11-28 operator bug report). */
+    --row-bg: var(--algo-amber-22);
     border-top: 2px solid var(--algo-amber-70);
     border-bottom: 1px solid var(--algo-amber-55);
     color: var(--c-action);
@@ -9071,7 +9096,18 @@
   .cand-row.cand-row-total > .cell-pos  { color: var(--algo-green) !important; }
   .cand-row.cand-row-total > .cell-neg  { color: var(--algo-red) !important; }
   .cand-row.cand-row-total > .cell-flat { color: var(--algo-slate) !important; }
-  .cand-total-label {
+  /* Unified TOTAL-row identity-cell text treatment (2026-11-28, operator
+     follow-up bug report: "the TOTAL row's Symbol/Account cells ALSO
+     show a different shade compared to each other"). The Account slot
+     in TOTAL is always text-empty (no meaningful cross-account sum), so
+     this had zero VISIBLE effect before — but the cell's OWN font-
+     weight still resolved to the row's plain 700 instead of this
+     800/amber/wider-letter-spacing emphasis, a real drift even though
+     invisible today, and the whole point of unifying is that it can't
+     silently reappear the moment that cell ever gets real text. Same
+     rule, not two copies that happen to produce the same values. */
+  .cand-total-label,
+  .cand-row-total > .cand-acct-cell {
     color: var(--c-action);
     font-weight: 800;
     letter-spacing: 0.08em;
@@ -9098,6 +9134,7 @@
     grid-template-columns: subgrid;
     grid-column: 1 / -1;
     background: var(--c-underlying-bg);
+    --row-bg: var(--c-underlying-bg);
     border-bottom: 1px solid var(--sep-color);
     cursor: default;
     /* Height parity with real leg rows (2026-10-18) — matches
@@ -9318,6 +9355,12 @@
     background:
       linear-gradient(var(--grid-header-bg), var(--grid-header-bg)),
       #1d2a44;
+    /* Read by every pinned header cell below (checkbox/St/Symbol/
+       Account) so their own background composite matches THIS row's
+       real background instead of a hardcoded flat navy (2026-11-28,
+       operator bug report — see the pinned-cell block's own comment
+       for the full round-1/round-2 correction history). */
+    --row-bg: var(--grid-header-bg);
   }
   /* Left-inset SSOT (2026-11-25) — each header <span> (St, Symbol,
      LTP, ...) gets its OWN per-cell inset, mirroring `.cand-row >

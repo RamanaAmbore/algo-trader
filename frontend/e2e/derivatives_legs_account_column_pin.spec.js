@@ -80,6 +80,7 @@ const PAGE_SOURCE_PATH = join(
 const LEG_ROW_SOURCE_PATH = join(
   __dirname, '..', 'src', 'routes', '(algo)', 'admin', 'derivatives', 'CandidateLegRow.svelte'
 );
+const APP_CSS_PATH = join(__dirname, '..', 'src', 'app.css');
 
 const UNDERLYING = 'NIFTY';
 const ACCOUNT_A = 'ZG0790';
@@ -216,31 +217,89 @@ test.describe('Derivatives Legs grid — Account column, pinned next to Symbol',
     expect(legSrc).toMatch(/\.cand-sym-acct\s*\{[^]*?left:\s*var\(--pin-left-symbol/);
   });
 
-  test('source: pinned cells use isolation:isolate and an opaque background (the scroll-bleed-through fix)', () => {
+  test('source: pinned cells have NO per-grid z-index/isolation — position/z-index/background live ONCE in the shared app.css primitives', () => {
     const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
-    // +page.svelte: header/anchor instances get the navy base; TOTAL
-    // instances get the amber base (its own row is amber, not navy).
-    expect(src).toMatch(/isolation:\s*isolate;/);
-    expect(src).toContain('background-color: #1d2a44;');
-    expect(src).toContain('background-color: var(--algo-amber-22);');
-
     const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
-    expect(legSrc).toMatch(/isolation:\s*isolate;/);
-    // The base .cand-sym-acct tint, and all three row-state overrides,
-    // must mix against the opaque navy base, not the literal keyword
-    // `transparent` as the outer mix TARGET (the retired broken pattern
-    // mixed against `transparent` directly, silently producing a
-    // translucent result). Checked as positive presence of the FIXED
-    // lines only — a "must NOT contain the old pattern" check over the
-    // whole file is not reliable here: this file's own explanatory
-    // comment quotes the old broken pattern verbatim as prose, and a
-    // genuinely unrelated, pre-existing `color-mix(..., transparent)`
-    // (a border divider elsewhere in this file, nothing to do with a
-    // pinned/sticky cell) would also false-positive it.
-    expect(legSrc).toContain('color-mix(in srgb, var(--acct-color, transparent) 14%, #1d2a44)');
-    expect(legSrc).toContain('color-mix(in srgb, rgb(74, 222, 128) 10%, #1d2a44)');
-    expect(legSrc).toContain('color-mix(in srgb, rgb(248, 113, 113) 10%, #1d2a44)');
-    expect(legSrc).toContain('color-mix(in srgb, rgb(251, 191, 36) 12%, #1d2a44)');
+    const cssSrc = readFileSync(APP_CSS_PATH, 'utf-8');
+
+    // Round 1 (`isolation: isolate` + z-index bump to 2, on a theory
+    // that scroll-time compositing-layer promotion needed it) was
+    // retracted the same day: hit-testing during a real scroll found no
+    // actual paint-order problem at z-index 1, and `position: sticky` +
+    // a non-`auto` z-index already creates a stacking context on its
+    // own — isolation was inert. Neither must reappear as a REAL
+    // declaration anywhere (one prose mention of the retired pattern
+    // survives in explanatory comments, which is fine — checked as a
+    // real `isolation: isolate;` CSS declaration, not a comment mention).
+    const isolationDeclRe = /^\s*isolation:\s*isolate;\s*$/m;
+    expect(isolationDeclRe.test(src)).toBe(false);
+    expect(isolationDeclRe.test(legSrc)).toBe(false);
+    // app.css has other, unrelated uses of `isolation: isolate` for
+    // different features — only `.grid-pin-sticky` itself must be free
+    // of it, checked specifically below via its own rule body.
+    const gridPinStickyBody = cssSrc.slice(
+      cssSrc.indexOf('.grid-pin-sticky {'),
+      cssSrc.indexOf('}', cssSrc.indexOf('.grid-pin-sticky {')),
+    );
+    expect(gridPinStickyBody).not.toMatch(/isolation:\s*isolate/);
+
+    // Round 3 consolidation (operator reinforcement: "ALL grids... use
+    // the SAME shared code... if the Legs grid has its OWN z-index
+    // value separate from the shared classes, that's the drift being
+    // flagged"). `position: sticky` + `z-index` must NOT be duplicated
+    // as a bespoke declaration on any of the KNOWN pinned-cell rules —
+    // they live ONCE in the shared `.grid-pin-sticky` class (app.css),
+    // applied via markup (`grid-pin-sticky` class on every pinned
+    // cell). This checks each known pinned-cell rule specifically
+    // (rather than a blanket file-wide ban), because this file has
+    // other, genuinely unrelated sticky elements (e.g. `.cand-empty`'s
+    // own left-sticky placeholder, `.cand-headrow`'s own sticky-to-top
+    // behaviour) that must NOT be swept up by this check.
+    for (const sel of ['.cand-pin-cb {', '.cand-acct-cell {']) {
+      const idx = src.indexOf(sel);
+      expect(idx, `${sel} not found in +page.svelte`).toBeGreaterThanOrEqual(0);
+      const body = src.slice(idx, src.indexOf('}', idx));
+      expect(body, `${sel} must not re-declare position/z-index`).not.toMatch(/position:\s*sticky/);
+      expect(body, `${sel} must not re-declare position/z-index`).not.toMatch(/z-index:/);
+    }
+    for (const sel of ['.cand-pin-cb {', '.cand-acct-cell {', '.cand-state-cell {']) {
+      const idx = legSrc.indexOf(sel);
+      expect(idx, `${sel} not found in CandidateLegRow.svelte`).toBeGreaterThanOrEqual(0);
+      const body = legSrc.slice(idx, legSrc.indexOf('}', idx));
+      expect(body, `${sel} must not re-declare position/z-index`).not.toMatch(/position:\s*sticky/);
+      expect(body, `${sel} must not re-declare position/z-index`).not.toMatch(/z-index:/);
+    }
+    expect(cssSrc).toMatch(/\.grid-pin-sticky\s*\{[^}]*position:\s*sticky;[^}]*left:\s*var\(--pin-left,\s*0px\);[^}]*z-index:\s*1;[^}]*\}/);
+
+    // The generic opaque-composite background ALSO lives once, in the
+    // shared `.grid-pin-bg` class — applied via markup wherever a
+    // pinned cell has no identity tint of its own (checkbox/St/Account/
+    // TOTAL label). Symbol (and the Snapshot grid's Underlying) keep
+    // their own bespoke 3-layer composite, since an identity tint is an
+    // ADDITIONAL layer `.grid-pin-bg` alone can't express — checked
+    // separately below.
+    expect(cssSrc).toMatch(/\.grid-pin-bg\s*\{\s*background:\s*linear-gradient\(var\(--row-bg, transparent\), var\(--row-bg, transparent\)\), var\(--grid-pin-bg-base, #1d2a44\);\s*\}/);
+    expect(src).toContain('grid-pin-sticky grid-pin-bg');
+    expect(legSrc).toContain('grid-pin-sticky grid-pin-bg');
+
+    // Every row-state selector still sets `--row-bg` to its own real
+    // background — this is the per-grid, genuinely-variable half of the
+    // mechanism, correctly NOT centralised (different grids have
+    // different row states).
+    expect(src).toContain('--row-bg: var(--grid-header-bg);');
+    expect(src).toContain('--row-bg: var(--algo-amber-22);');
+    expect(src).toContain('--row-bg: var(--c-underlying-bg);');
+    expect(legSrc).toContain('--row-bg: transparent;');
+    expect(legSrc).toContain('--row-bg: rgba(34,211,238,0.05)');
+
+    // The Symbol cell's own identity tint (account-colour/long/short/
+    // expiry-band) must still composite as an ADDITIONAL top layer over
+    // `--row-bg`, not replace it with flat navy — a real three-layer
+    // gradient stack, not a flat `color-mix(..., #1d2a44)` single layer.
+    expect(legSrc).toContain('linear-gradient(color-mix(in srgb, var(--acct-color, transparent) 14%, transparent)');
+    expect(legSrc).toContain('linear-gradient(rgba(74, 222, 128, 0.10), rgba(74, 222, 128, 0.10))');
+    expect(legSrc).toContain('linear-gradient(rgba(248, 113, 113, 0.10), rgba(248, 113, 113, 0.10))');
+    expect(legSrc).toContain('linear-gradient(rgba(251, 191, 36, 0.12), rgba(251, 191, 36, 0.12))');
   });
 
   for (const mode of ['legs', 'paired', 'expiry']) {
@@ -265,56 +324,71 @@ test.describe('Derivatives Legs grid — Account column, pinned next to Symbol',
 
     // Regression guard for the operator-reported "scrolled column data
     // shows through the pinned columns" bug (screenshot-confirmed,
-    // 2026-11-28). The real root cause was twofold: (1) `.cand-sym-acct`'s
-    // background was a `color-mix(..., transparent)` — genuinely only
-    // ~14% opaque, not the solid tint it visually appeared to be in a
-    // static frame; (2) plain `z-index` with no local stacking context
-    // doesn't reliably out-rank a scrolled, possibly browser-promoted
-    // compositing layer on every scroll frame. This asserts the actual
-    // computed `backgroundColor` alpha is 1 (fully opaque) for every
-    // pinned cell, and that `isolation` is `isolate` — the two concrete,
-    // checkable facts the fix rests on.
-    test(`${mode} view: pinned cells are fully opaque and isolated (no scroll-through bleed)`, async ({ page }) => {
+    // 2026-11-28), AND the follow-up "header/TOTAL identity cells look
+    // inconsistent" bug report the same day. A computed-style opacity
+    // check alone is NECESSARY but NOT SUFFICIENT — it can pass while
+    // the actual rendered PIXEL still looks wrong relative to its row's
+    // real context (e.g. flat navy instead of the header's own
+    // gradient). This checks both: every pinned cell is fully opaque,
+    // AND the header's Symbol/Account cells render the IDENTICAL
+    // background as an adjacent unpinned header cell (LTP) once you
+    // strip LTP's own transparency and compare against the real
+    // `--grid-header-bg` value — concretely, Symbol and Account must
+    // match EACH OTHER exactly (the operator's literal complaint), and
+    // must differ from a hardcoded flat navy (proving they're reading
+    // the row's real background, not a hardcoded fallback).
+    test(`${mode} view: pinned cells are fully opaque and match their own row's real background`, async ({ page }) => {
       await setupAndSwitch(page, mode);
 
-      const checkOpaque = async (locator, label) => {
-        const info = await locator.evaluate((el) => {
+      const dump = async (locator) => {
+        return locator.evaluate((el) => {
           const cs = getComputedStyle(el);
-          return { bg: cs.backgroundColor, isolation: cs.isolation };
+          return { bg: cs.backgroundColor, bgImage: cs.backgroundImage, isolation: cs.isolation, zIndex: cs.zIndex };
         });
-        // getComputedStyle's serialization of a `color-mix(...)` result
-        // in Chromium is the modern `color(srgb R G B)` / `color(srgb R
-        // G B / A)` functional notation, not legacy `rgb()`/`rgba()` —
-        // confirmed live (e.g. "color(srgb 0.218196 0.234824 0.251608)",
-        // no `/` alpha segment at all when fully opaque). Handle all
-        // three real shapes: `rgb(...)` (always opaque), `rgba(...)`
-        // (alpha is the 4th comma-separated value), and `color(srgb ...)`
-        // (alpha, if present at all, follows a `/`; its absence means
-        // opaque — there is no implicit-alpha gotcha the way `rgba()`'s
-        // 4th slot works, since omitting the `/ A` segment entirely is
-        // how this notation spells "fully opaque").
-        let isOpaque;
-        if (info.bg.startsWith('rgba(')) {
-          const m = info.bg.match(/[\d.]+\)$/);
-          isOpaque = !!m && parseFloat(m[0]) === 1;
-        } else if (info.bg.startsWith('color(')) {
-          isOpaque = !info.bg.includes('/');
-        } else {
-          // rgb(...) (or any other alpha-less legacy form).
-          isOpaque = info.bg.startsWith('rgb(');
+      };
+      const isOpaque = (bg) => {
+        // getComputedStyle's serialization of a `color-mix(...)`/
+        // gradient result in Chromium can be the modern `color(srgb R G
+        // B)` / `color(srgb R G B / A)` functional notation, not legacy
+        // `rgb()`/`rgba()` — confirmed live. Handle all three shapes.
+        if (bg.startsWith('rgba(')) {
+          const m = bg.match(/[\d.]+\)$/);
+          return !!m && parseFloat(m[0]) === 1;
         }
-        expect(isOpaque, `${label}: expected fully opaque background, got "${info.bg}"`).toBe(true);
-        expect(info.isolation, `${label}: expected isolation:isolate`).toBe('isolate');
+        if (bg.startsWith('color(') || bg.startsWith('oklab(') || bg.startsWith('oklch(')) return !bg.includes('/');
+        return bg.startsWith('rgb(');
       };
 
       const firstRow = page.locator('.cand-row:not(.cand-row-total)').first();
-      await checkOpaque(firstRow.locator('.cand-sym-acct'), 'Symbol cell');
-      await checkOpaque(firstRow.locator('.cand-acct-cell'), 'Account cell');
+      const symInfo = await dump(firstRow.locator('.cand-sym-acct'));
+      const acctInfo = await dump(firstRow.locator('.cand-acct-cell'));
+      expect(isOpaque(symInfo.bg), `leg row Symbol: expected opaque, got "${symInfo.bg}"`).toBe(true);
+      expect(isOpaque(acctInfo.bg), `leg row Account: expected opaque, got "${acctInfo.bg}"`).toBe(true);
+      // Round-1 fix retracted: no isolation, z-index stays at 1.
+      expect(symInfo.isolation).toBe('auto');
+      expect(symInfo.zIndex).toBe('1');
 
-      const headerSym = page.locator('.cand-headrow > .cand-sym-acct');
-      await checkOpaque(headerSym, 'header Symbol cell');
-      const headerAcct = page.locator('.cand-headrow > .cand-acct-cell');
-      await checkOpaque(headerAcct, 'header Account cell');
+      // Header: Symbol and Account must render the SAME background —
+      // the operator's literal "inconsistent header styling" report —
+      // and it must be the header's own gradient, not hardcoded navy.
+      const headerSym = await dump(page.locator('.cand-headrow > .cand-sym-acct'));
+      const headerAcct = await dump(page.locator('.cand-headrow > .cand-acct-cell'));
+      expect(isOpaque(headerSym.bg), `header Symbol: expected opaque, got "${headerSym.bg}"`).toBe(true);
+      expect(isOpaque(headerAcct.bg), `header Account: expected opaque, got "${headerAcct.bg}"`).toBe(true);
+      expect(headerAcct.bgImage, 'header Symbol and Account must render the identical background image (gradient)')
+        .toBe(headerSym.bgImage);
+      expect(headerSym.bgImage, 'header cell must show the real header gradient, not "none"').not.toBe('none');
+
+      // TOTAL row: Symbol and Account must also render the SAME
+      // background — the operator's follow-up report — and it must be
+      // the real amber stratum (two-layer: amber tint + opaque navy),
+      // not a flat 22%-alpha amber alone.
+      const totalSym = await dump(page.locator('.cand-row-total > .cand-total-label'));
+      const totalAcct = await dump(page.locator('.cand-row-total > .cand-acct-cell'));
+      expect(isOpaque(totalSym.bg), `TOTAL Symbol: expected opaque, got "${totalSym.bg}"`).toBe(true);
+      expect(isOpaque(totalAcct.bg), `TOTAL Account: expected opaque, got "${totalAcct.bg}"`).toBe(true);
+      expect(totalAcct.bgImage, 'TOTAL Symbol and Account must render the identical background image')
+        .toBe(totalSym.bgImage);
     });
 
     test(`${mode} view: pinned cells (Symbol/Account) stay visually fixed on horizontal scroll; a numeric cell does not`, async ({ page }) => {

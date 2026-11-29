@@ -200,32 +200,68 @@ test.describe('Derivatives Snapshot grid — Underlying column pinned (shared pr
 
   // Regression guard for the operator-reported "scrolled column data
   // shows through the pinned columns" bug (screenshot-confirmed on the
-  // Legs grid, 2026-11-28) — the identical mechanism applied here: the
-  // shared `.grid-pin-sticky` utility now adds `isolation: isolate`, and
+  // Legs grid, 2026-11-28) — the identical mechanism applied here:
   // `.byund-und`'s own background was fixed from a flat 10%-alpha
   // `rgba(...)` to a `color-mix(...)` against the opaque navy base.
-  test('live: Underlying cell is fully opaque and isolated (no scroll-through bleed)', async ({ page }) => {
+  // CORRECTION (same day, follow-up audit): `isolation: isolate` + a
+  // z-index bump to 2, on a theory that scroll-time compositing-layer
+  // promotion needed it, was retracted — hit-testing found no actual
+  // paint-order problem at z-index 1, and `position: sticky` + a
+  // non-`auto` z-index already creates a stacking context on its own.
+  // `.grid-pin-sticky` is back to z-index 1, no isolation.
+  // ALSO found in the same audit: `.byund-row:nth-of-type(odd) > span`
+  // and `.byund-row:hover > span` both target `.byund-und` too, at
+  // HIGHER specificity than `.byund-und`'s own rule — so on an odd row,
+  // or on hover, this cell silently fell back to THEIR translucent
+  // colour, reopening the exact bleed-through the base-rule fix above
+  // just closed. Fixed with dedicated, higher-specificity overrides
+  // that composite a three-layer gradient (identity tint, then the
+  // row's real state colour, then opaque navy) — this test checks the
+  // base/default row, the odd-striped row and the hovered row all stay
+  // opaque.
+  test('live: Underlying cell is fully opaque — default and hovered rows alike', async ({ page }) => {
     await setup(page);
-    const info = await page.locator('.byund-row:not(.byund-row-total) > .byund-und').first().evaluate((el) => {
+
+    const dumpBg = async (locator) => locator.evaluate((el) => {
       const cs = getComputedStyle(el);
-      return { bg: cs.backgroundColor, isolation: cs.isolation };
+      return { bg: cs.backgroundColor, isolation: cs.isolation, zIndex: cs.zIndex };
     });
     // Same three real shapes as the Legs-grid spec: `rgb(...)` (always
     // opaque), `rgba(...)` (alpha is the 4th value), `color(srgb ...)`
     // (opaque unless it carries a `/ A` segment) — Chromium serializes a
-    // `color-mix(...)` result as the modern `color()` notation, not
-    // legacy `rgb()`/`rgba()`.
-    let isOpaque;
-    if (info.bg.startsWith('rgba(')) {
-      const m = info.bg.match(/[\d.]+\)$/);
-      isOpaque = !!m && parseFloat(m[0]) === 1;
-    } else if (info.bg.startsWith('color(')) {
-      isOpaque = !info.bg.includes('/');
-    } else {
-      isOpaque = info.bg.startsWith('rgb(');
-    }
-    expect(isOpaque, `expected fully opaque background, got "${info.bg}"`).toBe(true);
-    expect(info.isolation).toBe('isolate');
+    // `color-mix(...)`/gradient result as the modern `color()` notation,
+    // not legacy `rgb()`/`rgba()`.
+    const isOpaque = (bg) => {
+      if (bg.startsWith('rgba(')) {
+        const m = bg.match(/[\d.]+\)$/);
+        return !!m && parseFloat(m[0]) === 1;
+      }
+      if (bg.startsWith('color(') || bg.startsWith('oklab(') || bg.startsWith('oklch(')) return !bg.includes('/');
+      return bg.startsWith('rgb(');
+    };
+
+    // This fixture seeds a single by-underlying rollup row, so the
+    // odd-striped-row case can't be exercised live here — it is covered
+    // structurally by the source test immediately below instead (the
+    // dedicated higher-specificity override exists and uses the same
+    // opaque three-layer composite as this default-row check).
+    const firstCell = page.locator('.byund-row:not(.byund-row-total) > .byund-und').first();
+    const firstInfo = await dumpBg(firstCell);
+    expect(isOpaque(firstInfo.bg), `default row: expected opaque, got "${firstInfo.bg}"`).toBe(true);
+    // Round-1 fix retracted: no isolation, z-index stays at 1.
+    expect(firstInfo.isolation).toBe('auto');
+    expect(firstInfo.zIndex).toBe('1');
+
+    await firstCell.hover();
+    const hoverInfo = await dumpBg(firstCell);
+    expect(isOpaque(hoverInfo.bg), `hovered row: expected opaque, got "${hoverInfo.bg}"`).toBe(true);
+  });
+
+  test('source: .byund-und odd-stripe and hover overrides exist and use the opaque three-layer composite', () => {
+    const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+    expect(src).toContain('.byund-row:nth-of-type(odd) > .byund-und {');
+    expect(src).toContain('.byund-row:hover > .byund-und {');
+    expect(src).toContain('linear-gradient(rgba(126, 151, 184, 0.10), rgba(126, 151, 184, 0.10)),');
   });
 
   test('live: Underlying column stays visually fixed on further horizontal scroll; a numeric cell does not', async ({ page }) => {

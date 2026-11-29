@@ -1948,44 +1948,66 @@
    alone (no divider; it isn't the last pinned column), while the
    genuinely LAST pinned column needs both.
 
-   CORRECTION (2026-11-28, operator bug report, screenshot-confirmed on
-   the Legs grid — same mechanism applies to every consumer of this
-   class, including the Snapshot grid): scrolled numeric-cell text was
-   visibly showing OVER a pinned cell during ACTIVE horizontal
-   scrolling. This is a paint-order/stacking issue, not merely a
-   transparent-background one — browsers commonly promote scrolled
-   content to its own compositing layer during an active scroll
-   gesture, and plain `z-index` on an element with no LOCAL stacking
-   context does not always reliably out-rank that layer on every scroll
-   frame. `isolation: isolate` (added here) forces every pinned cell to
-   establish its own stacking context, so its `z-index` is compared
-   explicitly rather than left to the browser's own compositing
-   heuristics. `z-index` bumped 1 → 2 for headroom above ordinary
-   content.
-   This utility STILL does not supply a `background-color` — each
-   grid's own cells must have one (see the "own background is either
-   self-opaque..." note immediately below) for the two fixes to work
-   together; `isolation: isolate` alone does not substitute for a
-   missing opaque background, and a translucent background alone does
-   not substitute for `isolation: isolate` (both consumers of this
-   class — the Legs grid and the Snapshot grid — needed BOTH fixes
-   applied to their own per-cell CSS, not just this shared one).
-   `z-index: 2` lets a pinned cell paint over whatever scrolls
-   underneath it; this is safe only when the pinned cell's own
-   background is either self-opaque or the row's own background is a
-   uniform flat fill with no per-cell variation elsewhere in that row
-   (true for every current consumer — verify this holds before applying
-   to a new grid; see `.cand-grid`'s own CSS comment for the reasoning
-   in full, including the `color-mix(..., transparent)` pitfall a
-   translucent-looking background can silently carry). */
+   CORRECTION, ROUND 1 (2026-11-28, operator bug report, screenshot-
+   confirmed on the Legs grid — same mechanism applies to every consumer
+   of this class, including the Snapshot grid): scrolled numeric-cell
+   text was visibly showing OVER a pinned cell. The confirmed root cause
+   was simple transparency — reproduced in a static, settled frame, not
+   only during an active scroll gesture — so an `isolation: isolate` +
+   z-index-bump-to-2 fix (briefly applied here on a compositing-layer
+   theory) was retracted: direct hit-testing during a real scroll found
+   no actual paint-order problem at z-index 1, and `position: sticky`
+   with a non-`auto` z-index already creates its own stacking context
+   on its own, making `isolation: isolate` inert the whole time. Both
+   removed; z-index is 1.
+   CORRECTION, ROUND 2, same day (operator follow-up bug report): giving
+   every pinned cell a single hardcoded opaque colour fixed the
+   transparency but ignored which row/header/TOTAL state it was
+   actually in, producing a NEW visible drift (flat navy instead of a
+   header's own gradient, a TOTAL row's own amber, or a striped/hovered
+   row's own tint). This utility still does not supply a background —
+   each grid's own cells must composite one, keyed off a `--row-bg`
+   custom property that EVERY row-state selector in that grid sets to
+   its own real value (see `.cand-grid`'s own CSS comment, +page.svelte,
+   for the full worked pattern: `background: linear-gradient(var(--row-
+   bg, transparent), var(--row-bg, transparent)), <opaque-base>;` on
+   every pinned cell, never a hardcoded colour of its own). `z-index: 1`
+   lets a pinned cell paint over whatever scrolls underneath it; this is
+   safe only once every pinned cell's own composite ends in a genuinely
+   opaque bottom layer (not merely "looks solid" — verify this holds
+   before applying to a new grid; see `.cand-grid`'s own CSS comment for
+   the `color-mix(..., transparent)` pitfall a translucent-looking
+   background can silently carry). */
 .grid-pin-sticky {
   position: sticky;
   left: var(--pin-left, 0px);
-  z-index: 2;
-  isolation: isolate;
+  z-index: 1;
 }
 .grid-pin-divider {
   box-shadow: inset -1px 0 0 0 var(--grid-pin-divider);
+}
+/* .grid-pin-bg (2026-11-28, consolidation follow-up — operator: "ALL
+   grids in this app should use the SAME shared code... if the Legs
+   grid currently has its OWN z-index value separate from what those
+   shared classes define, that's exactly the drift being flagged").
+   Before this, `.grid-pin-sticky` supplied `position`/`left`/`z-index`,
+   but each grid (Legs, Snapshot) separately re-declared its OWN
+   `background` to make a pinned cell opaque — duplicated literals, not
+   a shared primitive, which is exactly the kind of drift that let the
+   Legs grid's pinned cells silently diverge from the Snapshot grid's.
+   This is the one shared "opaque, row-aware background" primitive both
+   now use: a two-layer composite over an opaque floor, where the
+   row-tint layer is driven entirely by `--row-bg` — a custom property
+   EVERY row-state selector in a consuming grid sets to its own real
+   background (see `.cand-grid`'s own CSS comment, +page.svelte, for
+   the full worked pattern). `--grid-pin-bg-base` defaults to this
+   app's own card-navy literal; a grid whose un-striped base is some
+   other colour can override just that one variable, never the whole
+   rule. A pinned cell that forgets to set `--row-bg` for one of its
+   row states falls back to plain navy (visibly flat, easy to notice),
+   not a silent drift — the same fail-safe the per-grid version had. */
+.grid-pin-bg {
+  background: linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)), var(--grid-pin-bg-base, #1d2a44);
 }
 
 /* ── SVG chart grid lines — canonical look, keyed off --algo-slate ───────
