@@ -391,8 +391,23 @@
 
   /** @type {HTMLElement|null} */ let tbEl = $state(null);
   /** @type {HTMLElement|null} */ let lgEl = $state(null);
-  /** @type {import('ag-grid-community').GridApi|null} */ let tbGrid = null;
-  /** @type {import('ag-grid-community').GridApi|null} */ let lgGrid = null;
+  // $state (not a plain `let`) — load-bearing, not cosmetic. The
+  // rowData-population effects below depend on `tbGrid`/`lgGrid`
+  // transitioning from null to a real grid handle; a plain `let` is
+  // not a tracked Svelte signal, so writing it from the CREATE effect
+  // never notifies the ROWDATA effect to re-run. That rowData effect's
+  // only OTHER tracked dependency is `tradebookRows`/`ledgerRows` — if
+  // the mocked/real fetch resolves (setting those) before the create
+  // effect has run, the rowData effect fires once with `tbGrid` still
+  // null, returns early, and (being non-reactive on `tbGrid`) never
+  // reruns once the grid actually exists — a real race, reproduced
+  // live: it passed against a slow real network round-trip (localhost
+  // dev proxy) and failed against dev.ramboq.com's deployed build,
+  // where the two effects raced the other way. PerformancePage.svelte's
+  // own equivalent lazy grid (`histPnlGrid`) already documents this
+  // exact requirement ("Both declared $state").
+  /** @type {import('ag-grid-community').GridApi|null} */ let tbGrid = $state(null);
+  /** @type {import('ag-grid-community').GridApi|null} */ let lgGrid = $state(null);
 
   // Lazy grid lifecycle — mirrors the pattern Historical Performance's
   // own histPnlGrid effect uses (NavBreakdown's `_pGrid`/`_mGrid`/…

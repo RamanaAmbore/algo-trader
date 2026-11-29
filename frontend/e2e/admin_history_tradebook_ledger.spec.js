@@ -174,6 +174,15 @@ test.describe('/admin/history — Tradebook & Ledger tabs', () => {
     await expect(grid).toBeVisible({ timeout: 10_000 });
     await expect(grid.locator('.ag-row')).toHaveCount(FIXTURE_LEDGER_ROWS.length, { timeout: 8000 });
 
+    // `particulars` is column 7 of 10 (flex:1) — on the 360px mobile
+    // viewport, ag-Grid's horizontal column virtualization does not
+    // render it into the DOM until the grid's own horizontal viewport
+    // is scrolled there (unlike the row-count check above, which
+    // already proves the mocked data landed correctly). Scroll it into
+    // view first so the assertion checks real content, not an artifact
+    // of which columns happen to be virtualized in at the current
+    // scroll position.
+    await grid.locator('.ag-center-cols-viewport').first().evaluate((el) => { el.scrollLeft = el.scrollWidth; });
     await expect(grid.locator('[col-id="particulars"]', { hasText: 'MTM settlement' })).toBeVisible();
     await expect(grid.locator('[col-id="particulars"]', { hasText: 'Margin released' })).toBeVisible();
   });
@@ -220,8 +229,12 @@ test.describe('/admin/history — Tradebook & Ledger tabs', () => {
     await expect(page.locator('.ag-theme-algo').first().locator('.ag-row'))
       .toHaveCount(FIXTURE_TRADEBOOK_ROWS.length, { timeout: 8000 });
 
+    // AccountMultiSelect wraps MultiSelect.svelte, not Select.svelte —
+    // its option-label class is `.rbq-multi-option-label`, distinct
+    // from the plain `.rbq-select-option-label` the Month/Segment
+    // pickers (Select.svelte) use just below.
     await page.locator('#tb-account-select').click();
-    await page.locator('.rbq-select-option-label', { hasText: 'Z1####' }).click();
+    await page.locator('.rbq-multi-option-label', { hasText: 'Z1####' }).click();
     await page.waitForTimeout(400);
 
     expect(mocks.getLastTradebookUrl()).toContain('account=Z1');
