@@ -2,23 +2,36 @@
   /admin/history — multi-day forensic surface for orders, trades, and
   funds across all loaded accounts.
 
-  Three tabs:
-    Orders  — every algo_orders row (full history, every mode)
-    Trades  — every daily_book trade snapshot (since the table existed)
-    Funds   — per-account margins ledger (tracking started Jun 2026)
+  Six tabs:
+    Orders     — every algo_orders row (full history, every mode)
+    Trades     — every daily_book trade snapshot (since the table existed)
+    Funds      — per-account margins ledger (tracking started Jun 2026)
+    Realized P&L — Kite/Dhan broker P&L reconciliation ground truth
+    Tradebook  — raw Kite/Dhan broker_pnl_history fills (one row per
+                 trade_id) — NOT the same as Trades above (a daily_book
+                 settlement snapshot). Account + Month (+ Segment)
+                 pickers, ag-Grid rendering (mkBaseGridOpts) — matches
+                 the Historical Performance container's own picker
+                 convention, not this page's other four tabs' free-text
+                 filter row.
+    Ledger     — raw Kite Console Funds Statement vouchers — NOT the
+                 same as Funds above (a daily_book cash snapshot). Same
+                 Account + Month + Segment picker convention as
+                 Tradebook.
 
   Cap-gated by view_audit (admin / risk / ops) — same gate as the audit
   log. Page is read-only by design; mutations go through their normal
   routes.
 -->
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { formatDateIST } from '$lib/dateFormat.js';
   import AlgoTimestamp from '$lib/AlgoTimestamp.svelte';
   import { userRole, userCaps, userCapsReady, hasCap } from '$lib/rbac';
   import {
     fetchHistoryOrders, fetchHistoryTrades, fetchHistoryFunds,
     backfillHistoryFunds, fetchHistoryRealizedPnl,
+    fetchHistoryTradebook, fetchHistoryLedger,
   } from '$lib/api';
   import RefreshButton from '$lib/RefreshButton.svelte';
   import PageHeaderActions from '$lib/PageHeaderActions.svelte';
@@ -26,10 +39,15 @@
   import LoadingSkeleton from '$lib/LoadingSkeleton.svelte';
   import EmptyState from '$lib/EmptyState.svelte';
   import Select from '$lib/Select.svelte';
+  import CardHeader from '$lib/CardHeader.svelte';
+  import AccountMultiSelect from '$lib/AccountMultiSelect.svelte';
+  import { loadAccounts, getAccountsSync } from '$lib/data/accounts.js';
   import { toast } from '$lib/data/toastStore.svelte.js';
   import {
     buildRealizedPnlParams, normalizeRealizedPnlRows, sumRealizedPnl,
   } from '$lib/data/realizedPnlHistory.js';
+  import { buildRecentMonthOptions, monthKeyToDateRange, currentMonthKey } from '$lib/data/recentMonths.js';
+  import { mkBaseGridOpts, agAggFmt, agNumFmt, NUMERIC_HDR } from '$lib/data/algoGridUtils.js';
 
   /** @typedef {{
    *   id:number, created_at:string, account:string, symbol:string,
@@ -55,9 +73,25 @@
    *   instrument_type:'equity'|'future'|'option', symbol_root:string,
    *   expiry:string|null, realized_pnl:number
    * }} RealizedPnlRow */
+  /** @typedef {{
+   *   account:string, broker:string, segment:string, symbol:string|null,
+   *   exchange:string|null, instrument_type:string|null, symbol_root:string|null,
+   *   expiry:string|null, console_expiry:string|null, trade_date:string|null,
+   *   trade_id:string|null, order_id:string|null, buy_qty:number|null,
+   *   sell_qty:number|null, buy_value:number|null, sell_value:number|null,
+   *   price:number|null, trade_type:string|null, order_execution_time:string|null
+   * }} TradebookRow */
+  /** @typedef {{
+   *   account:string, broker:string, posting_date:string|null,
+   *   cost_center:string|null, segment:string|null, voucher_type:string|null,
+   *   particulars:string|null, debit:number|null, credit:number|null,
+   *   net_balance:number|null
+   * }} LedgerRow */
 
-  // Tab state — 'orders' | 'trades' | 'funds' | 'pnl'.
-  let tab = $state(/** @type {'orders'|'trades'|'funds'|'pnl'} */ ('orders'));
+  // Tab state — 'orders' | 'trades' | 'funds' | 'pnl' | 'tradebook' | 'ledger'.
+  let tab = $state(
+    /** @type {'orders'|'trades'|'funds'|'pnl'|'tradebook'|'ledger'} */ ('orders')
+  );
 
   // Filters — shared across all three tabs.
   function _today() { return new Date().toISOString().slice(0, 10); }
@@ -99,11 +133,46 @@
     { value: 'option', label: 'Option' },
   ];
 
+  // Tradebook / Ledger (Option B — pickers, not a column grid, and not
+  // this page's own free-text filter row) — matches the Historical
+  // Performance container's Account + Month picker convention. Account
+  // is a single-select (both backend routes take exactly one `account`
+  // string), bound through AccountMultiSelect's singleSelect mode (the
+  // one established account-picker component across the algo site —
+  // see its own module docstring) as a 0-or-1-length array. Month
+  // narrows to one calendar month at a time via the existing
+  // from_date/to_date params (monthKeyToDateRange) — no backend change
+  // needed. Segment reuses the page's own SEGMENT_OPTIONS verbatim.
+  let tbAccounts = $state(/** @type {string[]} */ ([]));
+  let tbMonth    = $state(currentMonthKey());
+  let tbSegment  = $state('');
+  let tbFilter   = $state(''); // ag-Grid quickFilterText (CardHeader search box)
+
+  let lgAccounts = $state(/** @type {string[]} */ ([]));
+  let lgMonth    = $state(currentMonthKey());
+  let lgSegment  = $state('');
+  let lgFilter   = $state('');
+
+  const MONTH_OPTIONS = buildRecentMonthOptions(24);
+
+  // Account picker options — the page-wide account registry
+  // ($lib/data/accounts.js), not derived from the tradebook/ledger
+  // tables themselves, so an account with zero history still appears
+  // (picking it correctly shows "no rows" rather than being absent
+  // from the list). Populated once accounts load; re-derived whenever
+  // the module-level cache resolves.
+  let _accountsList = $state(/** @type {{account_id:string, display:string}[]} */ ([]));
+  const _accountOptions = $derived(
+    _accountsList.map((a) => ({ value: a.account_id, label: a.display || a.account_id }))
+  );
+
   /** @type {OrderRow[]} */  let orderRows = $state([]);
   /** @type {TradeRow[]} */  let tradeRows = $state([]);
   /** @type {FundsRow[]} */  let fundsRows = $state([]);
   /** @type {RealizedPnlRow[]} */ let pnlRows = $state([]);
   const pnlTotal = $derived(sumRealizedPnl(pnlRows));
+  /** @type {TradebookRow[]} */ let tradebookRows = $state([]);
+  /** @type {LedgerRow[]} */    let ledgerRows    = $state([]);
 
   let total = $state(0);
   let orderCounts = $state(/** @type {Record<string, number>} */ ({}));
@@ -143,7 +212,7 @@
         fundsRows     = r?.rows ?? [];
         total         = r?.total ?? 0;
         fundsEarliest = r?.earliest_date ?? null;
-      } else {
+      } else if (tab === 'pnl') {
         // pnl tab — separate param shape (account/segment/instrument_type/
         // symbol_root/expiry_from/expiry_to), not the shared date-range
         // `params` object the other three tabs use. No server-side
@@ -156,6 +225,33 @@
         });
         const r = await fetchHistoryRealizedPnl(pnlParams);
         pnlRows = normalizeRealizedPnlRows(r);
+      } else if (tab === 'tradebook') {
+        // Option B — Account + Month (+ Segment) pickers, not the shared
+        // free-text filter row above. Month narrows to one calendar
+        // month via the EXISTING from_date/to_date params (no backend
+        // change) — monthKeyToDateRange() returns null for a malformed
+        // key, in which case no date filter is sent rather than a
+        // garbage range.
+        const range = monthKeyToDateRange(tbMonth);
+        const r = await fetchHistoryTradebook({
+          from_date: range?.from_date, to_date: range?.to_date,
+          account: tbAccounts[0] || undefined,
+          segment: tbSegment || undefined,
+          limit: LIMIT, offset,
+        });
+        tradebookRows = r?.rows ?? [];
+        total         = r?.total ?? 0;
+      } else {
+        // ledger tab — same Option B picker convention as tradebook.
+        const range = monthKeyToDateRange(lgMonth);
+        const r = await fetchHistoryLedger({
+          from_date: range?.from_date, to_date: range?.to_date,
+          account: lgAccounts[0] || undefined,
+          segment: lgSegment || undefined,
+          limit: LIMIT, offset,
+        });
+        ledgerRows = r?.rows ?? [];
+        total      = r?.total ?? 0;
       }
     } catch (e) {
       error = e?.message || 'Load failed';
@@ -164,12 +260,33 @@
     finally { loading = false; }
   }
 
-  function setTab(/** @type {'orders'|'trades'|'funds'|'pnl'} */ t) {
+  function setTab(/** @type {'orders'|'trades'|'funds'|'pnl'|'tradebook'|'ledger'} */ t) {
     if (t === tab) return;
     tab = t;
     offset = 0;
-    load();
+    // Tradebook/Ledger load reactively (see the two $effects below,
+    // which already track `tab` as a dependency) — calling load() here
+    // too would double-fetch on every switch into either tab.
+    if (t !== 'tradebook' && t !== 'ledger') load();
   }
+
+  // Re-load whenever the active tab becomes Tradebook/Ledger, OR one of
+  // its own pickers changes — Option B's reactive-picker convention
+  // (same as Historical Performance's `selectedAccounts`/`_histMonths`
+  // effect), not an Apply button. Resets offset so a narrower filter
+  // never starts mid-page.
+  $effect(() => {
+    if (tab !== 'tradebook') return;
+    tbAccounts; tbMonth; tbSegment; // reactive deps
+    offset = 0;
+    load();
+  });
+  $effect(() => {
+    if (tab !== 'ledger') return;
+    lgAccounts; lgMonth; lgSegment; // reactive deps
+    offset = 0;
+    load();
+  });
   function applyFilters() { offset = 0; load(); }
   function pageNext() { if (offset + LIMIT < total) { offset += LIMIT; load(); } }
   function pagePrev() { if (offset > 0) { offset = Math.max(0, offset - LIMIT); load(); } }
@@ -194,6 +311,132 @@
       _loadedOnce = true;
       load();
     }
+  });
+
+  // Account picker options for Tradebook/Ledger — the page-wide
+  // account registry, loaded once (module-level cached — a cheap,
+  // idempotent call even though every page that mounts
+  // PageHeaderActions, below, already triggers the same load).
+  onMount(() => {
+    loadAccounts().then(() => { _accountsList = getAccountsSync(); }).catch(() => {});
+  });
+
+  // ── ag-Grid — Tradebook / Ledger tabs only ───────────────────────────
+  // The other four tabs on this page are deliberately plain HTML
+  // tables (see test #8 in admin_history_realized_pnl.spec.js — "no
+  // bespoke grid component"); that convention predates this feature
+  // and is left untouched. Tradebook/Ledger use the Historical
+  // Performance container's own picker UX (Account + Month + Segment,
+  // "Option B") AND its grid rendering (mkBaseGridOpts — the one
+  // shared ag-Grid factory for the algo dark palette, already used by
+  // dashboard/NavBreakdown/MarketPulse/BrokerHealthBadge) because the
+  // operator explicitly asked for these two tabs to "show as grid".
+  // Lazy-loaded so the other four tabs' first paint never pays the
+  // ag-grid-community bundle cost.
+  /** @type {typeof import('ag-grid-community').createGrid | null} */
+  let _createGrid = null;
+  let _agGridReady = $state(false);
+  onMount(async () => {
+    const { createGrid, ModuleRegistry, AllCommunityModule } = await import('ag-grid-community');
+    ModuleRegistry.registerModules([AllCommunityModule]);
+    _createGrid = createGrid;
+    _agGridReady = true;
+  });
+
+  /** @param {HTMLElement} el @param {any[]} colDefs @param {object} [extraOpts] */
+  function _makeGrid(el, colDefs, extraOpts = {}) {
+    if (!_createGrid) throw new Error('ag-Grid not yet loaded');
+    return _createGrid(el, mkBaseGridOpts({
+      columnDefs: colDefs,
+      rowData: [],
+      overlayNoRowsTemplate: '<span style="font-size: var(--fs-md);color:var(--c-muted)">—</span>',
+      domLayout: 'autoHeight',
+      ...extraOpts,
+    }));
+  }
+
+  const _TB_COLS = [
+    { field: 'trade_date',  headerName: 'Date',    width: 100 },
+    { field: 'account',     headerName: 'Account',  width: 90, cellClass: 'td-mono' },
+    { field: 'broker',      headerName: 'Broker',   width: 70 },
+    { field: 'symbol',      headerName: 'Symbol',   width: 150, cellClass: 'td-mono' },
+    { field: 'exchange',    headerName: 'Exch',     width: 70 },
+    { field: 'segment',     headerName: 'Segment',  width: 100 },
+    { field: 'instrument_type', headerName: 'Type', width: 80 },
+    { field: 'trade_type',  headerName: 'Side',     width: 70,
+      cellClass: (p) => (p.value === 'sell' ? 'hist-side-sell' : p.value === 'buy' ? 'hist-side-buy' : '') },
+    { field: '_qty',     headerName: 'Qty',   width: 90,  type: 'numericColumn', headerClass: NUMERIC_HDR,
+      valueGetter: (p) => p.data?.buy_qty ?? p.data?.sell_qty ?? null, valueFormatter: agNumFmt },
+    { field: 'price',    headerName: 'Price', width: 100, type: 'numericColumn', headerClass: NUMERIC_HDR, valueFormatter: agNumFmt },
+    { field: '_value',   headerName: 'Value', width: 110, type: 'numericColumn', headerClass: NUMERIC_HDR,
+      valueGetter: (p) => p.data?.buy_value ?? p.data?.sell_value ?? null, valueFormatter: agAggFmt },
+    { field: 'symbol_root', headerName: 'Root',  width: 90 },
+    { field: 'expiry',      headerName: 'Expiry', width: 100, valueFormatter: (p) => _fmtDate(p.value) },
+    { field: 'order_id',    headerName: 'Order ID', width: 130, cellClass: 'td-mono' },
+    { field: 'trade_id',    headerName: 'Trade ID', width: 130, cellClass: 'td-mono' },
+  ];
+
+  const _LG_COLS = [
+    { field: 'posting_date', headerName: 'Date',       width: 100 },
+    { field: 'account',      headerName: 'Account',    width: 90, cellClass: 'td-mono' },
+    { field: 'broker',       headerName: 'Broker',     width: 70 },
+    { field: 'segment',      headerName: 'Segment',    width: 100 },
+    { field: 'cost_center',  headerName: 'Cost Center', width: 140 },
+    { field: 'voucher_type', headerName: 'Voucher',    width: 130 },
+    { field: 'particulars',  headerName: 'Particulars', flex: 1, minWidth: 180 },
+    { field: 'debit',        headerName: 'Debit',       width: 100, type: 'numericColumn', headerClass: NUMERIC_HDR, valueFormatter: agAggFmt },
+    { field: 'credit',       headerName: 'Credit',      width: 100, type: 'numericColumn', headerClass: NUMERIC_HDR, valueFormatter: agAggFmt },
+    { field: 'net_balance',  headerName: 'Net Balance', width: 120, type: 'numericColumn', headerClass: NUMERIC_HDR, valueFormatter: agAggFmt },
+  ];
+
+  /** @type {HTMLElement|null} */ let tbEl = $state(null);
+  /** @type {HTMLElement|null} */ let lgEl = $state(null);
+  /** @type {import('ag-grid-community').GridApi|null} */ let tbGrid = null;
+  /** @type {import('ag-grid-community').GridApi|null} */ let lgGrid = null;
+
+  // Lazy grid lifecycle — mirrors the pattern Historical Performance's
+  // own histPnlGrid effect uses (NavBreakdown's `_pGrid`/`_mGrid`/…
+  // convention): create once the element is bound (i.e. the operator
+  // has switched to this tab), destroy + null the handle if the
+  // element goes away (tab switched away — the grid div sits behind
+  // `{#if tab === …}`), so a later switch back creates a fresh grid
+  // instead of reusing a stale/destroyed handle. Row identity is
+  // stamped as `_rid` at normalize time (see `_withRid` below) —
+  // `mkBaseGridOpts()`'s own default `getRowId` keys on `symbol` then
+  // `account`, which would collapse every fill of one symbol (or every
+  // voucher of one account — `_LedgerRow` has no symbol at all) into a
+  // single row.
+  $effect(() => {
+    if (!_agGridReady || !tbEl) {
+      if (tbGrid) { try { tbGrid.destroy(); } catch (_) {} tbGrid = null; }
+      return;
+    }
+    if (tbGrid) return;
+    tbGrid = _makeGrid(tbEl, _TB_COLS, { getRowId: ({ data }) => String(data?._rid ?? '') });
+  });
+  $effect(() => {
+    if (!_agGridReady || !lgEl) {
+      if (lgGrid) { try { lgGrid.destroy(); } catch (_) {} lgGrid = null; }
+      return;
+    }
+    if (lgGrid) return;
+    lgGrid = _makeGrid(lgEl, _LG_COLS, { getRowId: ({ data }) => String(data?._rid ?? '') });
+  });
+  $effect(() => {
+    if (!tbGrid) return;
+    try { tbGrid.setGridOption('rowData', tradebookRows.map((r, i) => ({ ...r, _rid: i }))); } catch (_) {}
+  });
+  $effect(() => {
+    if (!lgGrid) return;
+    try { lgGrid.setGridOption('rowData', ledgerRows.map((r, i) => ({ ...r, _rid: i }))); } catch (_) {}
+  });
+  $effect(() => {
+    const v = tbFilter;
+    try { tbGrid?.setGridOption('quickFilterText', v); } catch (_) {}
+  });
+  $effect(() => {
+    const v = lgFilter;
+    try { lgGrid?.setGridOption('quickFilterText', v); } catch (_) {}
   });
 
   // Backfill state for the Dhan ledger pull.
@@ -307,9 +550,12 @@
     { id: 'trades', label: 'Trades', badge: tab === 'trades' ? total : undefined },
     { id: 'funds',  label: 'Funds',  badge: tab === 'funds'  ? total : undefined },
     { id: 'pnl',    label: 'Realized P&L', badge: tab === 'pnl' ? pnlRows.length : undefined },
+    { id: 'tradebook', label: 'Tradebook', badge: tab === 'tradebook' ? total : undefined },
+    { id: 'ledger',    label: 'Ledger',    badge: tab === 'ledger'    ? total : undefined },
   ]}
 />
 
+{#if tab !== 'tradebook' && tab !== 'ledger'}
 <div class="hist-filters">
   {#if tab !== 'pnl'}
     <label class="hist-flbl">From
@@ -366,6 +612,7 @@
   {/if}
   <button class="btn-primary" onclick={applyFilters}>Apply</button>
 </div>
+{/if}
 
 {#if loading}
   <LoadingSkeleton variant="grid-row" rows={7} height="1.3rem" />
@@ -577,7 +824,80 @@
   </div>
 {/if}
 
-{#if (tab === 'orders' || tab === 'trades') && total > LIMIT}
+{#if tab === 'tradebook'}
+  <!-- Option B — pickers in the card header, not this page's own
+       free-text filter row. Account/Month/Segment live in `middle`;
+       Search + Download + Fullscreen come from CardHeader's own
+       CardControls cluster (the standing "Card Action Button Group"
+       convention). -->
+  <CardHeader title="Tradebook" bind:filter={tbFilter}
+    onDownload={() => tbGrid?.exportDataAsCsv({ fileName: 'tradebook.csv' })}
+    hideFullscreen={true}>
+    {#snippet middle()}
+      <div class="hist-pickers">
+        <span class="hist-picker-lbl">Account</span>
+        <div class="hist-picker-acct">
+          <AccountMultiSelect bind:value={tbAccounts} options={_accountOptions}
+            placeholder="All accounts" theme="dark" id="tb-account-select" />
+        </div>
+        <span class="hist-picker-lbl">Month</span>
+        <div class="hist-select-wrap hist-picker-month">
+          <Select id="tb-month-select" bind:value={tbMonth} options={MONTH_OPTIONS} />
+        </div>
+        <span class="hist-picker-lbl">Segment</span>
+        <div class="hist-select-wrap">
+          <Select id="tb-segment-select" bind:value={tbSegment} options={SEGMENT_OPTIONS} />
+        </div>
+      </div>
+    {/snippet}
+  </CardHeader>
+  {#if !loading && tradebookRows.length === 0}
+    <EmptyState title="No tradebook fills match" hint="Try a different account, month, or segment." icon="search" />
+  {/if}
+  <div class="hist-table-wrap algo-grid-chrome" style:display={!loading && tradebookRows.length === 0 ? 'none' : undefined}>
+    <div bind:this={tbEl} class="ag-theme-quartz ag-theme-algo w-full"></div>
+  </div>
+{/if}
+
+{#if tab === 'ledger'}
+  <CardHeader title="Ledger" bind:filter={lgFilter}
+    onDownload={() => lgGrid?.exportDataAsCsv({ fileName: 'ledger.csv' })}
+    hideFullscreen={true}>
+    {#snippet middle()}
+      <div class="hist-pickers">
+        <span class="hist-picker-lbl">Account</span>
+        <div class="hist-picker-acct">
+          <AccountMultiSelect bind:value={lgAccounts} options={_accountOptions}
+            placeholder="All accounts" theme="dark" id="lg-account-select" />
+        </div>
+        <span class="hist-picker-lbl">Month</span>
+        <div class="hist-select-wrap hist-picker-month">
+          <Select id="lg-month-select" bind:value={lgMonth} options={MONTH_OPTIONS} />
+        </div>
+        <span class="hist-picker-lbl">Segment</span>
+        <div class="hist-select-wrap">
+          <Select id="lg-segment-select" bind:value={lgSegment} options={SEGMENT_OPTIONS} />
+        </div>
+      </div>
+    {/snippet}
+  </CardHeader>
+  {#if !loading && ledgerRows.length === 0}
+    <EmptyState title="No ledger vouchers match" hint="Try a different account, month, or segment." icon="search" />
+  {/if}
+  <!-- net_balance is an account-wide running total — meaningful only
+       across the full unfiltered series; see _LedgerRow's own
+       backend docstring. A Segment-narrowed view still shows each
+       row's real net_balance, which will jump around once other-
+       segment rows are excluded — this note mirrors that caveat. -->
+  {#if lgSegment}
+    <div class="hist-ledger-note">Net Balance is an account-wide running total — narrowing by Segment makes it jump between rows.</div>
+  {/if}
+  <div class="hist-table-wrap algo-grid-chrome" style:display={!loading && ledgerRows.length === 0 ? 'none' : undefined}>
+    <div bind:this={lgEl} class="ag-theme-quartz ag-theme-algo w-full"></div>
+  </div>
+{/if}
+
+{#if (tab === 'orders' || tab === 'trades' || tab === 'tradebook' || tab === 'ledger') && total > LIMIT}
   <div class="hist-pager">
     <button class="btn-secondary text-[0.65rem]" disabled={offset === 0} onclick={pagePrev}>← Prev</button>
     <span class="text-[0.65rem]">Showing {offset + 1}–{Math.min(offset + LIMIT, total)} of {total}</span>
@@ -737,5 +1057,28 @@
   .hist-pager {
     display: flex; align-items: center; gap: 0.6rem;
     color: var(--algo-slate);
+  }
+
+  /* Tradebook / Ledger picker row — CardHeader `middle` zone, matching
+     the Historical Performance container's Account + Month + Segment
+     placement convention ("Option B"), not this page's own
+     .hist-filters free-text row above. */
+  .hist-pickers {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem;
+  }
+  .hist-picker-lbl {
+    font-size: var(--fs-xs); font-weight: 700;
+    letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--algo-dim);
+    font-family: var(--font-numeric);
+  }
+  .hist-picker-acct { width: auto; }
+  .hist-picker-month { width: 8rem; }
+
+  .hist-ledger-note {
+    font-size: var(--fs-xs);
+    color: var(--c-action);
+    margin-bottom: 0.4rem;
+    font-style: italic;
   }
 </style>

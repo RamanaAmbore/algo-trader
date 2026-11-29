@@ -193,17 +193,28 @@ test.describe('/admin/history — Realized P&L tab', () => {
   });
 
   // ── 6. Mobile viewport (360px) — no horizontal overflow, tabs reachable ─
-  test('mobile viewport (360px): no page-level horizontal overflow, all 4 tabs reachable', async ({ page }) => {
+  test('mobile viewport (360px): no page-level horizontal overflow, all 6 tabs reachable', async ({ page }) => {
+    // Count raised 4 → 6 (2026-11-28): the page gained Tradebook/Ledger
+    // tabs — see admin_history_tradebook_ledger.spec.js for their own
+    // dedicated coverage; here they're only named/counted, with their
+    // endpoints mocked empty so they don't error on the generic
+    // mockHistoryEndpoints() pass below.
     await page.setViewportSize({ width: 360, height: 800 });
     await mockHistoryEndpoints(page);
+    await page.route('**/api/admin/history/tradebook**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ rows: [], total: 0, limit: 50, offset: 0 }) }));
+    await page.route('**/api/admin/history/ledger**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ rows: [], total: 0, limit: 50, offset: 0 }) }));
     await page.goto(PAGE_URL, { waitUntil: 'domcontentloaded' });
 
     const tabs = page.locator('[role="tab"]');
-    await expect(tabs).toHaveCount(4, { timeout: 8000 });
+    await expect(tabs).toHaveCount(6, { timeout: 8000 });
     await expect(tabs.filter({ hasText: 'Orders' })).toBeVisible();
     await expect(tabs.filter({ hasText: 'Trades' })).toBeVisible();
     await expect(tabs.filter({ hasText: 'Funds' })).toBeVisible();
     await expect(tabs.filter({ hasText: 'Realized P&L' })).toBeVisible();
+    await expect(tabs.filter({ hasText: 'Tradebook' })).toBeVisible();
+    await expect(tabs.filter({ hasText: 'Ledger' })).toBeVisible();
 
     await openPnlTab(page);
     await expect(page.locator('.hist-table tbody tr')).toHaveCount(FIXTURE_PNL_ROWS.length, { timeout: 8000 });
@@ -237,8 +248,16 @@ test.describe('/admin/history — Realized P&L tab', () => {
     }
   });
 
-  // ── 8. Reuse: canonical shared components imported, no bespoke grid ────
-  test('reuse: page imports the shared EmptyState/LoadingSkeleton/Select/AlgoTabs, no new grid component', async () => {
+  // ── 8. Reuse: canonical shared components imported; Realized P&L stays a plain table ──
+  // The blanket "no ag-theme-" ban was scoped to this tab only
+  // (2026-11-28): the page's Tradebook/Ledger tabs now legitimately use
+  // ag-Grid (mkBaseGridOpts — the Historical Performance container's
+  // own picker/grid convention, "Option B") — see
+  // admin_history_tradebook_ledger.spec.js. The Realized P&L tab's own
+  // plain-table rendering, asserted behaviourally via test #1 above,
+  // is unaffected by that addition; `class="cand-grid` (the derivatives
+  // page's unrelated hand-rolled subgrid) still must never appear here.
+  test('reuse: page imports the shared EmptyState/LoadingSkeleton/Select/AlgoTabs; no bespoke .cand-grid subgrid', async () => {
     const root = path.resolve(process.cwd(), process.cwd().endsWith('/frontend') ? '.' : 'frontend');
     const p = path.join(root, 'src/routes/(algo)/admin/history/+page.svelte');
     if (fs.existsSync(p)) {
@@ -247,9 +266,7 @@ test.describe('/admin/history — Realized P&L tab', () => {
       expect(src).toContain("import LoadingSkeleton from '$lib/LoadingSkeleton.svelte'");
       expect(src).toContain("import Select from '$lib/Select.svelte'");
       expect(src).toContain("import AlgoTabs from '$lib/AlgoTabs.svelte'");
-      // The new table reuses the page's own plain <table class="algo-table hist-table">
-      // convention — no ag-Grid, no new .cand-grid-style subgrid introduced.
-      expect(src).not.toMatch(/ag-theme-|class="cand-grid/);
+      expect(src).not.toMatch(/class="cand-grid/);
     }
   });
 

@@ -596,6 +596,17 @@ export const fetchHistoryRealizedPnl = (params = {}) =>
  *  percent-encodes it correctly as '%23'. */
 export const fetchHistoryPnlByAccountMonth = (params = {}) =>
   _get(`/admin/history/pnl-by-account-month${_toQs(params)}`, { auth: true });
+/** Raw Kite/Dhan tradebook — one row per broker trade_id. Params (all
+ *  optional): from_date, to_date, account, segment, instrument_type,
+ *  symbol_root, exchange, broker, limit, offset. `account` matches
+ *  either the raw broker code or its already-masked display form. */
+export const fetchHistoryTradebook = (params = {}) =>
+  _get(`/admin/history/tradebook${_toQs(params)}`, { auth: true });
+/** Raw Kite Console Funds Statement ledger — one row per voucher.
+ *  Params (all optional): from_date, to_date, account, segment,
+ *  broker, limit, offset. */
+export const fetchHistoryLedger = (params = {}) =>
+  _get(`/admin/history/ledger${_toQs(params)}`, { auth: true });
 
 /** GET /api/admin/audit — paginated audit log with filters. Gated
  *  by the `view_audit` cap server-side (admin / risk / ops). */
