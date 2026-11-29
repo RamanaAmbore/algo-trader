@@ -3,28 +3,34 @@
  * $lib/data/historicalPnlByMonth.js, the pure helpers backing the
  * "Historical Performance" container on the public /performance page.
  *
+ * Rewritten 2026-11-29 for the flat-table redesign (no Month picker, no
+ * pivot, no Cum. Gross/Cum. Net) — see that module's own header for the
+ * full contract this exercises.
+ *
  * Five quality dimensions:
  *  1. SSOT   — imports and exercises the real shipped helper functions.
  *  2. Perf   — pure synchronous logic, no I/O.
  *  3. Stale  — buildPnlByAccountMonthParams never emits an empty/
  *              undefined key; normalizePnlByAccountMonthResponse never
  *              throws on a malformed/absent response.
- *  4. Reuse  — one param builder, one response normalizer, one pivot
- *              builder, one month-label formatter — shared by the real
- *              fetch call and these tests.
+ *  4. Reuse  — one param builder, one response normalizer, one flat-row
+ *              builder, one totals-row builder, one month-label
+ *              formatter — shared by the real fetch call and these
+ *              tests.
  *  5. UX     — the single most important invariant for this surface:
- *              an ABSENT (account, month) cell renders as null (→ '—'
- *              at the UI layer), while a genuine realized_pnl of 0.0
- *              renders as 0 — never confused with each other.
+ *              an ABSENT (account, month[, segment]) cell renders as
+ *              null (→ '—' at the UI layer), while a genuine
+ *              realized_pnl of 0.0 renders as 0 — never confused with
+ *              each other.
  */
 
 import { describe, it, expect } from 'vitest';
 import {
   buildPnlByAccountMonthParams,
   normalizePnlByAccountMonthResponse,
-  buildPivotRows,
+  buildFlatRows,
+  buildTotalsRow,
   formatMonthLabel,
-  cumulativeByMonth,
   HIST_PNL_SEGMENTS,
 } from '$lib/data/historicalPnlByMonth.js';
 
@@ -38,12 +44,9 @@ describe('buildPnlByAccountMonthParams', () => {
     expect(buildPnlByAccountMonthParams({ accounts: [] })).toEqual({});
   });
 
-  it('omits an empty months array', () => {
-    expect(buildPnlByAccountMonthParams({ months: [] })).toEqual({});
-  });
-
-  it('omits undefined/null arrays', () => {
-    expect(buildPnlByAccountMonthParams({ accounts: undefined, months: null })).toEqual({});
+  it('omits an undefined/null accounts array', () => {
+    expect(buildPnlByAccountMonthParams({ accounts: undefined })).toEqual({});
+    expect(buildPnlByAccountMonthParams({ accounts: null })).toEqual({});
   });
 
   it('comma-joins a single-value accounts array', () => {
@@ -55,24 +58,15 @@ describe('buildPnlByAccountMonthParams', () => {
       .toEqual({ accounts: 'Z1####,Z2####' });
   });
 
-  it('comma-joins a multi-value months array', () => {
-    expect(buildPnlByAccountMonthParams({ months: ['2026-10', '2026-11'] }))
-      .toEqual({ months: '2026-10,2026-11' });
-  });
-
-  it('builds both params together when both filters are set', () => {
-    expect(buildPnlByAccountMonthParams({ accounts: ['Z1####'], months: ['2026-10'] }))
-      .toEqual({ accounts: 'Z1####', months: '2026-10' });
+  it('never emits a months param — the Month picker was removed', () => {
+    const out = buildPnlByAccountMonthParams({ accounts: ['Z1####'], months: ['2026-10'] });
+    expect(out).toEqual({ accounts: 'Z1####' });
+    expect(Object.keys(out)).toEqual(['accounts']);
   });
 });
 
 describe('normalizePnlByAccountMonthResponse', () => {
-  const EMPTY_SHAPE = {
-    cells: [], segment_cells: [], accounts: [], months: [],
-    available_accounts: [], available_months: [],
-    month_totals: {}, account_totals: {}, grand_total: 0,
-    net_month_totals: {}, net_account_totals: {}, grand_net_total: null,
-  };
+  const EMPTY_SHAPE = { cells: [], segment_cells: [], segment_net_cells: [] };
 
   it('degrades to the empty shape for null/undefined input', () => {
     expect(normalizePnlByAccountMonthResponse(null)).toEqual(EMPTY_SHAPE);
@@ -89,305 +83,190 @@ describe('normalizePnlByAccountMonthResponse', () => {
     const out = normalizePnlByAccountMonthResponse({
       cells: 'not-an-array',
       segment_cells: 'also-not-an-array',
-      accounts: ['Z1####'],
-      months: null,
-      available_accounts: ['Z1####', 'Z2####'],
-      available_months: undefined,
-      month_totals: 'bad',
-      account_totals: { 'Z1####': 100 },
-      grand_total: 'NaN-ish',
+      segment_net_cells: 123,
     });
     expect(out.cells).toEqual([]);
     expect(out.segment_cells).toEqual([]);
-    expect(out.accounts).toEqual(['Z1####']);
-    expect(out.months).toEqual([]);
-    expect(out.available_accounts).toEqual(['Z1####', 'Z2####']);
-    expect(out.available_months).toEqual([]);
-    expect(out.month_totals).toEqual({});
-    expect(out.account_totals).toEqual({ 'Z1####': 100 });
-    expect(out.grand_total).toBe(0);
+    expect(out.segment_net_cells).toEqual([]);
   });
 
   it('passes a well-formed response through unchanged', () => {
     const resp = {
       cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 50000 }],
       segment_cells: [{ account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 50000 }],
-      accounts: ['Z1####'],
-      months: ['2026-10'],
-      available_accounts: ['Z1####', 'Z2####'],
-      available_months: ['2026-10', '2026-11'],
-      month_totals: { '2026-10': 50000 },
-      account_totals: { 'Z1####': 50000 },
-      grand_total: 50000,
-      net_month_totals: { '2026-10': 49500 },
-      net_account_totals: { 'Z1####': 49500 },
-      grand_net_total: 49500,
+      segment_net_cells: [{ account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 48500 }],
     };
     expect(normalizePnlByAccountMonthResponse(resp)).toEqual(resp);
   });
 
-  it('a genuine grand_total of 0.0 survives (is finite, not falsy-coerced away)', () => {
-    const out = normalizePnlByAccountMonthResponse({ grand_total: 0 });
-    expect(out.grand_total).toBe(0);
-  });
-
-  it('a genuine grand_net_total of 0.0 survives (is finite, not falsy-coerced away)', () => {
-    const out = normalizePnlByAccountMonthResponse({ grand_net_total: 0 });
-    expect(out.grand_net_total).toBe(0);
-  });
-
-  it('a real null grand_net_total (all-or-nothing rule) is preserved, not coerced to 0', () => {
-    const out = normalizePnlByAccountMonthResponse({ grand_total: 50000, grand_net_total: null });
-    expect(out.grand_net_total).toBeNull();
-  });
-
-  it('a malformed net_month_totals/net_account_totals degrades to its own empty default', () => {
+  it('ignores extra/legacy fields a stale caller or mock might still send', () => {
     const out = normalizePnlByAccountMonthResponse({
-      net_month_totals: 'not-an-object', net_account_totals: 123,
+      cells: [], segment_cells: [], segment_net_cells: [],
+      // Pre-redesign fields — must not resurrect anything.
+      available_accounts: ['Z1####'], available_months: ['2026-10'],
+      month_totals: { '2026-10': 1 }, grand_total: 1,
+      net_month_totals: { '2026-10': 1 }, grand_net_total: 1,
     });
-    expect(out.net_month_totals).toEqual({});
-    expect(out.net_account_totals).toEqual({});
+    expect(out).toEqual({ cells: [], segment_cells: [], segment_net_cells: [] });
   });
 });
 
-describe('buildPivotRows', () => {
+describe('buildFlatRows', () => {
   it('returns no rows for a null/empty response', () => {
-    expect(buildPivotRows(null)).toEqual({
-      monthRows: [], accounts: [], accountSegmentTotals: {},
-      // No accounts to sum across → each segment's grand total is
-      // null (nothing contributed), not 0 and not omitted.
-      grandTotalBySegment: { commodities: null, derivatives: null, equity: null },
-    });
+    expect(buildFlatRows(null)).toEqual([]);
   });
 
-  it('a present cell with a real value of 0 renders as 0, not null', () => {
-    const resp = {
-      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 0 }],
-      accounts: ['Z1####'],
-      months: ['2026-10'],
-      available_accounts: ['Z1####'],
-      available_months: ['2026-10'],
-      month_totals: { '2026-10': 0 },
-      account_totals: { 'Z1####': 0 },
-      grand_total: 0,
-    };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows).toHaveLength(1);
-    expect(monthRows[0].cellsByAccount['Z1####']).toBe(0);
-    expect(monthRows[0].monthTotal).toBe(0);
-  });
-
-  it('an absent (account, month) pair renders as null (never 0, never fabricated)', () => {
-    const resp = {
-      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 50000 }],
-      // Z2#### has no cell for 2026-10 — it exists as a column (present
-      // in a DIFFERENT month) but is absent for THIS month.
-      accounts: ['Z1####', 'Z2####'],
-      months: ['2026-10'],
-      available_accounts: ['Z1####', 'Z2####'],
-      available_months: ['2026-10'],
-      month_totals: { '2026-10': 50000 },
-      account_totals: { 'Z1####': 50000, 'Z2####': 0 },
-      grand_total: 50000,
-    };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows[0].cellsByAccount['Z1####']).toBe(50000);
-    expect(monthRows[0].cellsByAccount['Z2####']).toBeNull();
-  });
-
-  it('a month with no month_totals entry renders monthTotal as null, defensively', () => {
-    const resp = {
-      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 50000 }],
-      accounts: ['Z1####'],
-      months: ['2026-10'],
-      available_accounts: ['Z1####'],
-      available_months: ['2026-10'],
-      month_totals: {},
-      account_totals: {},
-      grand_total: 0,
-    };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows[0].monthTotal).toBeNull();
-  });
-
-  // ── Net Total (2026-11-28, Gross/Net Historical Performance
-  // columns) ─────────────────────────────────────────────────────────
-
-  it('netTotal: a present net_month_totals entry (including a real 0) renders through', () => {
-    const resp = {
-      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 50000 }],
-      accounts: ['Z1####'], months: ['2026-10'],
-      available_accounts: ['Z1####'], available_months: ['2026-10'],
-      month_totals: { '2026-10': 50000 }, account_totals: { 'Z1####': 50000 }, grand_total: 50000,
-      net_month_totals: { '2026-10': 48500 },
-      net_account_totals: { 'Z1####': 48500 }, grand_net_total: 48500,
-    };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows[0].netTotal).toBe(48500);
-  });
-
-  it('netTotal: a genuine zero net survives (is not confused with "absent")', () => {
-    const resp = {
-      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 500 }],
-      accounts: ['Z1####'], months: ['2026-10'],
-      available_accounts: ['Z1####'], available_months: ['2026-10'],
-      month_totals: { '2026-10': 500 }, account_totals: { 'Z1####': 500 }, grand_total: 500,
-      net_month_totals: { '2026-10': 0 },
-      net_account_totals: { 'Z1####': 0 }, grand_net_total: 0,
-    };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows[0].netTotal).toBe(0);
-  });
-
-  it('netTotal: absent from net_month_totals (all-or-nothing rule) renders null, not Gross', () => {
-    const resp = {
-      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 50000 }],
-      accounts: ['Z1####'], months: ['2026-10'],
-      available_accounts: ['Z1####'], available_months: ['2026-10'],
-      month_totals: { '2026-10': 50000 }, account_totals: { 'Z1####': 50000 }, grand_total: 50000,
-      // No net_month_totals entry for this month at all — charges not
-      // yet synced for it.
-      net_month_totals: {}, net_account_totals: {}, grand_net_total: null,
-    };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows[0].netTotal).toBeNull();
-    expect(monthRows[0].netTotal).not.toBe(monthRows[0].monthTotal);
-  });
-
-  it('trusts the response\'s own months ordering (already ascending) rather than re-sorting', () => {
-    const resp = {
-      cells: [],
-      accounts: [],
-      // Deliberately NOT ascending here — buildPivotRows must not
-      // silently re-sort; it is the backend's job to send them sorted.
-      months: ['2026-11', '2026-10'],
-      available_accounts: [],
-      available_months: [],
-      month_totals: {},
-      account_totals: {},
-      grand_total: 0,
-    };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows.map((r) => r.month)).toEqual(['2026-11', '2026-10']);
-  });
-
-  it('passes account_totals/grand_total through via the normalized response (not re-derived)', () => {
-    const resp = {
-      cells: [
-        { account: 'Z1####', month: '2026-10', realized_pnl: 30000 },
-        { account: 'Z2####', month: '2026-10', realized_pnl: 9000 },
-      ],
-      accounts: ['Z1####', 'Z2####'],
-      months: ['2026-10'],
-      available_accounts: ['Z1####', 'Z2####'],
-      available_months: ['2026-10'],
-      month_totals: { '2026-10': 39000 },
-      account_totals: { 'Z1####': 30000, 'Z2####': 9000 },
-      grand_total: 39000,
-    };
-    const { accounts } = buildPivotRows(resp);
-    expect(accounts).toEqual(['Z1####', 'Z2####']);
-    expect(normalizePnlByAccountMonthResponse(resp).account_totals).toEqual({ 'Z1####': 30000, 'Z2####': 9000 });
-    expect(normalizePnlByAccountMonthResponse(resp).grand_total).toBe(39000);
-  });
-
-  it('builds one row per month across multiple months', () => {
+  it('builds one row per (account, month) in cells, with total from cells directly', () => {
     const resp = {
       cells: [
         { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
         { account: 'Z1####', month: '2026-11', realized_pnl: -11000 },
       ],
-      accounts: ['Z1####'],
-      months: ['2026-10', '2026-11'],
-      available_accounts: ['Z1####'],
-      available_months: ['2026-10', '2026-11'],
-      month_totals: { '2026-10': 50000, '2026-11': -11000 },
-      account_totals: { 'Z1####': 39000 },
-      grand_total: 39000,
+      segment_cells: [], segment_net_cells: [],
     };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows).toHaveLength(2);
-    expect(monthRows[0].cellsByAccount['Z1####']).toBe(50000);
-    expect(monthRows[1].cellsByAccount['Z1####']).toBe(-11000);
+    const rows = buildFlatRows(resp);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ account: 'Z1####', month: '2026-10', total: 50000 });
+    expect(rows[1]).toMatchObject({ account: 'Z1####', month: '2026-11', total: -11000 });
   });
-  // ── segment breakdown (2026-11-28, operator-chosen "Option A" —
-  // segment columns, not a picker) ──────────────────────────────────
 
-  it('cellsByAccountSegment: a present segment cell with a real value of 0 renders as 0', () => {
+  it('a (account, month) absent from cells never produces a row', () => {
+    const resp = {
+      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 50000 }],
+      // Z2#### never appears in cells at all this month.
+      segment_cells: [{ account: 'Z2####', month: '2026-10', segment: 'equity', realized_pnl: 9000 }],
+      segment_net_cells: [],
+    };
+    const rows = buildFlatRows(resp);
+    expect(rows).toHaveLength(1);
+    expect(rows.find((r) => r.account === 'Z2####')).toBeUndefined();
+  });
+
+  it('a genuine total of 0.0 renders as 0, not null', () => {
     const resp = {
       cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 0 }],
-      segment_cells: [{ account: 'Z1####', month: '2026-10', segment: 'equity', realized_pnl: 0 }],
-      accounts: ['Z1####'], months: ['2026-10'],
-      available_accounts: ['Z1####'], available_months: ['2026-10'],
-      month_totals: { '2026-10': 0 }, account_totals: { 'Z1####': 0 }, grand_total: 0,
+      segment_cells: [], segment_net_cells: [],
     };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows[0].cellsByAccountSegment['Z1####'].equity).toBe(0);
-    // Segments the response never mentions for this account/month stay null.
-    expect(monthRows[0].cellsByAccountSegment['Z1####'].commodities).toBeNull();
-    expect(monthRows[0].cellsByAccountSegment['Z1####'].derivatives).toBeNull();
+    const rows = buildFlatRows(resp);
+    expect(rows[0].total).toBe(0);
   });
 
-  it('cellsByAccountSegment: an absent (account, segment, month) combination renders null', () => {
+  it('per-segment gross: present (including a real 0) renders through; absent renders null', () => {
     const resp = {
-      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 10000 }],
-      segment_cells: [{ account: 'Z1####', month: '2026-10', segment: 'derivatives', realized_pnl: 10000 }],
-      accounts: ['Z1####'], months: ['2026-10'],
-      available_accounts: ['Z1####'], available_months: ['2026-10'],
-      month_totals: { '2026-10': 10000 }, account_totals: { 'Z1####': 10000 }, grand_total: 10000,
-    };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows[0].cellsByAccountSegment['Z1####'].derivatives).toBe(10000);
-    expect(monthRows[0].cellsByAccountSegment['Z1####'].commodities).toBeNull();
-    expect(monthRows[0].cellsByAccountSegment['Z1####'].equity).toBeNull();
-  });
-
-  it('segment_cells for the same (account, month) sum to the combined cellsByAccount value', () => {
-    const resp = {
-      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 36000 }],
+      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 30000 }],
       segment_cells: [
         { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 30000 },
-        { account: 'Z1####', month: '2026-10', segment: 'derivatives', realized_pnl: 5000 },
-        { account: 'Z1####', month: '2026-10', segment: 'equity', realized_pnl: 1000 },
+        { account: 'Z1####', month: '2026-10', segment: 'equity', realized_pnl: 0 },
       ],
-      accounts: ['Z1####'], months: ['2026-10'],
-      available_accounts: ['Z1####'], available_months: ['2026-10'],
-      month_totals: { '2026-10': 36000 }, account_totals: { 'Z1####': 36000 }, grand_total: 36000,
+      segment_net_cells: [],
     };
-    const { monthRows } = buildPivotRows(resp);
-    const bySeg = monthRows[0].cellsByAccountSegment['Z1####'];
-    const sum = HIST_PNL_SEGMENTS.reduce((s, seg) => s + (bySeg[seg] ?? 0), 0);
-    expect(sum).toBe(monthRows[0].cellsByAccount['Z1####']);
+    const rows = buildFlatRows(resp);
+    expect(rows[0].commodities_gross).toBe(30000);
+    expect(rows[0].equity_gross).toBe(0);
+    expect(rows[0].derivatives_gross).toBeNull();
   });
 
-  it('monthTotalBySegment sums that segment ACROSS accounts for the month — partial sum, not all-or-nothing', () => {
+  it('per-segment net: present (including a real 0) renders through; absent renders null — independent of gross', () => {
     const resp = {
+      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 30000 }],
+      segment_cells: [
+        { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 30000 },
+      ],
+      segment_net_cells: [
+        { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 0 }, // genuine zero net
+      ],
+    };
+    const rows = buildFlatRows(resp);
+    expect(rows[0].commodities_net).toBe(0);
+    // Net absent for a segment that HAS a gross value — charges not synced yet.
+    expect(rows[0].derivatives_net).toBeNull();
+  });
+
+  it('sorts by account, then month, both ascending', () => {
+    const resp = {
+      cells: [
+        { account: 'Z2####', month: '2026-10', realized_pnl: 1 },
+        { account: 'Z1####', month: '2026-11', realized_pnl: 2 },
+        { account: 'Z1####', month: '2026-10', realized_pnl: 3 },
+      ],
+      segment_cells: [], segment_net_cells: [],
+    };
+    const rows = buildFlatRows(resp);
+    expect(rows.map((r) => `${r.account}|${r.month}`)).toEqual([
+      'Z1####|2026-10', 'Z1####|2026-11', 'Z2####|2026-10',
+    ]);
+  });
+
+  it('every row carries a null for every segment when segment_cells/segment_net_cells are empty', () => {
+    const resp = {
+      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 1000 }],
+      segment_cells: [], segment_net_cells: [],
+    };
+    const rows = buildFlatRows(resp);
+    for (const seg of HIST_PNL_SEGMENTS) {
+      expect(rows[0][`${seg}_gross`]).toBeNull();
+      expect(rows[0][`${seg}_net`]).toBeNull();
+    }
+  });
+});
+
+describe('buildTotalsRow', () => {
+  it('account is the literal TOTAL sentinel; month is blank', () => {
+    const row = buildTotalsRow([]);
+    expect(row.account).toBe('TOTAL');
+    expect(row.month).toBe('');
+  });
+
+  it('no rows at all → total is null, every segment is null', () => {
+    const row = buildTotalsRow([]);
+    expect(row.total).toBeNull();
+    for (const seg of HIST_PNL_SEGMENTS) {
+      expect(row[`${seg}_gross`]).toBeNull();
+      expect(row[`${seg}_net`]).toBeNull();
+    }
+  });
+
+  it('total sums every row\'s own total (combined Gross), include-what\'s-there', () => {
+    const rows = buildFlatRows({
+      cells: [
+        { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
+        { account: 'Z1####', month: '2026-11', realized_pnl: -11000 },
+        { account: 'Z2####', month: '2026-10', realized_pnl: 9000 },
+      ],
+      segment_cells: [], segment_net_cells: [],
+    });
+    expect(buildTotalsRow(rows).total).toBe(48000);
+  });
+
+  it('a genuine total of 0.0 across all rows still sums to 0, not null', () => {
+    const rows = buildFlatRows({
+      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 0 }],
+      segment_cells: [], segment_net_cells: [],
+    });
+    expect(buildTotalsRow(rows).total).toBe(0);
+  });
+
+  it('per-segment Gross total: partial sum across whichever rows have that segment', () => {
+    const rows = buildFlatRows({
       cells: [
         { account: 'Z1####', month: '2026-10', realized_pnl: 30000 },
         { account: 'Z2####', month: '2026-10', realized_pnl: 9000 },
       ],
       segment_cells: [
         { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 30000 },
-        { account: 'Z2####', month: '2026-10', segment: 'commodities', realized_pnl: 9000 },
-        // Z1#### only — Z2#### has no derivatives cell this month.
-        { account: 'Z1####', month: '2026-10', segment: 'derivatives', realized_pnl: 500 },
+        { account: 'Z2####', month: '2026-10', segment: 'equity', realized_pnl: 9000 },
       ],
-      accounts: ['Z1####', 'Z2####'], months: ['2026-10'],
-      available_accounts: ['Z1####', 'Z2####'], available_months: ['2026-10'],
-      month_totals: { '2026-10': 39000 },
-      account_totals: { 'Z1####': 30000, 'Z2####': 9000 }, grand_total: 39000,
-    };
-    const { monthRows } = buildPivotRows(resp);
-    expect(monthRows[0].monthTotalBySegment.commodities).toBe(39000);
-    // Partial sum: Z1#### alone contributes, Z2####'s absence doesn't
-    // zero this out or make it null.
-    expect(monthRows[0].monthTotalBySegment.derivatives).toBe(500);
-    // No account contributed an equity cell this month → null, not 0.
-    expect(monthRows[0].monthTotalBySegment.equity).toBeNull();
+      segment_net_cells: [],
+    });
+    const total = buildTotalsRow(rows);
+    expect(total.commodities_gross).toBe(30000);
+    expect(total.equity_gross).toBe(9000);
+    // No row carries a derivatives figure at all.
+    expect(total.derivatives_gross).toBeNull();
   });
 
-  it('accountSegmentTotals sums that account+segment ACROSS months', () => {
-    const resp = {
+  it('per-segment Net total: populated ONLY when every contributing row also has Net for that segment', () => {
+    const rows = buildFlatRows({
       cells: [
         { account: 'Z1####', month: '2026-10', realized_pnl: 30000 },
         { account: 'Z1####', month: '2026-11', realized_pnl: 5000 },
@@ -396,80 +275,47 @@ describe('buildPivotRows', () => {
         { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 30000 },
         { account: 'Z1####', month: '2026-11', segment: 'commodities', realized_pnl: 5000 },
       ],
-      accounts: ['Z1####'], months: ['2026-10', '2026-11'],
-      available_accounts: ['Z1####'], available_months: ['2026-10', '2026-11'],
-      month_totals: { '2026-10': 30000, '2026-11': 5000 },
-      account_totals: { 'Z1####': 35000 }, grand_total: 35000,
-    };
-    const { accountSegmentTotals } = buildPivotRows(resp);
-    expect(accountSegmentTotals['Z1####'].commodities).toBe(35000);
-    // No row ever carried a derivatives/equity segment_cell for this
-    // account → null, never a fabricated 0.
-    expect(accountSegmentTotals['Z1####'].derivatives).toBeNull();
-    expect(accountSegmentTotals['Z1####'].equity).toBeNull();
+      // Only October's charges have synced — November's have not.
+      segment_net_cells: [
+        { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 28500 },
+      ],
+    });
+    const total = buildTotalsRow(rows);
+    // Gross total is still a confirmed, full partial sum.
+    expect(total.commodities_gross).toBe(35000);
+    // Net total is unconfirmed overall — one of the two contributing
+    // rows has no synced Net for this segment — so it must be null,
+    // never silently equal to the (wrong, partial) 28500 and never
+    // silently fall back to the Gross figure.
+    expect(total.commodities_net).toBeNull();
   });
 
-  it('grandTotalBySegment sums accountSegmentTotals across every account', () => {
-    const resp = {
-      cells: [
-        { account: 'Z1####', month: '2026-10', realized_pnl: 30000 },
-        { account: 'Z2####', month: '2026-10', realized_pnl: 9000 },
-      ],
+  it('per-segment Net total: a genuine 0.0 net survives when every contributor has one', () => {
+    const rows = buildFlatRows({
+      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 500 }],
       segment_cells: [
-        { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 30000 },
-        { account: 'Z2####', month: '2026-10', segment: 'commodities', realized_pnl: 9000 },
+        { account: 'Z1####', month: '2026-10', segment: 'equity', realized_pnl: 500 },
       ],
-      accounts: ['Z1####', 'Z2####'], months: ['2026-10'],
-      available_accounts: ['Z1####', 'Z2####'], available_months: ['2026-10'],
-      month_totals: { '2026-10': 39000 },
-      account_totals: { 'Z1####': 30000, 'Z2####': 9000 }, grand_total: 39000,
-    };
-    const { grandTotalBySegment } = buildPivotRows(resp);
-    expect(grandTotalBySegment.commodities).toBe(39000);
-    expect(grandTotalBySegment.derivatives).toBeNull();
-  });
-});
-
-describe('cumulativeByMonth', () => {
-  it('returns an empty array for no rows', () => {
-    expect(cumulativeByMonth([], 'monthTotal')).toEqual([]);
+      segment_net_cells: [
+        { account: 'Z1####', month: '2026-10', segment: 'equity', realized_pnl: 0 },
+      ],
+    });
+    expect(buildTotalsRow(rows).equity_net).toBe(0);
   });
 
-  it('accumulates a real value forward, running total', () => {
-    const rows = [{ monthTotal: 50000 }, { monthTotal: -11000 }, { monthTotal: 9000 }];
-    expect(cumulativeByMonth(rows, 'monthTotal')).toEqual([50000, 39000, 48000]);
-  });
-
-  it('a null row does not add to the running total — it carries forward unchanged', () => {
-    const rows = [{ monthTotal: 50000 }, { monthTotal: null }, { monthTotal: 9000 }];
-    expect(cumulativeByMonth(rows, 'monthTotal')).toEqual([50000, 50000, 59000]);
-  });
-
-  it('stays null until the first real value is seen — a leading null never reads as a confirmed 0', () => {
-    const rows = [{ monthTotal: null }, { monthTotal: null }, { monthTotal: 5000 }];
-    expect(cumulativeByMonth(rows, 'monthTotal')).toEqual([null, null, 5000]);
-  });
-
-  it('a genuine 0.0 value IS a real value and counts toward "seen"', () => {
-    const rows = [{ monthTotal: 0 }, { monthTotal: null }, { monthTotal: 100 }];
-    expect(cumulativeByMonth(rows, 'monthTotal')).toEqual([0, 0, 100]);
-  });
-
-  it('works for an arbitrary key, not just monthTotal — e.g. a future net-P&L field', () => {
-    const rows = [{ net: 1000 }, { net: -200 }];
-    expect(cumulativeByMonth(rows, 'net')).toEqual([1000, 800]);
-  });
-
-  it('every row still null when no row ever has a real value', () => {
-    const rows = [{ monthTotal: null }, { monthTotal: undefined }, {}];
-    expect(cumulativeByMonth(rows, 'monthTotal')).toEqual([null, null, null]);
-  });
-
-  it('Cum. Net (2026-11-28): a month with unconfirmed Net (null, all-or-nothing rule) freezes the running total, not a reset to zero', () => {
-    const rows = [
-      { netTotal: 48500 }, { netTotal: null }, { netTotal: -2000 },
-    ];
-    expect(cumulativeByMonth(rows, 'netTotal')).toEqual([48500, 48500, 46500]);
+  it('a segment with zero Gross contributors has a null Net total too, even if segment_net_cells is non-empty for a different segment', () => {
+    const rows = buildFlatRows({
+      cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 500 }],
+      segment_cells: [
+        { account: 'Z1####', month: '2026-10', segment: 'equity', realized_pnl: 500 },
+      ],
+      segment_net_cells: [
+        { account: 'Z1####', month: '2026-10', segment: 'equity', realized_pnl: 400 },
+      ],
+    });
+    const total = buildTotalsRow(rows);
+    expect(total.derivatives_gross).toBeNull();
+    expect(total.derivatives_net).toBeNull();
   });
 });
 
@@ -485,6 +331,10 @@ describe('formatMonthLabel', () => {
     expect(formatMonthLabel('not-a-month')).toBe('not-a-month');
     expect(formatMonthLabel('2026-13')).toBe('2026-13'); // out-of-range month index
     expect(formatMonthLabel('2026')).toBe('2026');
+  });
+
+  it('returns an empty string unchanged — the pinned Totals row\'s own blank month', () => {
+    expect(formatMonthLabel('')).toBe('');
   });
 
   it('handles a non-string input defensively', () => {

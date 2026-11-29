@@ -668,6 +668,7 @@ async def get_pnl_by_account_month(
         {
           "cells": {(account, month): pnl, ...},     # already filtered
           "segment_cells": [{"account":, "month":, "segment":, "realized_pnl":}, ...],  # already filtered
+          "segment_net_cells": [{"account":, "month":, "segment":, "realized_pnl": net}, ...],  # already filtered
           "available_accounts": [masked account codes, sorted],  # UNfiltered
           "available_months":   ['YYYY-MM', ...],                # UNfiltered, sorted
           "month_totals":   {month: pnl},             # sum across accounts, filtered set
@@ -725,6 +726,23 @@ async def get_pnl_by_account_month(
     with gross P&L but no synced charges shows Net as absent ('—' on
     the frontend), never silently equal to Gross (that would imply
     "confirmed zero charges", which is not known).
+
+    `segment_net_cells` (added 2026-11-29, for the Performance page's
+    flat "Historical Performance" table — operator: "gross commodity,
+    net commodity, gross f&o, net f&o, gross equity, net equity" per-
+    account/month row columns) — a flat list, SAME (account, month,
+    segment) shape as `segment_cells`, each entry's `realized_pnl`
+    field holding that ONE segment's own Gross minus that SAME
+    segment's own Charges (sourced from the identical `pnl_summary`
+    rows `charges_cells` reads, at segment granularity instead of
+    combined). Present ONLY when both a Gross and a Charges figure
+    exist for that EXACT (account, segment, month) leaf — there is NO
+    all-or-nothing rule here, unlike the combined `net_cells`/
+    `net_month_totals`/etc. above: a leaf is already the finest grain,
+    so one segment's missing Charges can only ever blank that one
+    segment's own Net, never a sibling segment's or another month's.
+    `accounts`/`months` narrow it the same way they narrow
+    `segment_cells`.
 
     `charges_month_totals[month]` / `net_month_totals[month]` (and the
     `_account_totals`/`grand_*_total` siblings) use an ALL-OR-NOTHING
@@ -785,6 +803,34 @@ async def get_pnl_by_account_month(
             account_candidates, month_candidates, broker=broker,
         )
 
+    # Per-segment Net (2026-11-29, Performance page flat-table redesign —
+    # the pivot's combined `net_cells` above has no per-segment
+    # breakdown at all, and the new flat "Historical Performance" grid
+    # needs one). A SIBLING, leaf-level computation — never built by
+    # editing `_pam_charges_and_net()`/`_pam_fetch_charges_cells()`
+    # above, which stay byte-identical: this re-fetches charges at
+    # SEGMENT granularity via `_pam_fetch_charges_by_segment()` (one
+    # extra, independent query — a known, accepted small duplication
+    # against the combined-charges fetch above, kept this way so the
+    # two Net computations can never silently share, and therefore
+    # never silently corrupt, each other's state).
+    #
+    # `segment_net_cells[(account, segment, month)]` is that ONE
+    # segment's own Gross minus that SAME segment's own Charges —
+    # admitted only when BOTH exist for that exact leaf. Unlike the
+    # combined Net above, there is no cross-segment all-or-nothing rule
+    # here: a leaf is a single (account, segment, month) triple, so
+    # there is nothing to partially sum — one segment's missing Charges
+    # can only ever blank THAT segment's own Net, never a sibling
+    # segment's.
+    gross_by_segment = _pam_filter_segment_dict(
+        all_cells_by_segment, account_candidates, month_candidates,
+    )
+    charge_by_segment = await _pam_fetch_charges_by_segment(
+        account_candidates, month_candidates, broker,
+    )
+    segment_net_cells = _pam_build_segment_net_cells(gross_by_segment, charge_by_segment)
+
     return {
         "cells": cells,
         "segment_cells": segment_cells,
@@ -804,6 +850,10 @@ async def get_pnl_by_account_month(
         "net_account_totals": net_account_totals,
         "grand_charges_total": grand_charges_total,
         "grand_net_total": grand_net_total,
+        # Per-segment Net (2026-11-29) — additive; see the computation
+        # above for why this is a sibling of, not a replacement for,
+        # `net_cells`.
+        "segment_net_cells": segment_net_cells,
     }
 
 
@@ -941,6 +991,90 @@ def _pam_filter_segment_cells(
             "account": acct, "month": month_key, "segment": seg, "realized_pnl": pnl,
         })
     return segment_cells
+
+
+def _pam_filter_segment_dict(
+    all_cells_by_segment: dict,
+    account_candidates: "set[str] | None", month_candidates: "set[str] | None",
+) -> dict:
+    """Same filter `_pam_filter_segment_cells()` applies, but returns a
+    dict keyed `(account, segment, month)` for O(1) lookup instead of a
+    flat list — needed by the per-segment Net computation
+    (`_pam_build_segment_net_cells()`), which has to look up one exact
+    segment's own Gross and Charges side by side. Pure, no DB access."""
+    out: dict = {}
+    for (acct, seg, month_key), pnl in all_cells_by_segment.items():
+        if account_candidates is not None and acct not in account_candidates:
+            continue
+        if month_candidates is not None and month_key not in month_candidates:
+            continue
+        out[(acct, seg, month_key)] = pnl
+    return out
+
+
+async def _pam_fetch_charges_by_segment(
+    account_candidates: "set[str] | None", month_candidates: "set[str] | None",
+    broker: "str | None",
+) -> dict:
+    """Queries `report_type='pnl_summary'` rows via the SAME
+    `_pnl_ranked_latest_subquery()` dedup machinery
+    `get_pnl_by_account_month()`'s own gross-P&L query uses — same shape
+    as `_pam_fetch_charges_cells()` above, but kept at SEGMENT
+    granularity (never summed across segments) and filtered via
+    `_pam_filter_segment_dict()` instead of `_pam_filter_combined()`.
+
+    A SEPARATE query from `_pam_fetch_charges_cells()`, not a shared
+    one — `get_pnl_by_account_month()`'s combined `charges_cells`/
+    `net_cells` already have their own, independently correct
+    all-or-nothing aggregation (`_pam_charges_and_net()`); this one
+    exists purely to feed the per-segment `segment_net_cells` output,
+    and is kept fully independent so neither computation can silently
+    corrupt the other's state."""
+    from sqlalchemy import select, func
+    from backend.api.models import BrokerPnlHistory
+
+    T = BrokerPnlHistory
+    filters = [T.report_type == "pnl_summary"]
+    if broker:
+        filters.append(T.broker == broker.strip().lower())
+
+    latest_charges = _pnl_ranked_latest_subquery(filters)
+    group_cols = (
+        latest_charges.c.account, latest_charges.c.segment,
+        latest_charges.c.pull_range_start,
+    )
+    stmt = (
+        select(*group_cols, func.sum(latest_charges.c.realized_pnl).label("total_pnl"))
+        .group_by(*group_cols)
+    )
+    rows = await _pam_execute(stmt)
+    _combined, all_charge_by_segment, _accts, _months = _pam_aggregate_rows(rows)
+    return _pam_filter_segment_dict(all_charge_by_segment, account_candidates, month_candidates)
+
+
+def _pam_build_segment_net_cells(gross_by_segment: dict, charge_by_segment: dict) -> list:
+    """Builds the flat `segment_net_cells` list — one entry per
+    `(account, segment, month)` leaf that has BOTH a synced Gross figure
+    (in `gross_by_segment`) AND a synced Charges figure (in
+    `charge_by_segment`) for that exact leaf. Pure, no DB access.
+
+    Deliberately leaf-level, never an all-or-nothing rule: a leaf here
+    is already the finest grain (one segment, one account, one month),
+    so there is nothing to partially sum the way the combined
+    `net_month_totals`/`net_account_totals`/`grand_net_total` do across
+    MULTIPLE accounts or months. A segment with Gross but no synced
+    Charges simply has no entry here — the frontend renders that as
+    '—', never a fabricated 0 and never a silent fallback to Gross."""
+    segment_net_cells = []
+    for (acct, seg, month_key), gross in gross_by_segment.items():
+        charges = charge_by_segment.get((acct, seg, month_key))
+        if charges is None:
+            continue
+        segment_net_cells.append({
+            "account": acct, "month": month_key, "segment": seg,
+            "realized_pnl": gross - charges,
+        })
+    return segment_net_cells
 
 
 async def _pam_fetch_charges_cells(

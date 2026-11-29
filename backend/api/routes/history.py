@@ -319,9 +319,16 @@ class PnlByAccountMonthResponse(msgspec.Struct):
     option lists from, so narrowing the filter never also narrows what
     the operator can pick next. `segment_cells` is the per-segment
     breakdown behind each account's Commodities/Derivatives/Equity
-    columns — see `_PnlBySegmentCell`'s own docstring."""
+    columns — see `_PnlBySegmentCell`'s own docstring. `segment_net_cells`
+    (2026-11-29) is its per-segment NET sibling — same shape, each
+    entry's `realized_pnl` holding that one segment's own Gross minus
+    its own synced Charges figure, present only when BOTH exist for
+    that exact leaf (see `get_pnl_by_account_month()`'s own docstring
+    for why this has no cross-segment all-or-nothing rule the way the
+    combined `net_cells` below does)."""
     cells:              list[_PnlByAccountMonthCell]
     segment_cells:      list[_PnlBySegmentCell]
+    segment_net_cells:  list[_PnlBySegmentCell]
     accounts:           list[str]            # filtered column set, sorted
     months:             list[str]             # filtered row set, sorted ascending ('YYYY-MM')
     available_accounts: list[str]            # full set, sorted
@@ -340,10 +347,14 @@ class PnlByAccountMonthResponse(msgspec.Struct):
     # `backend.api.algo.pnl_history.get_pnl_by_account_month()`'s own
     # docstring describes: a total is `None` — never a partial sum —
     # whenever any account contributing to that Gross total lacks a
-    # synced Charges figure for it. The frontend Historical Performance
-    # grid currently renders Gross/Net/their cumulative totals only
-    # (operator decision, 2026-11-28) — `charges_*` are still exposed
-    # here for API completeness and are not currently rendered.
+    # synced Charges figure for it. 2026-11-29: the frontend Historical
+    # Performance container was flattened into a plain Account×Month
+    # row list and now renders per-segment Gross/Net directly (via
+    # `segment_cells`/`segment_net_cells` above), with no Month picker
+    # and no cumulative-total columns — it no longer reads any of these
+    # combined `*_month_totals`/`*_account_totals`/`grand_*_total`
+    # fields at all. `charges_*` (and these combined Net fields) remain
+    # for API completeness/other callers.
     charges_month_totals:   dict[str, float]           # keyed by month, filtered set
     net_month_totals:       dict[str, float]           # keyed by month, filtered set
     charges_account_totals: dict[str, float]           # keyed by account, filtered set
@@ -1500,7 +1511,8 @@ class HistoryController(Controller):
         segment breakdown renders as COLUMNS in the grid, not a picker
         that narrows/replaces `cells`) — see `_PnlBySegmentCell`'s own
         docstring. Narrowed by the SAME `accounts`/`months` filters as
-        `cells`.
+        `cells`. `segment_net_cells` (2026-11-29) is its per-segment
+        Net sibling, same shape, built the same way.
 
         `charges_month_totals`/`net_month_totals`/`charges_account_totals`/
         `net_account_totals`/`grand_charges_total`/`grand_net_total`
@@ -1526,15 +1538,27 @@ class HistoryController(Controller):
             )
             for c in result["segment_cells"]
         ]
+        # `.get(..., [])` — degrades gracefully for a caller (or a
+        # test's mocked dict) still on the pre-2026-11-29 shape, rather
+        # than a KeyError. `get_pnl_by_account_month()` itself always
+        # returns this key on a real call.
+        segment_net_cells = [
+            _PnlBySegmentCell(
+                account=c["account"], month=c["month"], segment=c["segment"],
+                realized_pnl=float(c["realized_pnl"]),
+            )
+            for c in result.get("segment_net_cells", [])
+        ]
         filtered_accounts = sorted({a for (a, _m) in result["cells"].keys()})
         filtered_months = sorted({m for (_a, m) in result["cells"].keys()})
         # `.get(..., {})` / `.get(..., None)` — degrades gracefully for a
         # caller (or a test's mocked dict) still on the pre-Charges/Net
         # shape, rather than a KeyError. `get_pnl_by_account_month()`
-        # itself always returns all eight keys on a real call.
+        # itself always returns all nine keys on a real call.
         return PnlByAccountMonthResponse(
             cells=cells,
             segment_cells=segment_cells,
+            segment_net_cells=segment_net_cells,
             accounts=filtered_accounts,
             months=filtered_months,
             available_accounts=result["available_accounts"],
