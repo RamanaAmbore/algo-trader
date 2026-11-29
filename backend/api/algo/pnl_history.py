@@ -461,6 +461,7 @@ async def get_accumulated_pnl(
     symbol_root: "str | None" = None,
     expiry: "date | None" = None,
     broker: "str | None" = None,
+    use_local_session: bool = False,
 ) -> dict:
     """Accumulated realized P&L over `broker_pnl_history`
     (`report_type='pnl'` rows only), grouped by every requested dimension
@@ -534,11 +535,36 @@ async def get_accumulated_pnl(
     is only as stable as whatever account roster `register_accounts()`
     was last called with in this process — the same precondition every
     other `mask_account()` consumer in this codebase already has.
+
+    `use_local_session` (2026-11-29, dev→prod cross-DB read feature):
+    forces this call onto the process's own local database, bypassing
+    `resolve_pnl_history_session_factory()`'s dev-only cross-database
+    gate entirely. `reconcile_against_daily_book()` MUST pass
+    `use_local_session=True` — it compares this function's result
+    against `daily_book`, which is always local to this process; mixing
+    a cross-database P&L read with a local `daily_book` read would
+    silently produce wrong reconciliation verdicts if ever run on a dev
+    process with the cross-DB flag on. Every other caller (the HTTP
+    route handlers) leaves this `False` and gets the normal resolved
+    behaviour (local on prod always; local or cross-DB on dev depending
+    on the three gates in `backend.api.database`).
     """
     from sqlalchemy import select, func
     from backend.api.models import BrokerPnlHistory
-    from backend.api.database import async_session
     from backend.shared.helpers.utils import mask_account
+
+    if use_local_session:
+        from backend.api.database import async_session as _session_factory
+    else:
+        from backend.api.database import resolve_pnl_history_session_factory
+        _session_factory = await resolve_pnl_history_session_factory()
+        if _session_factory is None:
+            # Gate disabled (prod, or dev with the flag off) — fall back
+            # to this process's own local database. Re-imported fresh
+            # here (not a module-level bound name) so a test's
+            # `monkeypatch.setattr("backend.api.database.async_session",
+            # ...)` is honoured.
+            from backend.api.database import async_session as _session_factory
 
     T = BrokerPnlHistory
     filters = [T.report_type == "pnl"]
@@ -565,7 +591,7 @@ async def get_accumulated_pnl(
         .group_by(*group_cols)
     )
 
-    async with async_session() as session:
+    async with _session_factory() as session:
         result = await session.execute(stmt)
         rows = result.all()
 
@@ -782,12 +808,24 @@ async def get_pnl_by_account_month(
 
 
 async def _pam_execute(stmt) -> list:
-    """Runs `get_pnl_by_account_month()`'s own SELECT. Extracted purely
-    to keep that function's cyclomatic complexity under the project's
-    radon D-grade gate — no behaviour change."""
-    from backend.api.database import async_session
+    """Runs `get_pnl_by_account_month()`'s own SELECT (and, via
+    `_pam_fetch_charges_by_segment()`, the Charges/Net sibling query —
+    this is the ONE place `get_pnl_by_account_month()`'s whole call tree
+    opens a session, so there is exactly one swap point here). Extracted
+    purely to keep that function's cyclomatic complexity under the
+    project's radon D-grade gate.
 
-    async with async_session() as session:
+    Routes through `resolve_pnl_history_session_factory()` — the same
+    dev→prod cross-database gate `get_accumulated_pnl()` uses (see that
+    function's `use_local_session` docstring). `get_pnl_by_account_month()`
+    has no `reconcile_against_daily_book()`-style caller that would need
+    a local-only escape hatch, so none is exposed here."""
+    from backend.api.database import resolve_pnl_history_session_factory
+
+    session_factory = await resolve_pnl_history_session_factory()
+    if session_factory is None:
+        from backend.api.database import async_session as session_factory
+    async with session_factory() as session:
         result = await session.execute(stmt)
         return result.all()
 

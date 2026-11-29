@@ -63,7 +63,11 @@ from litestar import Controller, get, post
 from litestar.exceptions import HTTPException
 from sqlalchemy import select, and_, or_ as _sa_or, desc, false as _sa_false, func as _func
 
-from backend.api.database import async_session
+from backend.api.database import (
+    async_session,
+    resolve_pnl_history_session_factory,
+    PnlHistorySourceUnavailable,
+)
 from backend.api.models import AlgoOrder, DailyBook, BrokerPnlHistory
 from backend.api.auth_guard import admin_guard
 from backend.api.rbac import cap_guard
@@ -985,6 +989,53 @@ def _hist_build_console_conditions(
     return conditions
 
 
+async def _hist_pnl_history_session() -> "async_sessionmaker":
+    """Resolves the session factory for a `BrokerPnlHistory` read
+    (`/tradebook`, `/ledger`) — the dev-only cross-database gate when
+    active (see `backend.api.database`'s module-level comment), else
+    THIS module's own `async_session` — the name `history.py` itself
+    imported at module scope. `resolve_pnl_history_session_factory()`
+    returns `None` (never `database.async_session` directly) for
+    exactly this reason: a test's `monkeypatch.setattr(history,
+    "async_session", fake_factory)` (see `console_session_factory` in
+    `test_history_tradebook_ledger_pnl_summary.py`) patches THIS
+    module's own bound name, not `backend.api.database`'s — reading
+    `async_session` as a bare global reference here resolves to
+    whatever this module's own current attribute is, honouring that
+    patch exactly as every pre-existing call site in this file already
+    does.
+
+    Wraps `PnlHistorySourceUnavailable` into the one explicit HTTP 503
+    every `broker_pnl_history`-backed endpoint in this controller uses —
+    never a silent fall-back to a possibly-empty local table."""
+    try:
+        factory = await resolve_pnl_history_session_factory()
+    except PnlHistorySourceUnavailable as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"broker P&L history source unavailable: {e}",
+        ) from e
+    if factory is None:
+        return async_session
+    return factory
+
+
+async def _hist_call_pnl_source(coro_factory):
+    """Runs a `get_accumulated_pnl()` / `get_pnl_by_account_month()`
+    call (passed as a zero-arg async callable so the exception is
+    raised from INSIDE this try block, not before it), converting
+    `PnlHistorySourceUnavailable` into the same explicit 503
+    `_hist_pnl_history_session()` uses. Shared by `/realized-pnl`,
+    `/pnl-summary`, and `/pnl-by-account-month`."""
+    try:
+        return await coro_factory()
+    except PnlHistorySourceUnavailable as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"broker P&L history source unavailable: {e}",
+        ) from e
+
+
 # ---------------------------------------------------------------------------
 # Controller
 # ---------------------------------------------------------------------------
@@ -1210,10 +1261,10 @@ class HistoryController(Controller):
 
         ef = _parse_date(expiry_from)
         et = _parse_date(expiry_to)
-        result = await get_accumulated_pnl(
+        result = await _hist_call_pnl_source(lambda: get_accumulated_pnl(
             instrument_type=instrument_type, symbol_root=symbol_root,
             broker=broker,
-        )
+        ))
         return _hist_realized_pnl_rows(
             result, account=account, segment=segment, expiry_from=ef, expiry_to=et,
         )
@@ -1271,7 +1322,8 @@ class HistoryController(Controller):
         if exchange:
             conditions.append(BrokerPnlHistory.exchange == exchange.strip().upper())
 
-        async with async_session() as s:
+        session_factory = await _hist_pnl_history_session()
+        async with session_factory() as s:
             total = (await s.execute(
                 select(_func.count(BrokerPnlHistory.id)).where(and_(*conditions))
             )).scalar_one()
@@ -1336,7 +1388,8 @@ class HistoryController(Controller):
         if seg_cond is not None:
             conditions.append(seg_cond)
 
-        async with async_session() as s:
+        session_factory = await _hist_pnl_history_session()
+        async with session_factory() as s:
             total = (await s.execute(
                 select(_func.count(BrokerPnlHistory.id)).where(and_(*conditions))
             )).scalar_one()
@@ -1383,7 +1436,9 @@ class HistoryController(Controller):
 
         ef = _parse_date(expiry_from)
         et = _parse_date(expiry_to)
-        result = await get_accumulated_pnl(symbol_root=symbol_root, broker=broker)
+        result = await _hist_call_pnl_source(
+            lambda: get_accumulated_pnl(symbol_root=symbol_root, broker=broker)
+        )
         rows = _hist_pnl_summary_rows(
             result, account=account, segment=segment, expiry_from=ef, expiry_to=et,
         )
@@ -1438,9 +1493,9 @@ class HistoryController(Controller):
 
         acct_list = _accounts_filter(accounts)
         month_list = _accounts_filter(months)
-        result = await get_pnl_by_account_month(
+        result = await _hist_call_pnl_source(lambda: get_pnl_by_account_month(
             accounts=acct_list or None, months=month_list or None, broker=broker,
-        )
+        ))
         cells = [
             _PnlByAccountMonthCell(account=a, month=m, realized_pnl=float(p))
             for (a, m), p in result["cells"].items()

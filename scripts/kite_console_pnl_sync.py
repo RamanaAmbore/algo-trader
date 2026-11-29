@@ -3221,8 +3221,15 @@ async def reconcile_against_daily_book(
     `scripts/dhan_pnl_sync.py` can reuse it) — this function's own
     signature, return shape, and behaviour for every existing Kite
     caller are byte-identical to before the extraction."""
+    # use_local_session=True: this compares against `daily_book`, which is
+    # always local to this process. If this ever ran on a dev process with
+    # the dev-only cross-DB flag on (`cap_in_dev.pnl_history_read_from_prod`),
+    # pulling the ground truth from PROD while comparing against dev's own
+    # (empty) `daily_book` would silently produce wrong reconciliation
+    # verdicts. See `get_accumulated_pnl()`'s own docstring.
     ground_truth_result = await get_accumulated_pnl(
         account=account, symbol_root=symbol_root, expiry=expiry,
+        use_local_session=True,
     )
     return await _reconcile_ground_truth_against_daily_book(
         ground_truth_result["by_account_root_expiry"],

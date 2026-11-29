@@ -96,6 +96,248 @@ shared_async_session = async_sessionmaker(
 )
 
 
+# ---------------------------------------------------------------------------
+# Dev-only, read-only cross-database session for `broker_pnl_history`
+# (2026-11-29, operator-requested). Prod and dev each already run on an
+# entirely separate PostgreSQL database (`ramboq` / `ramboq_dev`) on the
+# SAME physical host — confirmed live: `ramboq_dev.broker_pnl_history`
+# has 0 rows while `ramboq` carries the real Kite/Dhan backfill. The
+# operator wants dev's "Historical Performance" / admin Tradebook+Ledger
+# surfaces to read that real data LIVE from prod's own table, rather than
+# duplicating or syncing it — the same "read the one real source of
+# truth" shape the `broker_accounts` shared-DB mechanism above already
+# uses, but for `broker_pnl_history` instead, and READ-ONLY (unlike
+# `shared_async_session`, which is read-write `rambo_admin` and must
+# NEVER be reused for this — see `PnlHistorySourceUnavailable` below).
+#
+# Network feasibility (confirmed via `ssh ramboq`, read-only checks, no
+# server config touched): `pg_hba.conf` already has
+#   host  all  all  127.0.0.1/32  scram-sha-256
+# — maximally permissive (any role, any database, loopback TCP). Dev's
+# own process already opens a cross-database connection to `ramboq` for
+# `shared_async_session` above, over this exact rule. No `pg_hba.conf`
+# or `postgresql.conf` edit, and no reload, is needed for a NEW role —
+# only `CREATE ROLE ... ; GRANT CONNECT ON DATABASE ramboq ...; GRANT
+# SELECT ON TABLE broker_pnl_history ...` on the server (see the ops
+# runbook entry / operator-facing report for the exact commands — this
+# repo never runs them itself).
+#
+# Three independent gates, ALL required, in `_pnl_history_cross_db_enabled()`:
+#   1. HARDCODED structural exclusion: `deploy_branch == "main"` (prod)
+#      returns False unconditionally, before any config/flag is even
+#      read. This is NOT delegated to `is_enabled()` — that helper's
+#      `cap_in_prod.<cap>` defaults to True-on-main when the key is
+#      absent, which is the wrong default for a mechanism this
+#      sensitive. A misconfigured `cap_in_prod` dict (or a future
+#      accidental copy-paste of a dev config block onto a prod server)
+#      can therefore never activate this on prod, because prod's
+#      branch check short-circuits before that dict is even consulted.
+#   2. Explicit dev opt-in: `cap_in_dev.pnl_history_read_from_prod: true`
+#      in backend_config.yaml — the SAME `cap_in_dev` dict `is_enabled()`
+#      reads, deliberately NOT routed through `is_enabled()` itself
+#      (which also checks a DB `notifications.*` override first — an
+#      unrelated mechanism that could misfire here). `cap_in_dev` is
+#      preserved by `deploy.sh`'s config-merge step across every deploy
+#      (see that script's own comment), so this survives a `git reset
+#      --hard` the same way `cap_in_prod`/`cap_in_dev` always have.
+#      Defaults OFF (absent key / False), matching `cap_in_dev`'s own
+#      "dev opt-in" convention everywhere else in this codebase.
+#   3. Read-only credentials present in `secrets.yaml`
+#      (`pnl_history_ro_db_user` / `pnl_history_ro_db_password`) AND that
+#      role is NOT the same as `db_user` — a pasted-in `rambo_admin`
+#      credential in the read-only slot would silently defeat the whole
+#      read-only guarantee, so it is refused outright (logged CRITICAL).
+#
+# Even with all three gates passed, `_pnl_ro_self_check()` empirically
+# verifies (via `has_table_privilege(...)`) that the configured role
+# genuinely cannot write to `broker_pnl_history`, once per process, on
+# first real use — never trusting configuration alone for a real-money
+# P&L table. Any failure — self-check, connection, schema drift (dev
+# code querying a column prod's schema doesn't have yet) — raises
+# `PnlHistorySourceUnavailable`; callers MUST map that to an explicit
+# "unavailable" response (HTTP 503), never a silent fall-back to dev's
+# own (empty) local table, which would read as a false "no history"
+# (this codebase's missing-vs-zero convention).
+# ---------------------------------------------------------------------------
+
+class PnlHistorySourceUnavailable(RuntimeError):
+    """Raised when the dev→prod read-only cross-database session for
+    `broker_pnl_history` cannot be used — any of: the self-check found
+    write privilege, a connection/auth failure, a timeout, or a schema
+    mismatch (dev-branch code selecting a column prod's DB doesn't have
+    yet — see the module-level comment above `shared_async_session`'s
+    dev-only sibling for the deploy-coupling this implies).
+
+    Callers (route handlers) MUST map this to an explicit "unavailable"
+    HTTP response (503) — never silently fall back to the local,
+    structurally-empty-on-dev table, and never return `0`/`[]` as if it
+    were a confirmed answer."""
+
+
+_PNL_CROSS_DB_ENABLED: "bool | None" = None
+_pnl_ro_engine = None
+_pnl_ro_sessionmaker = None
+_pnl_ro_self_check_done = False
+
+
+def _pnl_history_cross_db_enabled() -> bool:
+    """The three gates described above. Memoised after the first call —
+    `deploy_branch`/`cap_in_dev`/secrets are all static for the life of
+    a process (a deploy always restarts the process), so re-deriving
+    this on every call would be pure overhead, never a different answer
+    within one process lifetime."""
+    global _PNL_CROSS_DB_ENABLED
+    if _PNL_CROSS_DB_ENABLED is not None:
+        return _PNL_CROSS_DB_ENABLED
+
+    if config.get("deploy_branch") == "main":
+        _PNL_CROSS_DB_ENABLED = False
+        return False
+
+    caps = config.get("cap_in_dev") or {}
+    if not isinstance(caps, dict) or not caps.get("pnl_history_read_from_prod", False):
+        _PNL_CROSS_DB_ENABLED = False
+        return False
+
+    ro_user = secrets.get("pnl_history_ro_db_user")
+    ro_password = secrets.get("pnl_history_ro_db_password")
+    if not ro_user or not ro_password:
+        logger.warning(
+            "[PNL-HISTORY-RO] cap_in_dev.pnl_history_read_from_prod is set but "
+            "pnl_history_ro_db_user/pnl_history_ro_db_password are missing from "
+            "secrets.yaml -- falling back to the local database."
+        )
+        _PNL_CROSS_DB_ENABLED = False
+        return False
+
+    if ro_user == secrets.get("db_user", "rambo_admin"):
+        logger.critical(
+            "[PNL-HISTORY-RO] pnl_history_ro_db_user is the same role as db_user "
+            "-- refusing to activate the cross-database read path (this would "
+            "silently defeat the read-only guarantee)."
+        )
+        _PNL_CROSS_DB_ENABLED = False
+        return False
+
+    _PNL_CROSS_DB_ENABLED = True
+    return True
+
+
+def _build_pnl_history_ro_sessionmaker():
+    """Builds (once, lazily — never at import time, never on prod) the
+    engine/sessionmaker for the dev→prod read-only connection. Small
+    pool: this is a narrow admin-page reporting surface, not a hot
+    path. `connect_args` carries a short connect timeout + a 15s
+    statement timeout so a stuck prod-side connection degrades this one
+    dev feature quickly rather than hanging a request; `application_name`
+    makes the connection identifiable in `pg_stat_activity` on prod."""
+    global _pnl_ro_engine, _pnl_ro_sessionmaker
+    if _pnl_ro_sessionmaker is not None:
+        return _pnl_ro_sessionmaker
+
+    ro_user     = secrets.get("pnl_history_ro_db_user")
+    ro_password = secrets.get("pnl_history_ro_db_password")
+    host        = secrets.get("db_host", "localhost")
+    port        = secrets.get("db_port", 5432)
+    url = f"postgresql+asyncpg://{ro_user}:{ro_password}@{host}:{port}/ramboq"
+
+    logger.warning(
+        "[PNL-HISTORY-RO] activating cross-database READ-ONLY session to "
+        "prod `ramboq.broker_pnl_history` for this dev process."
+    )
+    _pnl_ro_engine = create_async_engine(
+        url,
+        echo=False,
+        pool_size=2,
+        max_overflow=2,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        connect_args={
+            "timeout": 5,
+            "command_timeout": 15,
+            "server_settings": {"application_name": "ramboq_dev_pnl_ro"},
+        },
+    )
+    _pnl_ro_sessionmaker = async_sessionmaker(
+        _pnl_ro_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    return _pnl_ro_sessionmaker
+
+
+async def _pnl_ro_self_check(factory) -> None:
+    """Empirical, not configuration-trusting: asks Postgres itself
+    whether the configured role can write to `broker_pnl_history`. Runs
+    once per process (gated by `_pnl_ro_self_check_done` in the caller)
+    on first real use, not at import/startup, since it needs a live
+    connection and an event loop."""
+    from sqlalchemy import text
+
+    async with factory() as session:
+        result = await session.execute(
+            text(
+                "SELECT has_table_privilege(current_user, "
+                "'public.broker_pnl_history', 'INSERT,UPDATE,DELETE,TRUNCATE')"
+            )
+        )
+        can_write = bool(result.scalar())
+    if can_write:
+        logger.critical(
+            "[PNL-HISTORY-RO] configured pnl_history_ro role CAN WRITE to "
+            "broker_pnl_history -- refusing to use it."
+        )
+        raise PnlHistorySourceUnavailable(
+            "configured pnl_history_ro role has write privilege on "
+            "broker_pnl_history -- refusing to use it for the cross-database "
+            "read path."
+        )
+
+
+async def resolve_pnl_history_session_factory():
+    """The ONE place that decides whether a `BrokerPnlHistory` reader
+    should use the dev→prod cross-database read-only factory. Returns
+    that factory when all three gates above pass (always False on
+    prod); otherwise returns `None`.
+
+    Deliberately returns `None`, NOT this module's own `async_session`,
+    when disabled. `pnl_history.py` and `routes/history.py` each import
+    `async_session` differently — `pnl_history.py` re-imports it fresh
+    INSIDE each function body (so it already sees a monkeypatched
+    `backend.api.database.async_session`), while `routes/history.py`
+    binds it ONCE at module import time into its own `history.py`
+    namespace (so tests monkeypatch `history.async_session` directly,
+    per that file's own `console_session_factory` fixture comment — "
+    patching the attribute on the original `backend.api.database`
+    module has no effect on the already-bound name in `history`'s
+    namespace"). If THIS function returned `database.async_session`
+    directly, it would silently read the WRONG (unpatched) reference
+    for any caller that relies on its own locally-bound name — exactly
+    the bug this `None` contract avoids. Each caller falls back to
+    its OWN appropriate local `async_session` reference.
+
+    Raises `PnlHistorySourceUnavailable` on a self-check failure,
+    connection error, or any other exception building/using the
+    cross-database path -- callers must map this to an explicit
+    "unavailable" response, never a silent empty-table fallback."""
+    global _pnl_ro_self_check_done
+
+    if not _pnl_history_cross_db_enabled():
+        return None
+
+    try:
+        factory = _build_pnl_history_ro_sessionmaker()
+        if not _pnl_ro_self_check_done:
+            await _pnl_ro_self_check(factory)
+            _pnl_ro_self_check_done = True
+        return factory
+    except PnlHistorySourceUnavailable:
+        raise
+    except Exception as e:
+        logger.error("[PNL-HISTORY-RO] cross-database session unavailable: %s", e)
+        raise PnlHistorySourceUnavailable(
+            f"prod broker_pnl_history source unavailable: {e}"
+        ) from e
+
+
 class Base(DeclarativeBase):
     pass
 
