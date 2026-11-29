@@ -190,6 +190,13 @@ def build_dedup_key(report_type: str, *, row: dict,
         return f"{row.get('symbol')}:{row.get('expiry')}:{pull_start}:{pull_end}"
     if report_type == "ledger":
         return f"{pull_start}:{pull_end}:{seq}"
+    if report_type == "pnl_summary":
+        # One row per (account, SEGMENT, pull range) — the unique index is
+        # (account, report_type, dedup_key) with no segment column, so
+        # `segment` must live INSIDE the key itself. Without it, an
+        # account's Equity and Derivatives summary rows for the same
+        # pull range would collide on this key and overwrite each other.
+        return f"{row.get('segment')}:{pull_start}:{pull_end}"
     raise ValueError(f"unknown report_type: {report_type!r}")
 
 
@@ -286,6 +293,119 @@ async def ingest_rows(session, masked_account: str, segment: str, report_type: s
     await session.execute(stmt)
     await session.commit()
     return len(payloads)
+
+
+# ---------------------------------------------------------------------------
+# P&L-statement Summary-block 'Charges' total — a GENUINELY SEPARATE
+# report_type ('pnl_summary'), never a `report_type='pnl'` row with a
+# sentinel symbol. A sentinel-symbol row would leak into every per-symbol
+# consumer of 'pnl' rows (`get_accumulated_pnl()`, `/realized-pnl`,
+# `/pnl-summary`, the daily_book reconcile, the duplicate/gap checker) —
+# a real, separate report_type keeps all of those byte-identical, since
+# none of them filter on anything but `report_type == "pnl"`.
+#
+# See `scripts/kite_console_pnl_sync.py:extract_pnl_summary_charges()`'s
+# own docstring for why this is sourced from the P&L statement's own
+# Summary block, never reconstructed from `report_type='ledger'` rows
+# (confirmed against real ledger data: charges are netted together with
+# the day's realized P&L inside "Net obligation"/"Net settlement" book-
+# voucher lines there, with no isolable per-trade charge debit to sum).
+# ---------------------------------------------------------------------------
+
+def build_pnl_summary_sync_row(masked_account: str, segment: str, charges: "float | None", *,
+                                pull_start: date, pull_end: date,
+                                broker: str = "kite") -> "dict | None":
+    """Builds one `broker_pnl_history` row payload carrying the P&L
+    statement's own Summary-block 'Charges' total for one
+    (account, segment, pull range) — Kite's own authoritative figure,
+    not a ledger-derived estimate (see this module's own section
+    docstring above).
+
+    A SEPARATE function from `build_sync_row()`, not a third branch
+    inside it — same precedent as `build_ledger_sync_row()`: this row
+    shares almost none of the per-symbol 'pnl' row's shape (no
+    symbol/exchange/expiry/trade_date at all), and is built from a bare
+    scalar the caller already extracted, not from a parsed CSV/XLSX
+    row dict.
+
+    `realized_pnl` DELIBERATELY holds the charges value here, not a
+    P&L figure — the same "column meaning is report_type-dependent"
+    convention `_fill_fields_for_row()` already uses for 'pnl' vs
+    'tradebook' rows. This lets `get_pnl_by_account_month()` reuse the
+    EXACT same `_pnl_ranked_latest_subquery()` + `func.sum(...
+    realized_pnl)` SQL shape for charges as it already uses for gross
+    P&L, rather than a second, JSON-extracting query. `raw_row` ALSO
+    carries `{"charges": charges}`, for audit/forward-compat, matching
+    `BrokerPnlHistory`'s own "raw_row never loses data" convention.
+
+    Returns `None` — never a row with a fabricated `0.0` — when
+    `charges` itself is `None` (the Summary block was absent/malformed
+    for this pull), mirroring `build_ledger_sync_row()`'s own
+    `None`-on-sentinel-row convention. The caller
+    (`ingest_pnl_summary_row()`) treats a `None` return as a no-op."""
+    if charges is None:
+        return None
+    dedup_key = build_dedup_key(
+        "pnl_summary", row={"segment": segment}, pull_start=pull_start, pull_end=pull_end,
+    )
+    return {
+        "broker": broker,
+        "account": masked_account,
+        "segment": segment,
+        "report_type": "pnl_summary",
+        "dedup_key": dedup_key,
+        "symbol": None,
+        "exchange": None,
+        "instrument_type": None,
+        "symbol_root": None,
+        "expiry": None,
+        "trade_date": None,
+        "trade_id": None,
+        "order_id": None,
+        "pull_range_start": pull_start,
+        "pull_range_end": pull_end,
+        "buy_qty": None, "sell_qty": None,
+        "buy_value": None, "sell_value": None,
+        "realized_pnl": float(charges),
+        "raw_row": {"charges": float(charges)},
+        "updated_at": datetime.now(timezone.utc),
+    }
+
+
+async def ingest_pnl_summary_row(session, masked_account: str, segment: str,
+                                  charges: "float | None", *,
+                                  pull_start: date, pull_end: date,
+                                  broker: str = "kite") -> int:
+    """Idempotent upsert of ONE `report_type='pnl_summary'` row — same
+    `ON CONFLICT (account, report_type, dedup_key) DO UPDATE` shape as
+    `ingest_rows()`, reused here rather than duplicated, since there is
+    only ever one row per call (no list to batch).
+
+    A no-op (returns 0, no DB write at all) when `charges` is `None` —
+    see `build_pnl_summary_sync_row()`'s own docstring. This is
+    deliberate: a failed/absent Summary-block extraction must never
+    write a `0.0`-charges row that would later be misread as "confirmed
+    zero charges this month" (missing-vs-zero convention)."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from backend.api.models import BrokerPnlHistory
+
+    payload = build_pnl_summary_sync_row(
+        masked_account, segment, charges,
+        pull_start=pull_start, pull_end=pull_end, broker=broker,
+    )
+    if payload is None:
+        return 0
+    stmt = pg_insert(BrokerPnlHistory).values([payload])
+    update_cols = {
+        c: getattr(stmt.excluded, c) for c in ("realized_pnl", "raw_row", "updated_at")
+    }
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["account", "report_type", "dedup_key"],
+        set_=update_cols,
+    )
+    await session.execute(stmt)
+    await session.commit()
+    return 1
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +641,7 @@ async def get_pnl_by_account_month(
     Returns:
         {
           "cells": {(account, month): pnl, ...},     # already filtered
+          "segment_cells": [{"account":, "month":, "segment":, "realized_pnl":}, ...],  # already filtered
           "available_accounts": [masked account codes, sorted],  # UNfiltered
           "available_months":   ['YYYY-MM', ...],                # UNfiltered, sorted
           "month_totals":   {month: pnl},             # sum across accounts, filtered set
@@ -539,11 +660,60 @@ async def get_pnl_by_account_month(
     `ledger` rows, since Dhan's REST API has no P&L-statement endpoint
     (see that script's own module docstring). A Dhan account therefore
     never appears in `available_accounts` here — expected, not a defect.
+
+    `segment_cells` (added 2026-11-28, operator-chosen "Option A" — a
+    segment breakdown rendered as COLUMNS, not a Segment picker that
+    narrows/replaces `cells`) — a flat list, one entry per (account,
+    segment, month) that has at least one real `report_type='pnl'` row.
+    Every real pnl row for every Kite account carries a non-null
+    `segment` value ('equity' | 'derivatives' | 'commodities' — see
+    this module's own `build_sync_row()`; confirmed via a live prod
+    query before this was added). For a given (account, month), the sum
+    of its `segment_cells` entries always equals `cells[(account,
+    month)]` — both are built from the SAME ranked/latest rows (see
+    `_pnl_ranked_latest_subquery()`'s own partition, which already
+    includes `segment`), just grouped differently; neither is
+    recomputed independently of the other. `accounts`/`months` narrow
+    `segment_cells` the same way they narrow `cells` — a combination
+    absent from `segment_cells` means "not yet synced for that
+    segment", never a fabricated `0.0`.
+    `charges_cells`/`net_cells`/`charges_month_totals`/`net_month_totals`/
+    `charges_account_totals`/`net_account_totals`/`grand_charges_total`/
+    `grand_net_total` (added 2026-11-28, for the "Historical
+    Performance" container's Gross/Charges/Net columns) — Gross is
+    unchanged (`cells`/`month_totals`/`account_totals`/`grand_total`
+    above). Charges is sourced from `report_type='pnl_summary'` rows —
+    the P&L statement's own Summary-block 'Charges' total, NOT a
+    `report_type='ledger'`-derived estimate (see
+    `build_pnl_summary_sync_row()`'s own module-section docstring for
+    why the ledger was investigated and rejected as a charges source).
+
+    `charges_cells` is a plain filtered dict, like `cells` — present
+    for a (account, month) whenever a synced `pnl_summary` row exists
+    for it, with NO requirement that a matching gross `cells` entry
+    also exists (API-complete; a charges-synced-but-gross-not-yet-
+    synced cell is a real, if currently rare, state).
+
+    `net_cells[(account, month)]` is `cells[key] - charges_cells[key]`,
+    computed ONLY when BOTH are present for that exact key — a month
+    with gross P&L but no synced charges shows Net as absent ('—' on
+    the frontend), never silently equal to Gross (that would imply
+    "confirmed zero charges", which is not known).
+
+    `charges_month_totals[month]` / `net_month_totals[month]` (and the
+    `_account_totals`/`grand_*_total` siblings) use an ALL-OR-NOTHING
+    rule, not a partial sum: a total is populated ONLY when EVERY
+    account contributing to that month's (or account's, or the whole
+    filtered set's) Gross total also has a Charges cell for it.
+    Otherwise the whole total is absent. This is deliberate — unlike
+    the funds/margin "include-not-exclude partial total" convention
+    elsewhere in this codebase, a Gross/Charges/Net ROW here is the
+    operator's own sanity check that Gross − Charges = Net; a partial
+    sum (summing Charges over only SOME of the accounts behind Gross)
+    would silently break that arithmetic identity on screen.
     """
     from sqlalchemy import select, func
     from backend.api.models import BrokerPnlHistory
-    from backend.api.database import async_session
-    from backend.shared.helpers.utils import mask_account
 
     T = BrokerPnlHistory
     filters = [T.report_type == "pnl"]
@@ -551,20 +721,98 @@ async def get_pnl_by_account_month(
         filters.append(T.broker == broker.strip().lower())
 
     latest_per_month = _pnl_ranked_latest_subquery(filters)
-    group_cols = (latest_per_month.c.account, latest_per_month.c.pull_range_start)
+    # Segment stays in the GROUP BY (never summed away here) — the
+    # per-segment breakdown below is built from THESE rows, not a
+    # second query, so it can never drift from the combined total.
+    group_cols = (
+        latest_per_month.c.account, latest_per_month.c.segment,
+        latest_per_month.c.pull_range_start,
+    )
     stmt = (
         select(*group_cols, func.sum(latest_per_month.c.realized_pnl).label("total_pnl"))
         .group_by(*group_cols)
     )
 
+    rows = await _pam_execute(stmt)
+    all_cells, all_cells_by_segment, available_accounts, available_months = \
+        _pam_aggregate_rows(rows)
+    account_candidates, month_candidates = _pam_build_candidates(accounts, months)
+    cells, month_totals, account_totals, grand_total = _pam_filter_combined(
+        all_cells, account_candidates, month_candidates,
+    )
+    segment_cells = _pam_filter_segment_cells(
+        all_cells_by_segment, account_candidates, month_candidates,
+    )
+
+    # Charges / Net (2026-11-28, "Historical Performance" Gross/Charges/
+    # Net columns) — a SIBLING query against the SAME shared
+    # `_pnl_ranked_latest_subquery()` dedup machinery, filtered to
+    # `report_type == "pnl_summary"` instead of `"pnl"`. See
+    # `build_pnl_summary_sync_row()`'s own docstring for why charges
+    # live in `realized_pnl` on that report_type (lets this reuse the
+    # exact same ranked/grouped/summed query shape as gross, never a
+    # second, differently-written aggregation).
+    charges_cells, charges_month_totals, charges_account_totals, \
+        net_cells, net_month_totals, net_account_totals, \
+        grand_charges_total, grand_net_total = await _pam_charges_and_net(
+            cells, month_totals, account_totals, grand_total,
+            account_candidates, month_candidates, broker=broker,
+        )
+
+    return {
+        "cells": cells,
+        "segment_cells": segment_cells,
+        "available_accounts": sorted(available_accounts),
+        "available_months": sorted(available_months),
+        "month_totals": month_totals,
+        "account_totals": account_totals,
+        "grand_total": grand_total,
+        # Gross is `cells`/`month_totals`/`account_totals`/`grand_total`
+        # above — unchanged, byte-identical name and meaning to every
+        # pre-2026-11-28 caller. Charges/Net are additive.
+        "charges_cells": charges_cells,
+        "net_cells": net_cells,
+        "charges_month_totals": charges_month_totals,
+        "net_month_totals": net_month_totals,
+        "charges_account_totals": charges_account_totals,
+        "net_account_totals": net_account_totals,
+        "grand_charges_total": grand_charges_total,
+        "grand_net_total": grand_net_total,
+    }
+
+
+async def _pam_execute(stmt) -> list:
+    """Runs `get_pnl_by_account_month()`'s own SELECT. Extracted purely
+    to keep that function's cyclomatic complexity under the project's
+    radon D-grade gate — no behaviour change."""
+    from backend.api.database import async_session
+
     async with async_session() as session:
         result = await session.execute(stmt)
-        rows = result.all()
+        return result.all()
 
+
+def _pam_aggregate_rows(rows: list) -> "tuple[dict, dict, set, set]":
+    """Builds the two combined/per-segment totals dicts from the raw
+    `(account, segment, pull_range_start, total_pnl)` rows — pure, no
+    DB access. Extracted from `get_pnl_by_account_month()` for the CC
+    gate; the aggregation logic itself (and its "all_cells"/
+    "all_cells_by_segment" docstring reasoning) is unchanged.
+
+    Returns `(all_cells, all_cells_by_segment, available_accounts,
+    available_months)`:
+      - `all_cells`: `(account, month) -> every segment combined`. The
+        pre-2026-11-28 shape, byte-identical — the default "Total" view
+        reads straight from it, never recomputed differently.
+      - `all_cells_by_segment`: `(account, segment, month) -> that one
+        segment's own total`. Built from the exact same rows, so it can
+        never disagree with `all_cells`' combined sum.
+    """
     all_cells: dict = {}
+    all_cells_by_segment: dict = {}
     available_accounts: set = set()
     available_months: set = set()
-    for acct, month_start, total in rows:
+    for acct, seg, month_start, total in rows:
         if month_start is None:
             # A pnl row with no pull_range_start can't be bucketed into a
             # real calendar month — skip rather than fabricate a bucket.
@@ -573,8 +821,23 @@ async def get_pnl_by_account_month(
         total_f = float(total) if total is not None else 0.0
         key = (acct, month_key)
         all_cells[key] = all_cells.get(key, 0.0) + total_f
+        if seg:
+            seg_key = (acct, seg.strip().lower(), month_key)
+            all_cells_by_segment[seg_key] = all_cells_by_segment.get(seg_key, 0.0) + total_f
         available_accounts.add(acct)
         available_months.add(month_key)
+    return all_cells, all_cells_by_segment, available_accounts, available_months
+
+
+def _pam_build_candidates(
+    accounts: "list[str] | None", months: "list[str] | None",
+) -> "tuple[set[str] | None, set[str] | None]":
+    """Builds the account/month filter-candidate sets `cells` and
+    `segment_cells` both narrow against. Pure, no DB access. Extracted
+    from `get_pnl_by_account_month()` for the CC gate — unchanged
+    double-mask-safe account matching (both the literal value and its
+    `mask_account()`-translated form)."""
+    from backend.shared.helpers.utils import mask_account
 
     account_candidates: "set[str] | None" = None
     if accounts:
@@ -592,6 +855,18 @@ async def get_pnl_by_account_month(
     if months:
         month_candidates = {m.strip() for m in months if m and m.strip()}
 
+    return account_candidates, month_candidates
+
+
+def _pam_filter_combined(
+    all_cells: dict,
+    account_candidates: "set[str] | None", month_candidates: "set[str] | None",
+) -> "tuple[dict, dict, dict, float]":
+    """Narrows the combined `all_cells` dict to the requested
+    accounts/months and derives `month_totals`/`account_totals`/
+    `grand_total` from the SAME filtered set — never independently
+    recomputed. Pure, no DB access. Extracted from
+    `get_pnl_by_account_month()` for the CC gate."""
     cells: dict = {}
     month_totals: dict = {}
     account_totals: dict = {}
@@ -605,12 +880,167 @@ async def get_pnl_by_account_month(
         month_totals[month_key] = month_totals.get(month_key, 0.0) + pnl
         account_totals[acct] = account_totals.get(acct, 0.0) + pnl
         grand_total += pnl
+    return cells, month_totals, account_totals, grand_total
 
-    return {
-        "cells": cells,
-        "available_accounts": sorted(available_accounts),
-        "available_months": sorted(available_months),
-        "month_totals": month_totals,
-        "account_totals": account_totals,
-        "grand_total": grand_total,
-    }
+
+def _pam_filter_segment_cells(
+    all_cells_by_segment: dict,
+    account_candidates: "set[str] | None", month_candidates: "set[str] | None",
+) -> list:
+    """Narrows the per-segment breakdown to the SAME accounts/months
+    filter `_pam_filter_combined()` applies to the combined total — a
+    segment cell for an account/month the operator has filtered out
+    must not leak through just because this is a separate dict. Pure,
+    no DB access. Extracted from `get_pnl_by_account_month()` for the
+    CC gate."""
+    segment_cells = []
+    for (acct, seg, month_key), pnl in all_cells_by_segment.items():
+        if account_candidates is not None and acct not in account_candidates:
+            continue
+        if month_candidates is not None and month_key not in month_candidates:
+            continue
+        segment_cells.append({
+            "account": acct, "month": month_key, "segment": seg, "realized_pnl": pnl,
+        })
+    return segment_cells
+
+
+async def _pam_fetch_charges_cells(
+    account_candidates: "set[str] | None", month_candidates: "set[str] | None",
+    broker: "str | None",
+) -> dict:
+    """Queries `report_type='pnl_summary'` rows via the SAME
+    `_pnl_ranked_latest_subquery()` dedup machinery
+    `get_pnl_by_account_month()`'s own gross-P&L query uses, sums across
+    segments per (account, month) via `_pam_aggregate_rows()` (reused,
+    not duplicated), then applies the SAME account/month candidate
+    filter `_pam_filter_combined()` applies to gross — via that exact
+    function, so "which (account, month) keys survive the filter" can
+    never silently diverge between gross and charges. Only this
+    function's own `cells` return value is used; the straight-summed
+    `month_totals`/`account_totals`/`grand_total` it also returns are
+    NOT reused here — `get_pnl_by_account_month()` needs the stricter
+    all-or-nothing rule (`_pam_charges_and_net()`), not a partial sum.
+
+    Extracted into its own `async` helper (rather than inlined into
+    `_pam_charges_and_net()`) purely to keep the CC gate clean — no
+    behaviour split."""
+    from sqlalchemy import select, func
+    from backend.api.models import BrokerPnlHistory
+
+    T = BrokerPnlHistory
+    filters = [T.report_type == "pnl_summary"]
+    if broker:
+        filters.append(T.broker == broker.strip().lower())
+
+    latest_charges = _pnl_ranked_latest_subquery(filters)
+    group_cols = (
+        latest_charges.c.account, latest_charges.c.segment,
+        latest_charges.c.pull_range_start,
+    )
+    stmt = (
+        select(*group_cols, func.sum(latest_charges.c.realized_pnl).label("total_pnl"))
+        .group_by(*group_cols)
+    )
+    rows = await _pam_execute(stmt)
+    all_charge_cells, _by_segment, _accts, _months = _pam_aggregate_rows(rows)
+    charges_cells, _mt, _at, _gt = _pam_filter_combined(
+        all_charge_cells, account_candidates, month_candidates,
+    )
+    return charges_cells
+
+
+def _pam_all_or_nothing_totals(
+    numerator_keys_by_group: "dict[str, set[str]]",
+    charge_keys_by_group: "dict[str, set[str]]",
+    charges_cells: dict, gross_totals: dict, *, key_order: "tuple[int, int]",
+) -> "tuple[dict, dict]":
+    """Shared all-or-nothing reducer for BOTH the month-level and
+    account-level Charges/Net totals — one copy of the rule, so the two
+    tiers can never silently apply it differently. Pure, no DB access.
+
+    `numerator_keys_by_group`: e.g. `{month: {accounts with gross for
+    that month}}` (or the account-keyed mirror). A group's total is
+    populated ONLY when its whole gross-contributor set is already a
+    subset of its charges-contributor set (`charge_keys_by_group`) —
+    see `get_pnl_by_account_month()`'s own docstring for why a partial
+    sum is refused here.
+
+    `key_order` is `(group_index, other_index)` into the `(account,
+    month)` cell-key tuple — `(1, 0)` for a month-keyed group (group is
+    the month, `other` is the account) or `(0, 1)` for an account-keyed
+    group — so this one function builds both tiers' totals dicts
+    without a second, hand-duplicated copy for the other axis."""
+    gi, oi = key_order
+    charges_totals: dict = {}
+    net_totals: dict = {}
+    for group, contributors in numerator_keys_by_group.items():
+        if not contributors:
+            continue
+        if not contributors <= charge_keys_by_group.get(group, set()):
+            continue
+        total_charges = 0.0
+        for other in contributors:
+            cell_key = (other, group) if gi == 1 else (group, other)
+            total_charges += charges_cells[cell_key]
+        charges_totals[group] = total_charges
+        net_totals[group] = gross_totals[group] - total_charges
+    return charges_totals, net_totals
+
+
+async def _pam_charges_and_net(
+    cells: dict, month_totals: dict, account_totals: dict, grand_total: float,
+    account_candidates: "set[str] | None", month_candidates: "set[str] | None", *,
+    broker: "str | None",
+) -> "tuple[dict, dict, dict, dict, dict, dict, float | None, float | None]":
+    """Builds every Charges/Net return value for
+    `get_pnl_by_account_month()` — extracted purely to keep that
+    function's own cyclomatic complexity under the CC gate; no
+    behaviour split from what its docstring describes.
+
+    Returns, in order: `charges_cells, charges_month_totals,
+    charges_account_totals, net_cells, net_month_totals,
+    net_account_totals, grand_charges_total, grand_net_total`."""
+    charges_cells = await _pam_fetch_charges_cells(account_candidates, month_candidates, broker)
+
+    net_cells: dict = {}
+    for key, gross in cells.items():
+        if key in charges_cells:
+            net_cells[key] = gross - charges_cells[key]
+
+    gross_accts_by_month: "dict[str, set]" = {}
+    charge_accts_by_month: "dict[str, set]" = {}
+    for (acct, month) in cells:
+        gross_accts_by_month.setdefault(month, set()).add(acct)
+    for (acct, month) in charges_cells:
+        charge_accts_by_month.setdefault(month, set()).add(acct)
+    charges_month_totals, net_month_totals = _pam_all_or_nothing_totals(
+        gross_accts_by_month, charge_accts_by_month, charges_cells, month_totals,
+        key_order=(1, 0),
+    )
+
+    gross_months_by_acct: "dict[str, set]" = {}
+    charge_months_by_acct: "dict[str, set]" = {}
+    for (acct, month) in cells:
+        gross_months_by_acct.setdefault(acct, set()).add(month)
+    for (acct, month) in charges_cells:
+        charge_months_by_acct.setdefault(acct, set()).add(month)
+    charges_account_totals, net_account_totals = _pam_all_or_nothing_totals(
+        gross_months_by_acct, charge_months_by_acct, charges_cells, account_totals,
+        key_order=(0, 1),
+    )
+
+    gross_keys = set(cells.keys())
+    charge_keys = set(charges_cells.keys())
+    if gross_keys and gross_keys <= charge_keys:
+        grand_charges_total = sum(charges_cells[k] for k in gross_keys)
+        grand_net_total = grand_total - grand_charges_total
+    else:
+        grand_charges_total = None
+        grand_net_total = None
+
+    return (
+        charges_cells, charges_month_totals, charges_account_totals,
+        net_cells, net_month_totals, net_account_totals,
+        grand_charges_total, grand_net_total,
+    )

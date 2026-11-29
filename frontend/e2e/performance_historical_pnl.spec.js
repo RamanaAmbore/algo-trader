@@ -28,6 +28,25 @@
  * `middle` zone (next to the title), matching the derivatives Legs/
  * Paired/Exp Close view-picker's header placement convention.
  *
+ * Same day, same container — a further round, additive to the ag-Grid
+ * conversion above: segment breakdown ("Option A", after a Segment-
+ * picker draft was reversed) — each account becomes a column GROUP
+ * with Comm/Deriv/Eq/Total children; Month Total gets the same group
+ * shape. Net Total (Gross − Charges), Cum. Gross and Cum. Net render
+ * as flat columns after Month Total.
+ *
+ * ag-Grid DOM note (load-bearing for every cell-lookup selector below):
+ * once Month is `pinned: 'left'`, ag-Grid renders each LOGICAL row as
+ * 2+ separate `.ag-row` DOM elements sharing one `row-id` — one in the
+ * pinned-left container (only the Month cell), one in the scrollable
+ * center container (every other cell). `grid.locator('.ag-row',
+ * {hasText: ...}).locator('[col-id=...]')` silently finds nothing
+ * whenever `.first()`/`hasText` happens to resolve to the pinned-left
+ * fragment — confirmed live while writing this spec. The `histCell()`
+ * helper below uses the compound `[row-id="..."] [col-id="..."]`
+ * selector instead, which matches the one fragment that actually has
+ * that column regardless of which section it's in.
+ *
  * Auth / RBAC note: the container is gated on hasCap('view_audit', ...).
  * `userRole`/`userCaps` are populated ONLY by bootstrapRBAC(), which is
  * called exclusively from the (algo) layout's onMount — the public
@@ -74,12 +93,24 @@ const BASE = process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:5174';
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
 // Z2#### deliberately has NO cell for 2026-11 — an absent (account,
-// month) pair, which must render '—', never '0' or blank.
+// month) pair, which must render '—', never '0' or blank. Z1####'s
+// 2026-10 cell is split across two segments (commodities + derivatives)
+// that sum to its combined `cells` value (50000); Z2####'s single
+// segment cell (equity) covers its WHOLE combined value (9000). Net is
+// confirmed for October only — November has no `net_month_totals` entry
+// (charges not yet synced), so Net Total/Cum. Net must show '—'/freeze
+// for it.
 const FIXTURE_ALL = {
   cells: [
     { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
     { account: 'Z1####', month: '2026-11', realized_pnl: -11000 },
     { account: 'Z2####', month: '2026-10', realized_pnl: 9000 },
+  ],
+  segment_cells: [
+    { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 30000 },
+    { account: 'Z1####', month: '2026-10', segment: 'derivatives', realized_pnl: 20000 },
+    { account: 'Z1####', month: '2026-11', segment: 'equity', realized_pnl: -11000 },
+    { account: 'Z2####', month: '2026-10', segment: 'equity', realized_pnl: 9000 },
   ],
   accounts: ['Z1####', 'Z2####'],
   months: ['2026-10', '2026-11'],
@@ -88,6 +119,9 @@ const FIXTURE_ALL = {
   month_totals: { '2026-10': 59000, '2026-11': -11000 },
   account_totals: { 'Z1####': 39000, 'Z2####': 9000 },
   grand_total: 48000,
+  net_month_totals: { '2026-10': 58500 },
+  net_account_totals: { 'Z1####': 49500, 'Z2####': 9000 },
+  grand_net_total: null,
 };
 
 // Returned when the request carries accounts=Z1#### — narrower cells/
@@ -98,6 +132,11 @@ const FIXTURE_FILTERED_Z1 = {
     { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
     { account: 'Z1####', month: '2026-11', realized_pnl: -11000 },
   ],
+  segment_cells: [
+    { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 30000 },
+    { account: 'Z1####', month: '2026-10', segment: 'derivatives', realized_pnl: 20000 },
+    { account: 'Z1####', month: '2026-11', segment: 'equity', realized_pnl: -11000 },
+  ],
   accounts: ['Z1####'],
   months: ['2026-10', '2026-11'],
   available_accounts: ['Z1####', 'Z2####'],
@@ -105,6 +144,9 @@ const FIXTURE_FILTERED_Z1 = {
   month_totals: { '2026-10': 50000, '2026-11': -11000 },
   account_totals: { 'Z1####': 39000 },
   grand_total: 39000,
+  net_month_totals: { '2026-10': 49500 },
+  net_account_totals: { 'Z1####': 38500 },
+  grand_net_total: 38500,
 };
 
 const WHOAMI_ADMIN = {
@@ -187,6 +229,14 @@ function referenceBreakdownGrid(page) {
   return page.locator('[data-testid="positions-breakdown-grid"]');
 }
 
+/** One specific cell, by its logical row id (the Month label, or
+ *  'Account Total'/'Grand Total') and its column id. See the DOM note
+ *  at the top of this file for why a compound `[row-id] [col-id]`
+ *  selector is required instead of chaining through a `.ag-row` locator. */
+function histCell(page, rowId, colId) {
+  return histGrid(page).locator(`[row-id="${rowId}"] [col-id="${colId}"]`);
+}
+
 test.describe('PerformancePage — Historical Performance container', () => {
 
   test.beforeEach(async ({ page }) => {
@@ -211,23 +261,82 @@ test.describe('PerformancePage — Historical Performance container', () => {
     // there is exactly one account picker on the page (the shared one).
     await expect(page.getByLabel('Filter by account')).toHaveCount(0);
     await expect(page.getByLabel('Filter by broker account')).toHaveCount(1);
+    // No Segment picker either — the segment breakdown renders as grid
+    // COLUMNS (Option A), not a header dropdown (a Segment-picker draft
+    // was built and reversed before shipping).
+    await expect(page.getByLabel('Filter by segment')).toHaveCount(0);
   });
 
-  test('grid header shows Month, the mocked accounts, and Month Total', async ({ page }) => {
+  test('grid header shows Month (pinned), each account as a Comm/Deriv/Eq/Total group, Month Total, Net Total, Cum. Gross, Cum. Net', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
     const grid = histGrid(page);
     await expect(grid).toBeVisible({ timeout: 10_000 });
 
-    // ag-Grid positions header cells with absolute `left:` offsets, not
-    // DOM source order (confirmed: DOM insertion order can legitimately
-    // differ from visual left-to-right order once a later
-    // `setGridOption('columnDefs', …)` call rebuilds a column) — so
-    // locate each header by its own `col-id`, never `.nth()`.
-    await expect(grid.locator('.ag-header-cell')).toHaveCount(4); // Month, Z1####, Z2####, Month Total
+    // 1 (month) + 2 accounts × 4 children + Month Total's 4 children +
+    // netTotal + cumGross + cumNet = 1 + 8 + 4 + 3 = 16 leaf columns.
+    await expect(grid.locator('.ag-header-cell')).toHaveCount(16);
+
     await expect(grid.locator('.ag-header-cell[col-id="month"]')).toContainText('Month');
-    await expect(grid.locator('.ag-header-cell[col-id="Z1####"]')).toContainText('Z1####');
-    await expect(grid.locator('.ag-header-cell[col-id="Z2####"]')).toContainText('Z2####');
-    await expect(grid.locator('.ag-header-cell[col-id="monthTotal"]')).toContainText('Month Total');
+    // Group headers — one per account, plus "Month Total".
+    const groupHeaderTexts = await grid.locator('.ag-header-group-cell').allTextContents();
+    expect(groupHeaderTexts.map((t) => t.trim())).toEqual(
+      expect.arrayContaining(['Z1####', 'Z2####', 'Month Total']),
+    );
+    // Each account's 4 children.
+    for (const acct of ['Z1####', 'Z2####']) {
+      await expect(grid.locator(`.ag-header-cell[col-id="${acct}::commodities"]`)).toContainText('Comm');
+      await expect(grid.locator(`.ag-header-cell[col-id="${acct}::derivatives"]`)).toContainText('Deriv');
+      await expect(grid.locator(`.ag-header-cell[col-id="${acct}::equity"]`)).toContainText('Eq');
+      await expect(grid.locator(`.ag-header-cell[col-id="${acct}"]`)).toContainText('Total');
+    }
+    // Month Total's own 4 children, same shape.
+    await expect(grid.locator('.ag-header-cell[col-id="monthTotal::commodities"]')).toContainText('Comm');
+    await expect(grid.locator('.ag-header-cell[col-id="monthTotal"]')).toContainText('Total');
+    // Flat trailing columns.
+    await expect(grid.locator('.ag-header-cell[col-id="netTotal"]')).toContainText('Net Total');
+    await expect(grid.locator('.ag-header-cell[col-id="cumGross"]')).toContainText('Cum. Gross');
+    await expect(grid.locator('.ag-header-cell[col-id="cumNet"]')).toContainText('Cum. Net');
+    // Charges is deliberately never its own column (operator decision).
+    await expect(grid.locator('.ag-header-cell', { hasText: 'Charges' })).toHaveCount(0);
+
+    // Month is natively pinned left — not the hand-rolled grid-pin
+    // primitives (those are for non-ag-Grid tables elsewhere in the app).
+    // ag-Grid renders a SEPARATE pinned-left container for the main body
+    // and for the floating-bottom (pinned TOTAL rows) section, so this
+    // is >= 1, not an exact 1 — it's the PRESENCE of a pinned-left Month
+    // cell that matters, not a specific count.
+    const pinnedLeftMonthCells = grid.locator('.ag-pinned-left-cols-container [col-id="month"]');
+    expect(await pinnedLeftMonthCells.count()).toBeGreaterThanOrEqual(1);
+  });
+
+  test('account group "Total" child reads the backend\'s combined cell — never re-summed from its own Comm/Deriv/Eq children', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
+
+    // Z1####'s Oct 2026 combined cell is 50000 (commodities 30000 +
+    // derivatives 20000) — the Total child must show the COMBINED
+    // value, not a value this spec computed by summing the two
+    // segment cells itself.
+    await expect(histCell(page, 'Oct 2026', 'Z1####')).toHaveText('50K');
+    await expect(histCell(page, 'Oct 2026', 'Z1####::commodities')).toHaveText('30K');
+    await expect(histCell(page, 'Oct 2026', 'Z1####::derivatives')).toHaveText('20K');
+    // Z1#### has no equity segment this month → absent, not 0.
+    await expect(histCell(page, 'Oct 2026', 'Z1####::equity')).toHaveText('—');
+  });
+
+  test('Month Total group sums that segment ACROSS accounts for the month', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
+
+    // commodities: Z1#### 30000 only (Z2#### has none this month) = 30000.
+    await expect(histCell(page, 'Oct 2026', 'monthTotal::commodities')).toHaveText('30K');
+    // equity: Z1#### none + Z2#### 9000 = 9000 — a partial sum, not null
+    // and not fabricated by excluding Z1####'s absence.
+    await expect(histCell(page, 'Oct 2026', 'monthTotal::equity')).toHaveText('9K');
+    // derivatives: Z1#### 20000 only = 20000.
+    await expect(histCell(page, 'Oct 2026', 'monthTotal::derivatives')).toHaveText('20K');
+    // The group's own Total child is the pre-existing combined monthTotal.
+    await expect(histCell(page, 'Oct 2026', 'monthTotal')).toHaveText('59K');
   });
 
   test('Account Total and Grand Total rows render the fixture totals, pinned and uppercase', async ({ page }) => {
@@ -235,53 +344,48 @@ test.describe('PerformancePage — Historical Performance container', () => {
     const grid = histGrid(page);
     await expect(grid).toBeVisible({ timeout: 10_000 });
 
-    const acctTotalRow = grid.locator('.ag-row', { hasText: 'Account Total' });
-    await expect(acctTotalRow).toBeVisible();
-    await expect(acctTotalRow).toHaveClass(/totals-row/);
     // Z1#### account_total = 39000 → $lib/data/algoGridUtils.js's
     // agAggFmt → aggCompact renders the K-suffix form "39K".
-    await expect(acctTotalRow).toContainText('39K');
+    await expect(histCell(page, 'Account Total', 'Z1####')).toHaveText('39K');
+    await expect(histCell(page, 'Grand Total', 'monthTotal')).toHaveText('48K');
+
     // Pinned-bottom rows are not subject to the Search box's
     // quickFilterText — same "always visible" contract the old
-    // hand-rolled table had.
-    await expect(acctTotalRow).toHaveClass(/ag-row-pinned/);
-
-    const grandRow = grid.locator('.ag-row', { hasText: 'Grand Total' });
-    await expect(grandRow).toBeVisible();
-    await expect(grandRow).toHaveClass(/totals-row/);
-    await expect(grandRow).toContainText('48K');
-    await expect(grandRow).toHaveClass(/ag-row-pinned/);
+    // hand-rolled table had. ag-Grid renders a pinned row twice (once
+    // per section, see the DOM note at the top of this file) — both
+    // fragments carry the shared row-level classes identically.
+    const acctTotalFragments = grid.locator('[row-id="Account Total"]');
+    await expect(acctTotalFragments.first()).toHaveClass(/totals-row/);
+    await expect(acctTotalFragments.first()).toHaveClass(/ag-row-pinned/);
 
     // Uppercase comes from the shared `.ag-row.totals-row` CSS
     // (text-transform), not from the label text itself — confirm the
     // computed style, since Playwright's own text matchers read the
     // raw (un-transformed) DOM text node.
-    await expect(acctTotalRow).toHaveCSS('text-transform', 'uppercase');
-    await expect(acctTotalRow).toHaveCSS('font-weight', '700');
+    await expect(acctTotalFragments.first()).toHaveCSS('text-transform', 'uppercase');
+    await expect(acctTotalFragments.first()).toHaveCSS('font-weight', '700');
   });
 
   test('an absent (account, month) cell renders "—", never "0" or blank', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
-    const grid = histGrid(page);
-    await expect(grid).toBeVisible({ timeout: 10_000 });
+    await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
 
     // Z2#### has no cell for 2026-11 in FIXTURE_ALL.
-    const novRow = grid.locator('.ag-row', { hasText: 'Nov 2026' });
-    await expect(novRow).toBeVisible();
-    const z2Cell = novRow.locator('[col-id="Z2####"]');
-    await expect(z2Cell).toHaveText('—');
-
+    await expect(histCell(page, 'Nov 2026', 'Z2####')).toHaveText('—');
     // Sanity: Z1#### (a genuinely present, negative value) in the SAME
     // row is NOT '—'.
-    const z1Cell = novRow.locator('[col-id="Z1####"]');
-    await expect(z1Cell).not.toHaveText('—');
+    await expect(histCell(page, 'Nov 2026', 'Z1####')).not.toHaveText('—');
   });
 
-  test('a genuine realized_pnl of 0.0 renders "0.00", never "—"', async ({ page }) => {
+  test('a genuine realized_pnl of 0.0 renders "0.00", never "—" — combined AND per-segment', async ({ page }) => {
     const FIXTURE_WITH_ZERO = {
       cells: [
         { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
         { account: 'Z2####', month: '2026-10', realized_pnl: 0 }, // genuine flat/break-even month
+      ],
+      segment_cells: [
+        { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 50000 },
+        { account: 'Z2####', month: '2026-10', segment: 'equity', realized_pnl: 0 },
       ],
       accounts: ['Z1####', 'Z2####'],
       months: ['2026-10'],
@@ -290,29 +394,28 @@ test.describe('PerformancePage — Historical Performance container', () => {
       month_totals: { '2026-10': 50000 },
       account_totals: { 'Z1####': 50000, 'Z2####': 0 },
       grand_total: 50000,
+      net_month_totals: {}, net_account_totals: {}, grand_net_total: null,
     };
     await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(FIXTURE_WITH_ZERO) });
     });
 
     await navigateToPerformanceViaShortcut(page);
-    const grid = histGrid(page);
-    await expect(grid).toBeVisible({ timeout: 10_000 });
+    await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
 
-    const octRow = grid.locator('.ag-row', { hasText: 'Oct 2026' });
-    const z2Cell = octRow.locator('[col-id="Z2####"]');
     // agAggFmt → aggCompact → $lib/format.js's _decFmt for |v| < 1000 —
     // "0.00", 2 decimal places, the SAME convention every other
     // agAggFmt-formatted cell in the app renders a real zero with.
-    await expect(z2Cell).toHaveText('0.00');
-    await expect(z2Cell).not.toHaveText('—');
+    await expect(histCell(page, 'Oct 2026', 'Z2####')).toHaveText('0.00');
+    await expect(histCell(page, 'Oct 2026', 'Z2####')).not.toHaveText('—');
+    await expect(histCell(page, 'Oct 2026', 'Z2####::equity')).toHaveText('0.00');
   });
 
   test('picking an account in the SHARED page-level picker sends accounts= and narrows the grid', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
     const grid = histGrid(page);
     await expect(grid).toBeVisible({ timeout: 10_000 });
-    await expect(grid.locator('.ag-header-cell')).toHaveCount(4);
+    await expect(grid.locator('.ag-header-cell')).toHaveCount(16);
 
     let requestedAccounts = null;
     page.on('request', (req) => {
@@ -329,8 +432,10 @@ test.describe('PerformancePage — Historical Performance container', () => {
     // Close the dropdown panel so it doesn't obscure the grid.
     await page.keyboard.press('Escape');
 
-    // The narrowed response (FIXTURE_FILTERED_Z1) has only 1 account column.
-    await expect(grid.locator('.ag-header-cell')).toHaveCount(3, { timeout: 8000 }); // Month, Z1####, Month Total
+    // FIXTURE_FILTERED_Z1 has only 1 account group (4 children) instead
+    // of 2 — 1 (month) + 1×4 + 4 (Month Total) + 3 (netTotal/cumGross/
+    // cumNet) = 12.
+    await expect(grid.locator('.ag-header-cell')).toHaveCount(12, { timeout: 8000 });
     expect(requestedAccounts).toBe('Z1####');
   });
 
@@ -383,23 +488,20 @@ test.describe('PerformancePage — Historical Performance container', () => {
 
   test('Month column is left-aligned; account/total columns are right-aligned, matching this grid\'s own numeric convention', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
-    const grid = histGrid(page);
-    await expect(grid).toBeVisible({ timeout: 10_000 });
+    await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
 
     // No `type:'numericColumn'`/cellClass on the Month column — it falls
     // through to ag-Grid's own default (no text-align override), which
     // Chrome resolves to the logical default 'start' (== left for this
     // LTR app), rather than the literal 'left' keyword — same default
     // every other non-numeric identity column in the app renders with.
-    const monthCell = grid.locator('.ag-row').first().locator('[col-id="month"]');
-    await expect(monthCell).toHaveCSS('text-align', 'start');
+    await expect(histCell(page, 'Oct 2026', 'month')).toHaveCSS('text-align', 'start');
 
     // Account/Month Total columns carry `type:'numericColumn'`, which
     // ag-Grid's built-in `.ag-right-aligned-cell` class renders with an
     // explicit `text-align: right !important` (app.css) — the SAME
     // class every numeric column in the Breakdown grids uses.
-    const acctCell = grid.locator('.ag-row').first().locator('[col-id="Z1####"]');
-    await expect(acctCell).toHaveCSS('text-align', 'right');
+    await expect(histCell(page, 'Oct 2026', 'Z1####')).toHaveCSS('text-align', 'right');
   });
 
   test('375px viewport: the page does not overflow horizontally', async ({ page }) => {
@@ -499,4 +601,123 @@ test.describe('PerformancePage — Historical Performance container', () => {
     expect(pnlHits).toBe(hitsWhileSignedIn); // no fetch fired post-logout
   });
 
+});
+
+// ── Gross/Net Historical Performance columns (2026-11-28) ───────────────────
+//
+// A SEPARATE describe block with its OWN fixture, focused specifically on
+// Net Total / Cum. Gross / Cum. Net — the tests ABOVE this block (same
+// file) cover the segment-breakdown column groups (Comm/Deriv/Eq/Total
+// per account, "Option A") using FIXTURE_ALL/FIXTURE_FILTERED_Z1, which
+// now also carry `segment_cells`/`net_month_totals`/etc. so both halves
+// of this file stay consistent with the same grouped-column grid shape.
+const FIXTURE_GROSS_NET = {
+  cells: [
+    { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
+    { account: 'Z1####', month: '2026-11', realized_pnl: -11000 },
+  ],
+  segment_cells: [
+    { account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 50000 },
+    { account: 'Z1####', month: '2026-11', segment: 'derivatives', realized_pnl: -11000 },
+  ],
+  accounts: ['Z1####'],
+  months: ['2026-10', '2026-11'],
+  available_accounts: ['Z1####'],
+  available_months: ['2026-10', '2026-11'],
+  month_totals: { '2026-10': 50000, '2026-11': -11000 },
+  account_totals: { 'Z1####': 39000 },
+  grand_total: 39000,
+  // 2026-11 deliberately has NO net_month_totals entry — charges not
+  // yet synced for that month — so Net Total and Cum. Net must show
+  // '—' for it, and the running Cum. Net must FREEZE at October's
+  // value rather than reset or silently fall back to Gross.
+  net_month_totals: { '2026-10': 48500 },
+  net_account_totals: {},
+  grand_net_total: null,
+};
+
+test.describe('PerformancePage — Historical Performance Gross/Net/Cumulative columns', () => {
+  test.beforeEach(async ({ page }) => {
+    await mockEverything(page);
+    await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(FIXTURE_GROSS_NET) });
+    });
+    await loginAsAdmin(page);
+  });
+
+  test('Net Total / Cum. Gross / Cum. Net leaf columns render in the header', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+
+    await expect(grid.locator('.ag-header-cell[col-id="netTotal"]')).toContainText('Net Total');
+    await expect(grid.locator('.ag-header-cell[col-id="cumGross"]')).toContainText('Cum. Gross');
+    await expect(grid.locator('.ag-header-cell[col-id="cumNet"]')).toContainText('Cum. Net');
+    // Charges is deliberately never its own column (operator decision).
+    await expect(grid.locator('.ag-header-cell', { hasText: 'Charges' })).toHaveCount(0);
+  });
+
+  test('October (full data) shows a real Net Total; November (unconfirmed charges) shows "—"', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+
+    // Row scoping via `[row-id=...]`, NOT `{ hasText: ... }` — ag-Grid's
+    // own DOM structure splits each logical row into TWO `.ag-row`
+    // elements (a pinned-left container holding only the Month cell,
+    // and a separate center-columns container holding every other
+    // cell), both sharing the SAME `row-id` (this grid's `getRowId`
+    // returns the already-formatted month label). `{ hasText: 'Oct
+    // 2026' }` matches ONLY the pinned-left half (the center row's own
+    // text is just its cell values, with no month label in it at all),
+    // so a `.locator('[col-id=...]')` chained off that half can never
+    // find a non-pinned column — confirmed empirically against a real
+    // failure before this fix.
+    const octRow = grid.locator('.ag-row[row-id="Oct 2026"]');
+    await expect(octRow.locator('[col-id="netTotal"]')).not.toHaveText('—');
+
+    const novRow = grid.locator('.ag-row[row-id="Nov 2026"]');
+    await expect(novRow.locator('[col-id="netTotal"]')).toHaveText('—');
+    // Sanity: November's Gross (Month Total) IS confirmed — only Net is
+    // unconfirmed for that month, so the two must not read the same.
+    await expect(novRow.locator('[col-id="monthTotal"]')).not.toHaveText('—');
+  });
+
+  test('Cum. Gross accumulates every month; Cum. Net freezes at the last confirmed value', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+
+    const octRow = grid.locator('.ag-row[row-id="Oct 2026"]');
+    const novRow = grid.locator('.ag-row[row-id="Nov 2026"]');
+
+    // Cum. Gross: Oct 50000 -> Nov 50000-11000=39000 (both months confirmed).
+    await expect(octRow.locator('[col-id="cumGross"]')).not.toHaveText('—');
+    await expect(novRow.locator('[col-id="cumGross"]')).not.toHaveText('—');
+
+    // Cum. Net: Oct 48500 confirmed; Nov has no net_month_totals entry,
+    // so Cum. Net freezes at October's own 48500 rather than resetting
+    // to '—' or silently adopting November's Gross figure.
+    const octCumNetText = await octRow.locator('[col-id="cumNet"]').innerText();
+    const novCumNetText = await novRow.locator('[col-id="cumNet"]').innerText();
+    expect(octCumNetText).not.toBe('—');
+    expect(novCumNetText).toBe(octCumNetText);
+  });
+
+  test('pinned Account Total / Grand Total rows leave Cum. Gross and Cum. Net blank', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+
+    const acctTotalRow = grid.locator('.ag-row[row-id="Account Total"]');
+    await expect(acctTotalRow.locator('[col-id="cumGross"]')).toHaveText('—');
+    await expect(acctTotalRow.locator('[col-id="cumNet"]')).toHaveText('—');
+
+    const grandRow = grid.locator('.ag-row[row-id="Grand Total"]');
+    await expect(grandRow.locator('[col-id="cumGross"]')).toHaveText('—');
+    await expect(grandRow.locator('[col-id="cumNet"]')).toHaveText('—');
+    // Grand Total's own Net Total is also unconfirmed in this fixture
+    // (grand_net_total: null, since November's charges never synced).
+    await expect(grandRow.locator('[col-id="netTotal"]')).toHaveText('—');
+  });
 });

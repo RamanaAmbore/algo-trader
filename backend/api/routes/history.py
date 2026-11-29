@@ -289,6 +289,22 @@ class _PnlByAccountMonthCell(msgspec.Struct):
     realized_pnl: float
 
 
+class _PnlBySegmentCell(msgspec.Struct):
+    """One (account, segment, month) data point — the segment breakdown
+    behind the Historical Performance grid's per-account Commodities/
+    Derivatives/Equity columns (2026-11-28, operator-chosen "Option A").
+    For a given (account, month), summing every `_PnlBySegmentCell`
+    sharing it always equals that same (account, month)'s
+    `_PnlByAccountMonthCell.realized_pnl` — both come from the SAME
+    ranked/latest rows in `get_pnl_by_account_month()`, never computed
+    independently. A (account, segment, month) combination absent here
+    means "not yet synced for that segment", never a fabricated 0."""
+    account:      str      # masked form, e.g. 'Z1####'
+    month:        str      # 'YYYY-MM'
+    segment:      str      # 'equity' | 'derivatives' | 'commodities'
+    realized_pnl: float
+
+
 class PnlByAccountMonthResponse(msgspec.Struct):
     """Account × month pivot for the Performance page's "Historical
     Performance" container. `accounts`/`months` are the column/row
@@ -297,8 +313,11 @@ class PnlByAccountMonthResponse(msgspec.Struct):
     `available_accounts`/`available_months` are the FULL, unfiltered
     set — this is what the Account/Month multiselects populate their own
     option lists from, so narrowing the filter never also narrows what
-    the operator can pick next."""
+    the operator can pick next. `segment_cells` is the per-segment
+    breakdown behind each account's Commodities/Derivatives/Equity
+    columns — see `_PnlBySegmentCell`'s own docstring."""
     cells:              list[_PnlByAccountMonthCell]
+    segment_cells:      list[_PnlBySegmentCell]
     accounts:           list[str]            # filtered column set, sorted
     months:             list[str]             # filtered row set, sorted ascending ('YYYY-MM')
     available_accounts: list[str]            # full set, sorted
@@ -306,6 +325,27 @@ class PnlByAccountMonthResponse(msgspec.Struct):
     month_totals:       dict[str, float]     # keyed by month, filtered set
     account_totals:     dict[str, float]     # keyed by account, filtered set
     grand_total:        float
+    # Gross/Charges/Net (2026-11-28) — `month_totals`/`account_totals`/
+    # `grand_total` above are GROSS (unchanged name/meaning — every
+    # pre-2026-11-28 caller is unaffected). Charges is sourced from the
+    # P&L statement's own Summary-block 'Charges' total (see
+    # `backend.api.algo.pnl_history.build_pnl_summary_sync_row()`'s own
+    # module-section docstring for why this is NOT a ledger-derived
+    # estimate), Net is Gross minus Charges. All three are Optional and
+    # use the SAME all-or-nothing rule
+    # `backend.api.algo.pnl_history.get_pnl_by_account_month()`'s own
+    # docstring describes: a total is `None` — never a partial sum —
+    # whenever any account contributing to that Gross total lacks a
+    # synced Charges figure for it. The frontend Historical Performance
+    # grid currently renders Gross/Net/their cumulative totals only
+    # (operator decision, 2026-11-28) — `charges_*` are still exposed
+    # here for API completeness and are not currently rendered.
+    charges_month_totals:   dict[str, float]           # keyed by month, filtered set
+    net_month_totals:       dict[str, float]           # keyed by month, filtered set
+    charges_account_totals: dict[str, float]           # keyed by account, filtered set
+    net_account_totals:     dict[str, float]           # keyed by account, filtered set
+    grand_charges_total:    Optional[float] = None
+    grand_net_total:        Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
@@ -1381,6 +1421,18 @@ class HistoryController(Controller):
         is tradebook/ledger only — see
         `backend.api.algo.pnl_history`'s own module docstring), so a
         Dhan account never appears here; that's expected, not a defect.
+
+        `segment_cells` (2026-11-28, operator-chosen "Option A" — the
+        segment breakdown renders as COLUMNS in the grid, not a picker
+        that narrows/replaces `cells`) — see `_PnlBySegmentCell`'s own
+        docstring. Narrowed by the SAME `accounts`/`months` filters as
+        `cells`.
+
+        `charges_month_totals`/`net_month_totals`/`charges_account_totals`/
+        `net_account_totals`/`grand_charges_total`/`grand_net_total`
+        (2026-11-28, Gross/Net Historical Performance columns) — see
+        `PnlByAccountMonthResponse`'s own docstring for the sourcing and
+        all-or-nothing aggregation rule.
         """
         from backend.api.algo.pnl_history import get_pnl_by_account_month
 
@@ -1393,10 +1445,22 @@ class HistoryController(Controller):
             _PnlByAccountMonthCell(account=a, month=m, realized_pnl=float(p))
             for (a, m), p in result["cells"].items()
         ]
+        segment_cells = [
+            _PnlBySegmentCell(
+                account=c["account"], month=c["month"], segment=c["segment"],
+                realized_pnl=float(c["realized_pnl"]),
+            )
+            for c in result["segment_cells"]
+        ]
         filtered_accounts = sorted({a for (a, _m) in result["cells"].keys()})
         filtered_months = sorted({m for (_a, m) in result["cells"].keys()})
+        # `.get(..., {})` / `.get(..., None)` — degrades gracefully for a
+        # caller (or a test's mocked dict) still on the pre-Charges/Net
+        # shape, rather than a KeyError. `get_pnl_by_account_month()`
+        # itself always returns all eight keys on a real call.
         return PnlByAccountMonthResponse(
             cells=cells,
+            segment_cells=segment_cells,
             accounts=filtered_accounts,
             months=filtered_months,
             available_accounts=result["available_accounts"],
@@ -1404,6 +1468,12 @@ class HistoryController(Controller):
             month_totals=result["month_totals"],
             account_totals=result["account_totals"],
             grand_total=result["grand_total"],
+            charges_month_totals=result.get("charges_month_totals", {}),
+            net_month_totals=result.get("net_month_totals", {}),
+            charges_account_totals=result.get("charges_account_totals", {}),
+            net_account_totals=result.get("net_account_totals", {}),
+            grand_charges_total=result.get("grand_charges_total"),
+            grand_net_total=result.get("grand_net_total"),
         )
 
     @post("/funds/backfill", guards=[admin_guard])

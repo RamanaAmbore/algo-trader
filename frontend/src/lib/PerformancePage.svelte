@@ -89,7 +89,7 @@
   import EmptyState from '$lib/EmptyState.svelte';
   import {
     buildPnlByAccountMonthParams, normalizePnlByAccountMonthResponse,
-    buildPivotRows, formatMonthLabel,
+    buildPivotRows, formatMonthLabel, cumulativeByMonth, HIST_PNL_SEGMENTS,
   } from '$lib/data/historicalPnlByMonth.js';
   // agAggFmt is the theme-agnostic '—'-for-null / aggCompact valueFormatter
   // (pure function, no DOM/theme coupling) already used by NavBreakdown —
@@ -1736,27 +1736,105 @@
   /** @type {import('ag-grid-community').GridApi|null} */
   let histPnlGrid = $state.raw(null);
 
-  /** Account columns are dynamic — one per `_histPivot.accounts`,
-   *  which changes as the shared account filter narrows/widens. */
+  /** Segment short labels for the grouped child columns — "Option A"
+   *  (2026-11-28, operator-confirmed, after a Segment-picker draft was
+   *  reversed). `HIST_PNL_SEGMENTS` (historicalPnlByMonth.js) is the
+   *  shared SSOT for the segment key order; this is purely the display
+   *  label for each. */
+  const _HIST_SEG_LABEL = { commodities: 'Comm', derivatives: 'Deriv', equity: 'Eq' };
+
+  /** One leaf child column — shared by every segment child AND every
+   *  group's own "Total" child. `colId` (not `field`) + `valueGetter`
+   *  deliberately, NOT `field` — ag-Grid reads a dot in `field` as a
+   *  nested-object path, and these colIds use `::` as the account/
+   *  segment separator specifically to avoid that trap, but a
+   *  valueGetter is used anyway so the row-data key and the colId
+   *  can never silently drift apart. */
+  function _histLeafCol(colId, headerName) {
+    return {
+      colId, headerName, flex: 1, minWidth: 64,
+      type: 'numericColumn', headerClass: numericHdr,
+      cellClass: pnlCls, valueGetter: (p) => p.data?.[colId] ?? null,
+      valueFormatter: agAggFmt,
+    };
+  }
+
+  /** One account's (or Month Total's) column GROUP — Comm/Deriv/Eq
+   *  children read the per-segment breakdown; the Total child reads
+   *  the backend's own COMBINED cell directly (`totalColId`) — never
+   *  re-summed from the three segment children on the frontend, so a
+   *  frontend summing bug could never silently disagree with the
+   *  backend's own Gross total. */
+  function _histAccountGroup(headerName, segColIdPrefix, totalColId) {
+    return {
+      headerName,
+      children: [
+        ...HIST_PNL_SEGMENTS.map((seg) =>
+          _histLeafCol(`${segColIdPrefix}::${seg}`, _HIST_SEG_LABEL[seg])),
+        _histLeafCol(totalColId, 'Total'),
+      ],
+    };
+  }
+
+  /** Account columns are dynamic — one GROUP per `_histPivot.accounts`,
+   *  which changes as the shared account filter narrows/widens. Month
+   *  stays pinned left (native ag-Grid `pinned`, not the hand-rolled
+   *  grid-pin primitives — those are for non-ag-Grid tables elsewhere
+   *  in this app). "Month Total" is its own group, same Comm/Deriv/Eq/
+   *  Total shape as each account.
+   *
+   *  "Net Total" (Gross minus the P&L statement's own Summary-block
+   *  Charges total — see `historicalPnlByMonth.js`'s own module
+   *  docstring) renders AFTER "Month Total", at the row level only —
+   *  NOT broken out per account/segment the way Gross is. Charges
+   *  itself is deliberately NOT its own column (operator decision,
+   *  2026-11-28): it is computed on the backend purely to derive Net,
+   *  never surfaced on its own.
+   *
+   *  "Cum. Gross"/"Cum. Net" are running totals across months
+   *  (ascending, see `cumulativeByMonth()`) — ONE value per row, not a
+   *  group, same as every other diagnostic "running total" column in
+   *  this codebase. A row whose own Net is unconfirmed (absent, per
+   *  the all-or-nothing rule) freezes the Cum. Net total at its prior
+   *  value until a real one appears again — `cumulativeByMonth()`'s
+   *  own "null doesn't add, doesn't reset" contract. */
   const _histColDefs = $derived.by(() => [
-    { field: 'month', headerName: 'Month', flex: 1.3, minWidth: 92 },
-    ..._histPivot.accounts.map((a) => ({
-      field: a, headerName: a, flex: 1, minWidth: 68,
-      type: 'numericColumn', headerClass: numericHdr,
-      cellClass: pnlCls, valueFormatter: agAggFmt,
-    })),
-    { field: 'monthTotal', headerName: 'Month Total', flex: 1, minWidth: 96,
-      type: 'numericColumn', headerClass: numericHdr,
-      cellClass: pnlCls, valueFormatter: agAggFmt },
+    { field: 'month', headerName: 'Month', pinned: /** @type {'left'} */ ('left'), flex: 1.3, minWidth: 92 },
+    ..._histPivot.accounts.map((a) => _histAccountGroup(a, a, a)),
+    _histAccountGroup('Month Total', 'monthTotal', 'monthTotal'),
+    _histLeafCol('netTotal', 'Net Total'),
+    _histLeafCol('cumGross', 'Cum. Gross'),
+    _histLeafCol('cumNet', 'Cum. Net'),
   ]);
 
-  const _histGridRows = $derived.by(() => _histPivot.monthRows.map((r) => {
-    /** @type {Record<string, any>} */
-    const row = { month: formatMonthLabel(r.month) };
-    for (const a of _histPivot.accounts) row[a] = r.cellsByAccount[a];
-    row.monthTotal = r.monthTotal;
-    return row;
-  }));
+  const _histGridRows = $derived.by(() => {
+    const rows = _histPivot.monthRows.map((r) => {
+      /** @type {Record<string, any>} */
+      const row = { month: formatMonthLabel(r.month) };
+      for (const a of _histPivot.accounts) {
+        row[a] = r.cellsByAccount[a];
+        const bySeg = r.cellsByAccountSegment[a] || {};
+        for (const seg of HIST_PNL_SEGMENTS) row[`${a}::${seg}`] = bySeg[seg] ?? null;
+      }
+      row.monthTotal = r.monthTotal;
+      row.netTotal = r.netTotal;
+      for (const seg of HIST_PNL_SEGMENTS) {
+        row[`monthTotal::${seg}`] = r.monthTotalBySegment[seg] ?? null;
+      }
+      return row;
+    });
+    // Cum. Gross / Cum. Net — running totals of the already-computed
+    // monthTotal/netTotal columns, ascending month order (same order
+    // `_histPivot.monthRows` trusts from the backend's own `months`
+    // ordering). `cumulativeByMonth()` itself handles a `null` netTotal
+    // month (unconfirmed Net, per the all-or-nothing rule) by carrying
+    // the running total forward unchanged rather than resetting or
+    // skipping the row.
+    const cumGross = cumulativeByMonth(rows, 'monthTotal');
+    const cumNet = cumulativeByMonth(rows, 'netTotal');
+    rows.forEach((row, i) => { row.cumGross = cumGross[i]; row.cumNet = cumNet[i]; });
+    return rows;
+  });
 
   /** Account Total + Grand Total — pinned bottom, same as every other
    *  grid's single TOTAL row (`_applyPinnedTotal`), except this pivot
@@ -1767,15 +1845,36 @@
    *  UPPERCASE text-transform (labels stay "Account Total"/"Grand
    *  Total" in source; the CSS renders them uppercase). Pinned rows are
    *  not subject to `quickFilterText`, so — like the old hand-rolled
-   *  table — they stay visible regardless of the Search box. */
+   *  table — they stay visible regardless of the Search box.
+   *  `cumGross`/`cumNet` are intentionally `null` on both — a running
+   *  total has no meaning on an aggregate-of-everything row.
+   *  `netTotal` on Account Total mirrors `monthTotal`'s own `null`
+   *  there (that row sums ACROSS MONTHS for one account, not across
+   *  accounts for one month — not what either total column means);
+   *  on Grand Total it reads `grand_net_total`, which can itself be
+   *  `null` (the all-or-nothing rule) even when `grand_total` is a
+   *  real number. */
   const _histPinnedRows = $derived.by(() => {
     const accts = _histPivot.accounts;
-    const acctTotalRow = { month: 'Account Total' };
-    for (const a of accts) acctTotalRow[a] = _histNorm.account_totals[a] ?? null;
+    const acctTotalRow = { month: 'Account Total', cumGross: null, cumNet: null };
+    for (const a of accts) {
+      acctTotalRow[a] = _histNorm.account_totals[a] ?? null;
+      const bySeg = _histPivot.accountSegmentTotals[a] || {};
+      for (const seg of HIST_PNL_SEGMENTS) acctTotalRow[`${a}::${seg}`] = bySeg[seg] ?? null;
+    }
     acctTotalRow.monthTotal = null;
-    const grandRow = { month: 'Grand Total' };
-    for (const a of accts) grandRow[a] = null;
+    acctTotalRow.netTotal = null;
+    for (const seg of HIST_PNL_SEGMENTS) acctTotalRow[`monthTotal::${seg}`] = null;
+
+    const grandRow = { month: 'Grand Total', cumGross: null, cumNet: null };
+    for (const a of accts) {
+      grandRow[a] = null;
+      for (const seg of HIST_PNL_SEGMENTS) grandRow[`${a}::${seg}`] = null;
+    }
     grandRow.monthTotal = _histNorm.grand_total;
+    grandRow.netTotal = _histNorm.grand_net_total ?? null;
+    const g = _histPivot.grandTotalBySegment || {};
+    for (const seg of HIST_PNL_SEGMENTS) grandRow[`monthTotal::${seg}`] = g[seg] ?? null;
     return [acctTotalRow, grandRow];
   });
 
@@ -1803,6 +1902,17 @@
       // Month labels ("Jan 2026", …) plus the two literal total labels
       // are all unique, so `month` alone is a safe row id here.
       getRowId: ({ data }) => data?.month ?? '',
+      // The column-group layout (2026-11-28, "Option A") can run to a
+      // few dozen leaf columns even for 2-3 accounts. ag-Grid's default
+      // horizontal column virtualisation only renders cells currently
+      // inside the viewport, which is correct for a genuinely wide
+      // grid but means a far-right cell has no DOM node at all until
+      // scrolled into view — this pivot's column COUNT is bounded by
+      // the small number of real Kite accounts (never expected to
+      // reach the scale virtualisation exists for), so disabling it
+      // costs nothing and lets Search/CSV-export/accessibility tooling
+      // (and this file's own Playwright spec) see every cell.
+      suppressColumnVirtualisation: true,
     });
   });
 
@@ -2449,7 +2559,11 @@
      (bold + uppercase + champagne-on-navy) all come from the one
      shared `.ag-theme-ramboq` CSS block (above in this file) — nothing
      here duplicates it. Only the Month filter's own small header-zone
-     wrapper is still bespoke, since no shared component owns that. */
+     wrapper is still bespoke, since no shared component owns that.
+     Segment breakdown (2026-11-28) renders as grouped COLUMNS
+     (Comm/Deriv/Eq/Total per account) — see `_histColDefs` — not a
+     header picker; an earlier picker-shaped draft was reversed before
+     shipping. */
   .perf-hist-pnl {
     margin-top: 0.5rem;
   }

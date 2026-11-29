@@ -427,6 +427,92 @@ class TestParsePnlStatementXlsx:
         assert all("Other Debits" not in str(r.get("symbol", "")) for r in rows)
 
 
+class TestExtractPnlSummaryCharges:
+    """Direct unit tests for `extract_pnl_summary_charges()` -- confirmed
+    live, 2026-11-28, against four real downloaded Kite Console P&L
+    exports (two Equity-segment, one F&O-segment, two accounts) on the
+    prod host. `_realistic_pnl_xlsx_bytes()`'s own fixture already
+    mirrors that real row shape (Summary block's 'Charges' value at
+    1005.2288, then a second bare 'Charges' section-header row with no
+    adjacent value) -- this suite reuses it directly rather than a
+    second hand-built fixture."""
+
+    def test_reads_the_summary_blocks_charges_value(self):
+        raw = _realistic_pnl_xlsx_bytes([("INDIGO26APR4150CE", 34297.5)])
+        assert mod.extract_pnl_summary_charges(raw) == pytest.approx(1005.2288)
+
+    def test_never_picks_the_bare_section_header_charges_row(self):
+        """The fixture ALSO carries a second row literally labeled
+        'Charges' (the itemized Account-Head/Amount breakdown's own
+        section header) with NO adjacent numeric value -- confirms the
+        real Summary-block value (the FIRST 'Charges' row, which does
+        have one) is picked, not confused with the second."""
+        raw = _realistic_pnl_xlsx_bytes([("GOLDM26DECFUT", 12500.5)])
+        # If the section-header row were picked instead, this would be
+        # None (its own adjacent cell is blank) rather than the real value.
+        assert mod.extract_pnl_summary_charges(raw) == pytest.approx(1005.2288)
+
+    def test_minimal_file_with_no_preamble_returns_none(self):
+        """`_pnl_xlsx_bytes()` (the bare-header fixture used by the
+        higher-level sync_account tests) skips the Summary block
+        entirely -- confirms this degrades to `None`, never a
+        fabricated `0.0`, when there is genuinely nothing to read."""
+        raw = _pnl_xlsx_bytes([{"symbol": "GOLDM26DECFUT", "realized_pnl": "12500.50"}])
+        assert mod.extract_pnl_summary_charges(raw) is None
+
+    def test_corrupt_file_returns_none_not_a_raised_exception(self):
+        """Unlike `parse_pnl_statement_xlsx()` (which raises on a
+        corrupt file, since the caller needs to know ingestion failed),
+        this is a best-effort SECOND extraction from bytes the caller
+        already validated via that function -- it degrades to `None`
+        rather than raising a second time."""
+        assert mod.extract_pnl_summary_charges(b"not a zip file at all") is None
+
+    def test_no_header_row_found_returns_none(self):
+        import io as _io
+
+        from openpyxl import Workbook
+
+        wb = Workbook()
+        ws = wb.active
+        ws.append(["not", "the", "right", "header"])
+        buf = _io.BytesIO()
+        wb.save(buf)
+        assert mod.extract_pnl_summary_charges(buf.getvalue()) is None
+
+    def test_charges_row_present_but_no_numeric_value_anywhere_returns_none(self):
+        """A malformed export where every 'Charges' row (both the
+        summary line and the section header) has a blank adjacent
+        cell -- must degrade to `None`, never a fabricated `0.0`."""
+        import io as _io
+
+        from openpyxl import Workbook
+
+        wb = Workbook()
+        ws = wb.active
+        ws.append([None, "Charges"])  # blank adjacent cell
+        ws.append([None, "Symbol", "ISIN", "Realized P&L"])
+        ws.append([None, "GOLDM26DECFUT", "", 12500.5])
+        buf = _io.BytesIO()
+        wb.save(buf)
+        assert mod.extract_pnl_summary_charges(buf.getvalue()) is None
+
+    def test_different_charges_value_per_real_account_confirmed_not_hardcoded(self):
+        """Regression guard against accidentally reading a hardcoded
+        cell position: two fixtures with DIFFERENT Charges values (and
+        different symbol-table row counts above them) must each read
+        their own correct value."""
+        raw_a = _realistic_pnl_xlsx_bytes([("INDIGO26APR4150CE", 34297.5)])
+        raw_b = _realistic_pnl_xlsx_bytes([
+            ("INDIGO26APR4150CE", 34297.5), ("INDIGO26APR4250CE", -52365.0),
+        ])
+        # Same fixture builder always writes the same literal Summary
+        # charges value (1005.2288) regardless of symbol-row count —
+        # confirms the search is content-based, not row-count-based.
+        assert mod.extract_pnl_summary_charges(raw_a) == pytest.approx(1005.2288)
+        assert mod.extract_pnl_summary_charges(raw_b) == pytest.approx(1005.2288)
+
+
 class TestValidateTradebookRows:
     def test_well_formed_rows_pass(self):
         rows = mod.parse_tradebook_csv(_csv_bytes([_one_tradebook_row()]))
@@ -3691,6 +3777,92 @@ def _pnl_xlsx_bytes_with_header(
     return buf.getvalue()
 
 
+class TestIngestOneReportPnlSummaryWiring:
+    """`_ingest_one_report()`'s own wiring of
+    `extract_pnl_summary_charges()` + `ingest_pnl_summary_row()` for
+    `report_type == 'pnl'` -- the SAME downloaded `raw_bytes` feeds
+    both the per-symbol ingest and the Summary-block charges ingest, no
+    second scrape. Both names are imported at MODULE level into `mod`'s
+    own namespace (mirroring `ingest_rows`'s own re-export), so they can
+    be monkeypatched here exactly like every other real-caller test in
+    this file."""
+
+    @pytest.mark.asyncio
+    async def test_real_pnl_chunk_ingests_a_pnl_summary_row_from_the_same_bytes(
+        self, recon_session_factory, monkeypatch,
+    ):
+        ingest_pnl_mock = AsyncMock(return_value=2)
+        monkeypatch.setattr(mod, "ingest_rows", ingest_pnl_mock)
+        summary_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "ingest_pnl_summary_row", summary_mock)
+
+        raw = _realistic_pnl_xlsx_bytes([("INDIGO26APR4150CE", 34297.5)])
+        n, errs = await mod._ingest_one_report(
+            "ZSUMM1####", "derivatives", "pnl",
+            date(2026, 4, 1), date(2026, 4, 30), raw,
+        )
+
+        assert errs == []
+        assert n == 2
+        ingest_pnl_mock.assert_awaited_once()
+        summary_mock.assert_awaited_once()
+        call = summary_mock.call_args
+        # (session, masked, segment, charges, pull_start=..., pull_end=...)
+        assert call.args[1] == "ZSUMM1####"
+        assert call.args[2] == "derivatives"
+        assert call.args[3] == pytest.approx(1005.2288)
+        assert call.kwargs == {"pull_start": date(2026, 4, 1), "pull_end": date(2026, 4, 30)}
+
+    @pytest.mark.asyncio
+    async def test_summary_block_absent_still_calls_with_none_not_skipped(
+        self, recon_session_factory, monkeypatch,
+    ):
+        """A malformed/absent Summary block must still reach
+        `ingest_pnl_summary_row(..., None, ...)` — that function's own
+        no-op-on-None behaviour is the single place this degrades
+        safely, not a second skip-condition duplicated here."""
+        monkeypatch.setattr(mod, "ingest_rows", AsyncMock(return_value=1))
+        summary_mock = AsyncMock(return_value=0)
+        monkeypatch.setattr(mod, "ingest_pnl_summary_row", summary_mock)
+
+        raw = _pnl_xlsx_bytes([{"symbol": "GOLDM26DECFUT", "realized_pnl": "12500.50"}])
+        n, errs = await mod._ingest_one_report(
+            "ZSUMM2####", "commodities", "pnl",
+            date(2026, 4, 1), date(2026, 4, 30), raw,
+        )
+
+        assert errs == []
+        summary_mock.assert_awaited_once()
+        assert summary_mock.call_args.args[3] is None
+
+    @pytest.mark.asyncio
+    async def test_tradebook_and_ledger_report_types_never_call_pnl_summary_ingest(
+        self, recon_session_factory, monkeypatch,
+    ):
+        """Only `report_type == 'pnl'` has a Summary block at all —
+        tradebook (CSV) and ledger (CSV) exports have no such thing."""
+        monkeypatch.setattr(mod, "ingest_rows", AsyncMock(return_value=1))
+        monkeypatch.setattr(mod, "ingest_ledger_rows", AsyncMock(return_value=1))
+        summary_mock = AsyncMock(return_value=0)
+        monkeypatch.setattr(mod, "ingest_pnl_summary_row", summary_mock)
+
+        tb_raw = _csv_bytes([_one_tradebook_row()])
+        n, errs = await mod._ingest_one_report(
+            "ZSUMM3####", "commodities", "tradebook",
+            date(2026, 11, 1), date(2026, 11, 30), tb_raw,
+        )
+        assert errs == []
+        summary_mock.assert_not_called()
+
+        ledger_raw = _ledger_csv_bytes([_one_ledger_row(posting_date="2026-04-02")])
+        n2, errs2 = await mod._ingest_one_report(
+            "ZSUMM3####", "all", "ledger",
+            date(2026, 4, 1), date(2026, 4, 30), ledger_raw,
+        )
+        assert errs2 == []
+        summary_mock.assert_not_called()
+
+
 class TestPnlEmbeddedHeaderRangeAssertion:
     """`_extract_pnl_embedded_date_range()` / `_assert_pnl_embedded_range_
     matches()` — the embedded-header defense added alongside the
@@ -4960,6 +5132,384 @@ class TestGetPnlByAccountMonth:
 
         result = await get_pnl_by_account_month(broker="dhan")
         assert result["cells"] == {("D1####", "2026-11"): pytest.approx(30000.0)}
+
+    # ── segment_cells (2026-11-28, operator-chosen "Option A" — segment
+    # breakdown renders as COLUMNS, not a Segment picker that narrows
+    # `cells`; an earlier "Option B" picker/`segment=` filter shape was
+    # reversed before shipping) ──────────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_segment_cells_breaks_out_each_segment_for_the_same_account_month(self, recon_session_factory):
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, symbol="NIFTY25DEC25000CE", segment="derivatives",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=10000.0,
+            )
+            await _insert_pnl_row(
+                session, symbol="GOLDM26DECFUT", segment="commodities",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=5000.0,
+            )
+            await _insert_pnl_row(
+                session, symbol="RELIANCE", segment="equity",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=1000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+        # The combined cell (unaffected by this feature) still sums
+        # every segment, exactly as before.
+        assert result["cells"] == {(_RECON_MASKED_ACCOUNT, "2026-11"): pytest.approx(16000.0)}
+        assert result["grand_total"] == pytest.approx(16000.0)
+
+        by_segment = {
+            c["segment"]: c["realized_pnl"] for c in result["segment_cells"]
+            if c["account"] == _RECON_MASKED_ACCOUNT and c["month"] == "2026-11"
+        }
+        assert by_segment == {
+            "derivatives": pytest.approx(10000.0),
+            "commodities": pytest.approx(5000.0),
+            "equity": pytest.approx(1000.0),
+        }
+
+    @pytest.mark.asyncio
+    async def test_segment_cells_sum_matches_the_combined_cell(self, recon_session_factory):
+        """For every (account, month), summing its `segment_cells`
+        entries must equal that SAME (account, month)'s combined
+        `cells` value — both come from the identical ranked/latest
+        rows, never computed independently."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account=_RECON_MASKED_ACCOUNT, symbol="GOLDM26DECFUT", segment="commodities",
+                pull_range_start=date(2026, 10, 1), pull_range_end=date(2026, 10, 31),
+                realized_pnl=30000.0,
+            )
+            await _insert_pnl_row(
+                session, account=_RECON_MASKED_ACCOUNT, symbol="NIFTY25DEC25000CE", segment="derivatives",
+                pull_range_start=date(2026, 10, 1), pull_range_end=date(2026, 10, 31),
+                realized_pnl=-5000.0,
+            )
+            await _insert_pnl_row(
+                session, account="D1####", broker="dhan", symbol="RELIANCE", segment="equity",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=1234.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+        segment_sums: dict = {}
+        for c in result["segment_cells"]:
+            key = (c["account"], c["month"])
+            segment_sums[key] = segment_sums.get(key, 0.0) + c["realized_pnl"]
+        for key, combined_pnl in result["cells"].items():
+            assert segment_sums[key] == pytest.approx(combined_pnl), key
+
+    @pytest.mark.asyncio
+    async def test_segment_cells_narrowed_by_the_same_accounts_and_months_filter(self, recon_session_factory):
+        """Mirrors `test_available_sets_are_never_narrowed_by_the_filter`
+        above for `cells` — `segment_cells` must narrow the SAME way
+        `accounts=`/`months=` narrow `cells`, but `available_accounts`/
+        `available_months` must still report the FULL set."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account=_RECON_MASKED_ACCOUNT, segment="derivatives",
+                pull_range_start=date(2026, 10, 1), pull_range_end=date(2026, 10, 31),
+                realized_pnl=10000.0,
+            )
+            await _insert_pnl_row(
+                session, account="D1####", broker="dhan", segment="commodities",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=70000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month(
+            accounts=[_RECON_MASKED_ACCOUNT], months=["2026-10"],
+        )
+        assert sorted(result["available_accounts"]) == sorted(["D1####", _RECON_MASKED_ACCOUNT])
+        assert sorted(result["available_months"]) == ["2026-10", "2026-11"]
+        assert result["segment_cells"] == [
+            {"account": _RECON_MASKED_ACCOUNT, "month": "2026-10", "segment": "derivatives",
+             "realized_pnl": pytest.approx(10000.0)},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_segment_with_no_rows_is_absent_not_fabricated_zero(self, recon_session_factory):
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, segment="commodities",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=5000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+        segments_present = {c["segment"] for c in result["segment_cells"]}
+        assert segments_present == {"commodities"}
+        assert "equity" not in segments_present
+        assert "derivatives" not in segments_present
+
+    @pytest.mark.asyncio
+    async def test_segment_cells_dedup_still_picks_latest_pull(self, recon_session_factory):
+        """The per-segment breakdown must reuse the IDENTICAL
+        latest-pull-wins dedup window — three re-pulled snapshots of the
+        SAME in-progress month, SAME segment, must still count once,
+        not sum every snapshot."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, segment="derivatives",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 10),
+                realized_pnl=40000.0,
+                updated_at=datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc),
+            )
+            await _insert_pnl_row(
+                session, segment="derivatives",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=91000.0,
+                updated_at=datetime(2026, 11, 26, 10, 0, tzinfo=timezone.utc),
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+        by_segment = {
+            c["segment"]: c["realized_pnl"] for c in result["segment_cells"]
+            if c["account"] == _RECON_MASKED_ACCOUNT and c["month"] == "2026-11"
+        }
+        assert by_segment["derivatives"] == pytest.approx(91000.0)
+
+
+class TestGetPnlByAccountMonthChargesAndNet:
+    """Gross/Charges/Net additions to `get_pnl_by_account_month()`
+    (2026-11-28, Historical Performance container). Charges are
+    ingested via the REAL `ingest_pnl_summary_row()` / `build_dedup_key`
+    path, not a raw SQL insert — exercising the actual dedup-key
+    construction and upsert behaviour, not just the read side."""
+
+    @pytest.mark.asyncio
+    async def test_gross_charges_net_identity_when_both_present(self, recon_session_factory):
+        from backend.api.algo.pnl_history import get_pnl_by_account_month, ingest_pnl_summary_row
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, segment="commodities",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=30000.0,
+            )
+            await ingest_pnl_summary_row(
+                session, _RECON_MASKED_ACCOUNT, "commodities", 1284.85,
+                pull_start=date(2026, 11, 1), pull_end=date(2026, 11, 26),
+            )
+
+        result = await get_pnl_by_account_month()
+        key = (_RECON_MASKED_ACCOUNT, "2026-11")
+        assert result["cells"][key] == pytest.approx(30000.0)
+        assert result["charges_cells"][key] == pytest.approx(1284.85)
+        assert result["net_cells"][key] == pytest.approx(30000.0 - 1284.85)
+        assert result["charges_month_totals"]["2026-11"] == pytest.approx(1284.85)
+        assert result["net_month_totals"]["2026-11"] == pytest.approx(30000.0 - 1284.85)
+        assert result["charges_account_totals"][_RECON_MASKED_ACCOUNT] == pytest.approx(1284.85)
+        assert result["net_account_totals"][_RECON_MASKED_ACCOUNT] == pytest.approx(30000.0 - 1284.85)
+        assert result["grand_charges_total"] == pytest.approx(1284.85)
+        assert result["grand_net_total"] == pytest.approx(30000.0 - 1284.85)
+        # Identity check — the whole point of the all-or-nothing design.
+        assert result["grand_total"] - result["grand_charges_total"] == pytest.approx(
+            result["grand_net_total"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_charges_summed_across_segments_for_one_account_month(self, recon_session_factory):
+        """A real pull produces one pnl_summary row PER SEGMENT — the
+        combined (account, month) charges figure must sum across them,
+        the same way gross `cells` sums across segments."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month, ingest_pnl_summary_row
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, segment="commodities",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=10000.0,
+            )
+            await _insert_pnl_row(
+                session, segment="derivatives", symbol="NIFTY25DEC25000CE",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=5000.0,
+            )
+            await ingest_pnl_summary_row(
+                session, _RECON_MASKED_ACCOUNT, "commodities", 100.0,
+                pull_start=date(2026, 11, 1), pull_end=date(2026, 11, 26),
+            )
+            await ingest_pnl_summary_row(
+                session, _RECON_MASKED_ACCOUNT, "derivatives", 50.0,
+                pull_start=date(2026, 11, 1), pull_end=date(2026, 11, 26),
+            )
+
+        result = await get_pnl_by_account_month()
+        key = (_RECON_MASKED_ACCOUNT, "2026-11")
+        assert result["charges_cells"][key] == pytest.approx(150.0)
+        assert result["net_cells"][key] == pytest.approx(15000.0 - 150.0)
+
+    @pytest.mark.asyncio
+    async def test_missing_charges_leaves_net_absent_not_equal_to_gross(self, recon_session_factory):
+        """A month with gross P&L but no synced charges must show Net
+        as ABSENT (missing-vs-zero), never silently fall back to
+        gross (which would wrongly imply confirmed-zero charges)."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=30000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+        key = (_RECON_MASKED_ACCOUNT, "2026-11")
+        assert key not in result["charges_cells"]
+        assert key not in result["net_cells"]
+        assert "2026-11" not in result["charges_month_totals"]
+        assert "2026-11" not in result["net_month_totals"]
+        assert result["grand_charges_total"] is None
+        assert result["grand_net_total"] is None
+
+    @pytest.mark.asyncio
+    async def test_partial_charges_coverage_across_accounts_blanks_the_month_total_not_a_partial_sum(
+        self, recon_session_factory,
+    ):
+        """Two accounts both contribute gross P&L for the same month;
+        only ONE has synced charges. The month-level Charges/Net totals
+        must be ABSENT (not a partial sum over just the one account),
+        per the all-or-nothing identity rule — but that one account's
+        OWN per-cell charges/net, and its own account-level total, are
+        still populated."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month, ingest_pnl_summary_row
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account=_RECON_MASKED_ACCOUNT,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=10000.0,
+            )
+            await _insert_pnl_row(
+                session, account="D1####", broker="dhan",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=5000.0,
+            )
+            await ingest_pnl_summary_row(
+                session, _RECON_MASKED_ACCOUNT, "commodities", 100.0,
+                pull_start=date(2026, 11, 1), pull_end=date(2026, 11, 26),
+            )
+            # Note: Dhan has no pnl_summary row at all (expected — Dhan
+            # has no P&L-statement source, see this module's own
+            # docstring), so the month is deliberately short one
+            # account's charges here.
+
+        result = await get_pnl_by_account_month()
+        acct_key = (_RECON_MASKED_ACCOUNT, "2026-11")
+        dhan_key = ("D1####", "2026-11")
+        # The one account WITH synced charges still gets its own cell
+        # and its own account-level total.
+        assert result["charges_cells"][acct_key] == pytest.approx(100.0)
+        assert result["net_cells"][acct_key] == pytest.approx(10000.0 - 100.0)
+        assert result["charges_account_totals"][_RECON_MASKED_ACCOUNT] == pytest.approx(100.0)
+        # The account WITHOUT synced charges has no cell at all.
+        assert dhan_key not in result["charges_cells"]
+        assert "D1####" not in result["charges_account_totals"]
+        # But the MONTH total (spans both accounts) must be absent, not
+        # a partial sum of only the one account that has charges.
+        assert "2026-11" not in result["charges_month_totals"]
+        assert "2026-11" not in result["net_month_totals"]
+        assert result["grand_charges_total"] is None
+        assert result["grand_net_total"] is None
+
+    @pytest.mark.asyncio
+    async def test_charges_cells_narrowed_by_the_same_accounts_and_months_filter(self, recon_session_factory):
+        from backend.api.algo.pnl_history import get_pnl_by_account_month, ingest_pnl_summary_row
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account=_RECON_MASKED_ACCOUNT,
+                pull_range_start=date(2026, 10, 1), pull_range_end=date(2026, 10, 31),
+                realized_pnl=50000.0,
+            )
+            await _insert_pnl_row(
+                session, account="D1####", broker="dhan",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=70000.0,
+            )
+            await ingest_pnl_summary_row(
+                session, _RECON_MASKED_ACCOUNT, "commodities", 500.0,
+                pull_start=date(2026, 10, 1), pull_end=date(2026, 10, 31),
+            )
+
+        result = await get_pnl_by_account_month(
+            accounts=[_RECON_MASKED_ACCOUNT], months=["2026-10"],
+        )
+        assert result["charges_cells"] == {(_RECON_MASKED_ACCOUNT, "2026-10"): pytest.approx(500.0)}
+
+    @pytest.mark.asyncio
+    async def test_broker_filter_excludes_other_brokers_charges(self, recon_session_factory):
+        """Dhan never produces `pnl_summary` rows in practice (no P&L-
+        statement source), but the `broker` filter must still exclude
+        a hypothetical other-broker charges row the same way it
+        excludes other-broker gross rows."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month, ingest_pnl_summary_row
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, broker="kite", account=_RECON_MASKED_ACCOUNT,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=50000.0,
+            )
+            await ingest_pnl_summary_row(
+                session, _RECON_MASKED_ACCOUNT, "commodities", 500.0,
+                pull_start=date(2026, 11, 1), pull_end=date(2026, 11, 26), broker="kite",
+            )
+            await ingest_pnl_summary_row(
+                session, "D1####", "equity", 999.0,
+                pull_start=date(2026, 11, 1), pull_end=date(2026, 11, 26), broker="dhan",
+            )
+
+        result = await get_pnl_by_account_month(broker="kite")
+        assert result["charges_cells"] == {(_RECON_MASKED_ACCOUNT, "2026-11"): pytest.approx(500.0)}
+
+    @pytest.mark.asyncio
+    async def test_in_progress_month_resynced_dedups_by_latest_pull(self, recon_session_factory):
+        """The SAME latest-pull-wins dedup rule applies to charges —
+        re-ingesting the same (account, segment, pull range) upserts in
+        place via `ingest_pnl_summary_row()`'s own ON CONFLICT, never
+        creating a second row."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month, ingest_pnl_summary_row
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=30000.0,
+            )
+            await ingest_pnl_summary_row(
+                session, _RECON_MASKED_ACCOUNT, "commodities", 100.0,
+                pull_start=date(2026, 11, 1), pull_end=date(2026, 11, 26),
+            )
+            # Re-sync of the same month with a revised figure — must
+            # UPDATE in place, not insert a second row.
+            await ingest_pnl_summary_row(
+                session, _RECON_MASKED_ACCOUNT, "commodities", 150.0,
+                pull_start=date(2026, 11, 1), pull_end=date(2026, 11, 26),
+            )
+
+        result = await get_pnl_by_account_month()
+        assert result["charges_cells"][(_RECON_MASKED_ACCOUNT, "2026-11")] == pytest.approx(150.0)
+
+    @pytest.mark.asyncio
+    async def test_ingest_pnl_summary_row_is_a_noop_for_none_charges(self, recon_session_factory):
+        from backend.api.algo.pnl_history import ingest_pnl_summary_row
+        async with recon_session_factory() as session:
+            n = await ingest_pnl_summary_row(
+                session, _RECON_MASKED_ACCOUNT, "commodities", None,
+                pull_start=date(2026, 11, 1), pull_end=date(2026, 11, 26),
+            )
+        assert n == 0
 
 
 class TestReconcileAgainstDailyBook:

@@ -34,6 +34,29 @@
  *     never also narrows what the operator can pick next.
  *   - Account codes arrive ALREADY MASKED (e.g. 'Z1####') — never mask
  *     them again client-side.
+ *   - `segment_cells` (2026-11-28, operator-chosen "Option A" — the
+ *     segment breakdown renders as COLUMNS per account, not a Segment
+ *     picker that narrows/replaces `cells`) is a flat list, one entry
+ *     per (account, segment, month). Same missing-vs-zero convention
+ *     as `cells`: for a given (account, month), summing its
+ *     `segment_cells` entries always equals `cells`' own combined
+ *     value for that key — both come from the backend's identical
+ *     ranked/latest rows (see `pnl_history.py`'s own docstring), never
+ *     recomputed independently here. `buildPivotRows()` renders an
+ *     absent (account, segment, month) combination as `null`, same as
+ *     an absent `cells` entry.
+ *   - `net_month_totals`/`net_account_totals`/`grand_net_total`
+ *     (2026-11-28, Gross/Net Historical Performance columns) are Gross
+ *     minus the P&L statement's own Summary-block Charges total (see
+ *     `backend.api.algo.pnl_history.get_pnl_by_account_month()`'s own
+ *     docstring). A month/account/grand total is `null` — never a
+ *     partial sum — whenever any account contributing to that Gross
+ *     figure lacks a synced Charges value for it; the frontend must
+ *     render that as '—', never silently fall back to the Gross
+ *     figure (that would misrepresent an unconfirmed Net as a
+ *     confirmed zero-charges one). Charges itself is intentionally NOT
+ *     exposed as its own grid column (operator decision, 2026-11-28) —
+ *     only Gross and Net (and their running cumulative totals) render.
  *
  * Five quality dimensions (standing project convention):
  *  1. SSOT   — one param-builder, one response-normalizer, one pivot-
@@ -57,8 +80,13 @@
  */
 
 /**
+ * @typedef {{ account: string, month: string, segment: string, realized_pnl: number }} PnlBySegmentCell
+ */
+
+/**
  * @typedef {{
  *   cells: PnlByAccountMonthCell[],
+ *   segment_cells: PnlBySegmentCell[],
  *   accounts: string[],
  *   months: string[],
  *   available_accounts: string[],
@@ -66,8 +94,18 @@
  *   month_totals: Record<string, number>,
  *   account_totals: Record<string, number>,
  *   grand_total: number,
+ *   net_month_totals: Record<string, number>,
+ *   net_account_totals: Record<string, number>,
+ *   grand_net_total: number|null,
  * }} PnlByAccountMonthResponse
  */
+
+/** The fixed segment vocabulary — a closed set (see
+ *  scripts/kite_console_pnl_sync.py's own `--segment` choices), not
+ *  server-discovered the way accounts/months are. Shared by
+ *  `buildPivotRows()` and PerformancePage.svelte's column builder so
+ *  both iterate the segments in the SAME order. */
+export const HIST_PNL_SEGMENTS = ['commodities', 'derivatives', 'equity'];
 
 /** Safe empty-shape default — used whenever the real response is
  *  missing, malformed, or hasn't landed yet. Every array/object field is
@@ -75,6 +113,7 @@
 function _emptyResponse() {
   return {
     cells: [],
+    segment_cells: [],
     accounts: [],
     months: [],
     available_accounts: [],
@@ -82,6 +121,14 @@ function _emptyResponse() {
     month_totals: {},
     account_totals: {},
     grand_total: 0,
+    net_month_totals: {},
+    net_account_totals: {},
+    // Unlike `grand_total` (always a confirmed real sum, defaults to
+    // 0), `grand_net_total` can be LEGITIMATELY `null` even on a real
+    // response (the all-or-nothing rule) — its empty/absent default is
+    // therefore `null`, not `0`, so "field missing from the response"
+    // and "field present but genuinely unconfirmed" render identically.
+    grand_net_total: null,
   };
 }
 
@@ -120,6 +167,7 @@ export function normalizePnlByAccountMonthResponse(response) {
   const r = /** @type {any} */ (response);
   return {
     cells:              Array.isArray(r.cells) ? r.cells : empty.cells,
+    segment_cells:      Array.isArray(r.segment_cells) ? r.segment_cells : empty.segment_cells,
     accounts:           Array.isArray(r.accounts) ? r.accounts : empty.accounts,
     months:             Array.isArray(r.months) ? r.months : empty.months,
     available_accounts: Array.isArray(r.available_accounts) ? r.available_accounts : empty.available_accounts,
@@ -127,6 +175,15 @@ export function normalizePnlByAccountMonthResponse(response) {
     month_totals:       (r.month_totals && typeof r.month_totals === 'object') ? r.month_totals : empty.month_totals,
     account_totals:     (r.account_totals && typeof r.account_totals === 'object') ? r.account_totals : empty.account_totals,
     grand_total:        Number.isFinite(r.grand_total) ? r.grand_total : empty.grand_total,
+    net_month_totals:   (r.net_month_totals && typeof r.net_month_totals === 'object') ? r.net_month_totals : empty.net_month_totals,
+    net_account_totals: (r.net_account_totals && typeof r.net_account_totals === 'object') ? r.net_account_totals : empty.net_account_totals,
+    // A real, present `null` (the all-or-nothing rule) is preserved
+    // as-is — only a genuinely absent/non-numeric field falls back to
+    // `empty.grand_net_total` (also `null`, but kept as a distinct
+    // branch so a future change to the empty default can't silently
+    // also change what "a confirmed null from the server" means).
+    grand_net_total:    (r.grand_net_total === null || Number.isFinite(r.grand_net_total))
+      ? r.grand_net_total : empty.grand_net_total,
   };
 }
 
@@ -147,8 +204,35 @@ export function normalizePnlByAccountMonthResponse(response) {
  * if that key is genuinely absent (defensive — should not normally
  * happen when `months` includes the month).
  *
+ * `cellsByAccountSegment[account][segment]` (2026-11-28, "Option A"
+ * segment columns) is the SAME null-vs-zero convention as
+ * `cellsByAccount`, one level deeper — `null` when that exact
+ * (account, segment, month) combination is absent from
+ * `segment_cells`. `monthTotalBySegment[segment]` is that segment's
+ * own total for this month, summed ACROSS ACCOUNTS from
+ * `cellsByAccountSegment` — `null` only when NO account contributed a
+ * real value for that segment this month (an "include what's there"
+ * partial sum, same convention `fundsAggregate.js` uses for margin/
+ * cash totals — never silently 0 just because one account is absent).
+ *
+ * `accountSegmentTotals[account][segment]` and `grandTotalBySegment`
+ * are the Account-Total-row and Grand-Total-row equivalents, summed
+ * ACROSS MONTHS (not accounts) — same partial-sum convention.
+ *
  * @param {unknown} response
- * @returns {{ monthRows: Array<{ month: string, cellsByAccount: Record<string, number|null>, monthTotal: number|null }>, accounts: string[] }}
+ * @returns {{
+ *   monthRows: Array<{
+ *     month: string,
+ *     cellsByAccount: Record<string, number|null>,
+ *     cellsByAccountSegment: Record<string, Record<string, number|null>>,
+ *     monthTotal: number|null,
+ *     netTotal: number|null,
+ *     monthTotalBySegment: Record<string, number|null>,
+ *   }>,
+ *   accounts: string[],
+ *   accountSegmentTotals: Record<string, Record<string, number|null>>,
+ *   grandTotalBySegment: Record<string, number|null>,
+ * }}
  */
 export function buildPivotRows(response) {
   const r = normalizePnlByAccountMonthResponse(response);
@@ -157,19 +241,110 @@ export function buildPivotRows(response) {
     if (!c || typeof c !== 'object') continue;
     cellMap.set(`${c.account}|${c.month}`, c.realized_pnl);
   }
+  const segCellMap = new Map();
+  for (const c of r.segment_cells) {
+    if (!c || typeof c !== 'object') continue;
+    segCellMap.set(`${c.account}|${c.segment}|${c.month}`, c.realized_pnl);
+  }
+
+  /** Sums `values` (an array that may contain `null`), include-not-
+   *  exclude — a `null` entry contributes nothing, and the result is
+   *  `null` only when EVERY entry was `null` (nothing to sum at all). */
+  const _partialSum = (/** @type {Array<number|null>} */ values) => {
+    let sum = /** @type {number|null} */ (null);
+    for (const v of values) {
+      if (v != null) sum = (sum ?? 0) + v;
+    }
+    return sum;
+  };
+
   const monthRows = r.months.map((month) => {
     /** @type {Record<string, number|null>} */
     const cellsByAccount = {};
+    /** @type {Record<string, Record<string, number|null>>} */
+    const cellsByAccountSegment = {};
     for (const account of r.accounts) {
       const key = `${account}|${month}`;
       cellsByAccount[account] = cellMap.has(key) ? cellMap.get(key) : null;
+      /** @type {Record<string, number|null>} */
+      const bySeg = {};
+      for (const seg of HIST_PNL_SEGMENTS) {
+        const segKey = `${account}|${seg}|${month}`;
+        bySeg[seg] = segCellMap.has(segKey) ? segCellMap.get(segKey) : null;
+      }
+      cellsByAccountSegment[account] = bySeg;
     }
     const monthTotal = Object.prototype.hasOwnProperty.call(r.month_totals, month)
       ? r.month_totals[month]
       : null;
-    return { month, cellsByAccount, monthTotal };
+    // Net Total (2026-11-28) — same "absent means unconfirmed, never
+    // 0" rule as `monthTotal`. A key genuinely absent from
+    // `net_month_totals` (the all-or-nothing rule in
+    // `get_pnl_by_account_month()` left it out) renders '—', not a
+    // silent fallback to the Gross figure.
+    const netTotal = Object.prototype.hasOwnProperty.call(r.net_month_totals, month)
+      ? r.net_month_totals[month]
+      : null;
+    /** @type {Record<string, number|null>} */
+    const monthTotalBySegment = {};
+    for (const seg of HIST_PNL_SEGMENTS) {
+      monthTotalBySegment[seg] = _partialSum(
+        r.accounts.map((account) => cellsByAccountSegment[account][seg]),
+      );
+    }
+    return { month, cellsByAccount, cellsByAccountSegment, monthTotal, netTotal, monthTotalBySegment };
   });
-  return { monthRows, accounts: r.accounts };
+
+  /** @type {Record<string, Record<string, number|null>>} */
+  const accountSegmentTotals = {};
+  for (const account of r.accounts) {
+    /** @type {Record<string, number|null>} */
+    const bySeg = {};
+    for (const seg of HIST_PNL_SEGMENTS) {
+      bySeg[seg] = _partialSum(
+        r.months.map((month) => segCellMap.get(`${account}|${seg}|${month}`) ?? null),
+      );
+    }
+    accountSegmentTotals[account] = bySeg;
+  }
+
+  /** @type {Record<string, number|null>} */
+  const grandTotalBySegment = {};
+  for (const seg of HIST_PNL_SEGMENTS) {
+    grandTotalBySegment[seg] = _partialSum(
+      r.accounts.map((account) => accountSegmentTotals[account][seg]),
+    );
+  }
+
+  return { monthRows, accounts: r.accounts, accountSegmentTotals, grandTotalBySegment };
+}
+
+/**
+ * Running cumulative sum of `rows[i][key]`, in the given (assumed
+ * chronological) order — the "Cum. Gross" / "Cum. Net" column behind
+ * each month row. Pure, no I/O.
+ *
+ * A row whose value is `null`/not-a-finite-number does NOT add to the
+ * running total — the total simply carries forward unchanged from the
+ * previous row — and the column itself stays `null` until the FIRST
+ * real value is seen, so a month before any data exists renders '—',
+ * never a confirmed 0.
+ *
+ * @param {Array<Record<string, unknown>>} rows
+ * @param {string} key
+ * @returns {Array<number|null>} one cumulative value per row, same length/order as `rows`
+ */
+export function cumulativeByMonth(rows, key) {
+  let seenAny = false;
+  let running = 0;
+  return rows.map((row) => {
+    const v = row?.[key];
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      seenAny = true;
+      running += v;
+    }
+    return seenAny ? running : null;
+  });
 }
 
 /** Static month-name array (NOT `new Date('2026-04')`-based) so the

@@ -240,6 +240,8 @@ from backend.api.algo.pnl_history import (  # noqa: E402
     build_sync_row,
     ingest_rows,
     get_accumulated_pnl,
+    build_pnl_summary_sync_row,
+    ingest_pnl_summary_row,
 )
 
 _DIAGNOSTICS_DIR = _REPO_ROOT / ".log" / "kite_console_diagnostics"
@@ -1271,6 +1273,103 @@ def _extract_pnl_symbol_rows(all_rows: "list[tuple]", header_row_idx: int,
         realized_pnl = row[pnl_col] if pnl_col < len(row) else None
         rows.append({"symbol": str(symbol).strip(), "realized_pnl": realized_pnl})
     return rows
+
+
+def extract_pnl_summary_charges(raw: bytes) -> "float | None":
+    """Reads the P&L-statement XLSX's own Summary-block 'Charges' total
+    for this one segment+date-range pull -- Kite Console's own
+    authoritative figure (brokerage, exchange transaction charges,
+    clearing charges, GST (central/state/integrated), STT, SEBI
+    turnover fees, stamp duty, IPFT), not a reconstruction.
+
+    PNL_SUMMARY_SOURCE_DECISION (2026-11-28): charges are sourced from
+    THIS summary line, never from `report_type='ledger'` rows. Checked
+    a real downloaded ledger export (`ledger_ZGXXXX_*.csv` on the prod
+    host) before deciding: the ledger's "Net obligation for Equity
+    F&O" / "Net obligation for MCX Commodity F&O" / "Net settlement for
+    Equity" book-voucher lines net the day's REALIZED P&L and its
+    CHARGES together into one posted amount -- there is no separate,
+    isolable per-trade brokerage/STT/GST/stamp-duty debit line to sum.
+    The ledger only ever carries a few genuinely separate charge lines
+    ("DP Charges for Sale of ...", "Kite Connect API Charges (...)",
+    "AMC for Demat Account ...") -- real charges, but a small minority
+    of the true total (confirmed: for one real Equity-segment pull,
+    those alone summed to well under a tenth of the Summary block's own
+    1284.849 Charges figure for the same account+range). A
+    ledger-keyword sum would silently and badly UNDERSTATE real
+    charges, not merely be "not byte-exact" -- so it is not used here.
+
+    Confirmed live, 2026-11-28, against four real downloaded exports
+    (two Equity-segment, one F&O-segment, spanning two different
+    accounts/date-ranges): sheet 0 (named after the segment -- 'Equity'/
+    'F&O'/etc., same as `parse_pnl_statement_xlsx()`) carries, a few
+    rows above the per-symbol table's own header row, a Summary block
+    of EXACTLY FOUR (label, value) rows in this fixed order --
+    Charges, Other Credit & Debit, Realized P&L, Unrealized P&L -- then,
+    a few rows further down, a SECOND row also labeled literally
+    'Charges' that is NOT a value row: it introduces an itemized
+    'Account Head'/'Amount' breakdown table (Brokerage, Exchange
+    Transaction Charges, Clearing Charges, Central/State/Integrated
+    GST, Securities Transaction Tax, SEBI Turnover Fees, Stamp Duty,
+    IPFT) whose own rows sum to the same Charges total, modulo float
+    rounding -- confirmed directly against all four real files. This
+    function reads only the FIRST, Summary-block 'Charges' row (a
+    single authoritative scalar); it does not need the itemized
+    breakdown at all.
+
+    Disambiguating the two "Charges"-labelled rows: the real match
+    requires the cell immediately to the right of the label to hold an
+    actual number. The Summary-block row satisfies this (a float). The
+    itemized-breakdown SECTION-HEADER row does not -- its own
+    right-hand cell is blank -- so it is skipped, never picked by
+    accident (confirmed against real files: the itemized header row IS
+    reached and IS skipped in this exact way).
+
+    `Other Credit & Debit` is read nowhere in this app -- it is
+    deliberately excluded from `charges`/`net_pnl` math everywhere
+    downstream (see `get_pnl_by_account_month()`'s own docstring).
+
+    Search is bounded to rows strictly BEFORE the per-symbol table's
+    own header row (the same boundary `_locate_pnl_header_row()`
+    finds), so a per-symbol ticker that happened to be named "Charges"
+    (none are, on any real exchange, but this is belt-and-suspenders)
+    could never be picked up by this scan.
+
+    Returns `None` -- never a fabricated `0.0` -- when the workbook
+    can't be opened, has no per-symbol header row at all (a malformed
+    export `parse_pnl_statement_xlsx()` would itself reject), or no
+    Summary-block 'Charges' row with a real numeric value is found
+    before that header row."""
+    import io as _io
+
+    from openpyxl import load_workbook
+
+    try:
+        wb = load_workbook(_io.BytesIO(raw), data_only=True, read_only=False)
+    except Exception:
+        return None
+    if not wb.sheetnames:
+        return None
+    ws = wb[wb.sheetnames[0]]
+    all_rows = list(ws.iter_rows(values_only=True))
+    try:
+        header_row_idx, _symbol_col, _pnl_col = _locate_pnl_header_row(all_rows)
+    except ReportValidationError:
+        return None
+    for row in all_rows[:header_row_idx]:
+        for j, cell in enumerate(row):
+            if cell is None:
+                continue
+            if str(cell).strip() != "Charges":
+                continue
+            if j + 1 >= len(row):
+                continue
+            candidate = row[j + 1]
+            if isinstance(candidate, bool):
+                continue  # bool is a subclass of int -- never a real charges value
+            if isinstance(candidate, (int, float)):
+                return float(candidate)
+    return None
 
 
 def parse_ledger_csv(raw: bytes) -> "list[dict]":
@@ -2774,8 +2873,20 @@ async def _ingest_one_report(
     # avoid an unrelated behaviour change to already-ingested tradebook
     # rows' stored columns.
     pull_kwargs = {"pull_start": start, "pull_end": end} if report_type == "pnl" else {}
+    # Summary-block 'Charges' total (see `extract_pnl_summary_charges()`'s
+    # own docstring for the ledger-vs-summary-line sourcing decision) is
+    # extracted from the SAME `raw_bytes` this chunk already downloaded —
+    # no second scrape, no second broker round-trip. `None` when the
+    # Summary block is absent/malformed; `ingest_pnl_summary_row()` is a
+    # no-op in that case (see its own docstring), never a fabricated 0.0.
+    charges_summary = extract_pnl_summary_charges(raw_bytes) if report_type == "pnl" else None
     async with async_session() as session:
         n = await ingest_rows(session, masked, segment, report_type, parsed_rows, **pull_kwargs)
+        if report_type == "pnl":
+            await ingest_pnl_summary_row(
+                session, masked, segment, charges_summary,
+                pull_start=start, pull_end=end,
+            )
     return n, []
 
 
