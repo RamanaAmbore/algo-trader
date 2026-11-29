@@ -224,7 +224,7 @@ class TestBackwardCompatRealAgentShapes:
         spec = _builtin("loss-positions-total")
         assert spec["conditions"]["any"][0] == {
             "metric": "theoretical_total_loss", "scope": "positions.total",
-            "op": "<=", "value": -100000,
+            "op": "<=", "value": -200000,
         }, "loss-positions-total's real condition shape changed — update this test"
         assert spec["conditions"]["any"][2] == {
             "metric": "theoretical_daily_loss", "scope": "positions.total",

@@ -2948,7 +2948,7 @@ _LOSS_AGENTS = [
              "F&O THEORETICAL LOSS, with NO equity leaf at all. Deliberate "
              "scope tradeoff, not an oversight: a pure equity-position "
              "loss no longer fires this guard. Three independent leaves, "
-             "any[]-combined: (1) theoretical_total_loss<=-100000 — the "
+             "any[]-combined: (1) theoretical_total_loss<=-200000 — the "
              "book's lifetime-since-ENTRY theoretical shortfall (a LEVEL: "
              "Σ qty×(model_price_now−avg_cost) across every F&O leg, "
              "frozen-vol Black-Scholes/Black-76 reprice at live spot/time, "
@@ -2971,10 +2971,10 @@ _LOSS_AGENTS = [
          ),
          conditions={"any": [
              {"metric": "theoretical_total_loss", "scope": "positions.total",
-              "op": "<=", "value": -100000},
+              "op": "<=", "value": -200000},
              {"all": [
                  {"metric": "theoretical_total_loss", "scope": "positions.total",
-                  "op": "<=", "value": -100000},
+                  "op": "<=", "value": -200000},
                  {"any": [
                      {"metric": "theo_total_rate_abs", "scope": "positions.total",
                       "op": "<=", "value": -6000},

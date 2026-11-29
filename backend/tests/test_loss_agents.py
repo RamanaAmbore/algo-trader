@@ -289,13 +289,15 @@ class TestLossPositionsTotal:
             f"the market-P&L leaves must be fully retired, got {metrics}"
         )
 
-    def test_theoretical_total_loss_floor_is_100000(self):
-        """Leaf 1 ("total") floor: -₹100,000 — the book's own
-        lifetime-since-entry theoretical shortfall."""
+    def test_theoretical_total_loss_floor_is_200000(self):
+        """Leaf 1 ("total") floor: -₹200,000 — the book's own
+        lifetime-since-entry theoretical shortfall. Raised from -100000 to
+        -200000 2026-11-28 (operator request), kept in sync with leaf 2's
+        own gate on the same metric (see test_rate_leaves_gated_on_theoretical_total_loss_crossing)."""
         a = _agent("loss-positions-total")
         top = a["conditions"]["any"]
         leaf = next(c for c in top if c.get("metric") == "theoretical_total_loss")
-        assert leaf["value"] == -100000
+        assert leaf["value"] == -200000
 
     def test_theoretical_daily_loss_floor_is_100000(self):
         """Leaf 3 ("daily") floor: -₹100,000 — today's own theoretical
@@ -321,7 +323,7 @@ class TestLossPositionsTotal:
         assert gate_leaf["metric"] == "theoretical_total_loss", (
             f"leaf 2's gate must be leaf 1 itself, got {gate_leaf}"
         )
-        assert gate_leaf["op"] == "<=" and gate_leaf["value"] == -100000
+        assert gate_leaf["op"] == "<=" and gate_leaf["value"] == -200000
         rate_metrics = {c["metric"] for c in rate_branch["any"]}
         assert rate_metrics == {"theo_total_rate_abs", "theo_total_rate_pct"}
 

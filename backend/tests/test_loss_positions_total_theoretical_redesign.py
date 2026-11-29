@@ -176,7 +176,7 @@ class TestThetaDecayFiresLeaf1AndLeaf3:
         now0 = datetime(2026, 9, 25, 10, 0, 0)
         T_base = days_to_expiry(expiry, ref=now0, close_time=(23, 30)) / 365.0
         ltp_base = black_76(S_base, K, T_base, 0.07, sigma_real, 'CE')
-        qty = 1000
+        qty = 3000
 
         baseline = {'CRUDEOIL26OCT5500CE': {
             'kind': 'opt', 'ltp_base': ltp_base, 'S_base': S_base,
@@ -188,10 +188,11 @@ class TestThetaDecayFiresLeaf1AndLeaf3:
         now1 = datetime(2026, 10, 28, 10, 0, 0)  # near expiry, SAME spot — pure decay
         ctx = _ctx(rows, {'CRUDEOIL': S_base}, baseline, now=now1)
 
-        # Sanity: the decay is real and crosses both -100000 floors.
+        # Sanity: the decay is real and crosses leaf 1's -200000 floor
+        # and leaf 3's -100000 floor.
         total = g._portfolio_theoretical_loss_since_entry(ctx)
         daily = g._portfolio_theoretical_loss_daily(ctx)
-        assert total is not None and total <= -100000, f"leaf 1 must cross, got {total}"
+        assert total is not None and total <= -200000, f"leaf 1 must cross, got {total}"
         assert daily is not None and daily <= -100000, f"leaf 3 must cross, got {daily}"
         assert total == pytest.approx(daily, rel=1e-9), (
             "with avg_cost == ltp_base (opened at baseline), leaf 1 and "
@@ -275,20 +276,20 @@ class TestEquityOnlyBookNeverFires:
 
 class TestLeaf1DiffersFromLeaf3:
     def test_deep_in_red_since_entry_but_flat_today_fires_leaf1_only(self, wired_registry):
-        """Opened days ago at avg_cost=6500; today's own session baseline
+        """Opened days ago at avg_cost=7200; today's own session baseline
         is 6000 and spot has barely moved to 6005 — a real, large
         since-entry shortfall, but today's OWN move is flat/positive."""
         qty = 300
         baseline = {'CRUDEOIL26OCTFUT': _fut_baseline(6000.0, qty)}
         rows = [{'tradingsymbol': 'CRUDEOIL26OCTFUT', 'quantity': qty,
-                 'underlying': 'CRUDEOIL', 'average_price': 6500.0}]
+                 'underlying': 'CRUDEOIL', 'average_price': 7200.0}]
         ctx = _ctx(rows, {'CRUDEOIL': 6005.0}, baseline)
 
         total = g._portfolio_theoretical_loss_since_entry(ctx)
         daily = g._portfolio_theoretical_loss_daily(ctx)
-        assert total == pytest.approx(300 * (6005.0 - 6500.0)), f"leaf1 got {total}"
+        assert total == pytest.approx(300 * (6005.0 - 7200.0)), f"leaf1 got {total}"
         assert daily == pytest.approx(300 * (6005.0 - 6000.0)), f"leaf3 got {daily}"
-        assert total <= -100000, f"leaf 1 must cross, got {total}"
+        assert total <= -200000, f"leaf 1 must cross, got {total}"
         assert daily > 0, f"leaf 3 must stay positive/flat, got {daily}"
 
         matches = evaluate(_agent_cond(), ctx)
@@ -688,12 +689,13 @@ class TestDedupExactDuplicateMatches:
 # ═══════════════════════════════════════════════════════════════════════════
 
 def _leaf1_crossing_ctx(hist):
-    """A futures leg whose leaf 1 ALREADY crosses -100000, paired with a
-    caller-supplied hand-built rate history."""
+    """A futures leg whose leaf 1 ALREADY crosses -200000 (raised from
+    -100000 2026-11-28, operator request), paired with a caller-supplied
+    hand-built rate history. 300 * (6005 - 7200) = -358500."""
     qty = 300
     baseline = {'CRUDEOIL26OCTFUT': _fut_baseline(6000.0, qty)}
     rows = [{'tradingsymbol': 'CRUDEOIL26OCTFUT', 'quantity': qty,
-             'underlying': 'CRUDEOIL', 'average_price': 6500.0}]
+             'underlying': 'CRUDEOIL', 'average_price': 7200.0}]
     return _ctx(rows, {'CRUDEOIL': 6005.0}, baseline, hist=hist)
 
 
