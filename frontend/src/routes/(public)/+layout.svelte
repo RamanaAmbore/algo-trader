@@ -790,15 +790,27 @@
 
   /* ── CardHeader theming — public light/cream scheme ─────────────────
      Matches .flow-card-header + .flow-card-title from /faq:
-     cream bg (#f5f2eb), warm tan border (#ddd8ce), generous padding.
+     cream bg (#f5f2eb), warm tan border (#ddd8ce).
      Title uses navy body text (#1a2744), inherit font stack (not
      monospace), no uppercase, tight 0.01em tracking.
      Scoped to .pub-viewport (the public layout root) so these values
-     override the algo :global(body) vars that ship as the base set. */
+     override the algo :global(body) vars that ship as the base set.
+     2026-11-29 (operator: "the left vertical line before all the
+     labels... should be the leftmost with no gap before it... reduce
+     the height") — padding tightened from the original "generous"
+     `0.65rem 1rem` (all sides) to a 4-value shorthand: top/bottom
+     dropped to 0.35rem (reusing the same tighter value
+     SymbolPanel.svelte's own CardHeader override already uses, not a
+     new number), right kept at 1rem (untouched — the complaint was
+     about the left edge only, and CardControls on the right still
+     wants breathing room), left dropped to 0 so .ch-title's own
+     border-left (`.algo-label-decor`, app.css) sits flush against the
+     header's true left edge on every public-page card, with nothing
+     before it. */
   .pub-viewport {
     --ch-bg: #f5f2eb;
     --ch-border-bottom: 1px solid #ddd8ce;
-    --ch-padding: 0.65rem 1rem;
+    --ch-padding: 0.35rem 1rem 0.35rem 0;
     --ch-gap: 0.4rem;
     --ch-title-font-family: inherit;
     --ch-title-size: 0.78rem;
