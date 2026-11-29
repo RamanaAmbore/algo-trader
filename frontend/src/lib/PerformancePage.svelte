@@ -73,7 +73,7 @@
   import { getInstrument, loadInstruments } from '$lib/data/instruments';
   import { lotsForRow, fmtLots } from '$lib/data/lotsForRow';
   import { page } from '$app/state';
-  import { priceFmt, pctFmt, aggCompact, aggFmtGrid, pctFmtGrid } from '$lib/format';
+  import { priceFmt, pctFmt, aggFmtGrid, pctFmtGrid } from '$lib/format';
   import NavCard from '$lib/NavCard.svelte';
   import AlgoTabs from '$lib/AlgoTabs.svelte';
   import { accountDisplayOrder, sortAccountsBy } from '$lib/data/accountSort.js';
@@ -87,11 +87,16 @@
   import { fetchHistoryPnlByAccountMonth } from '$lib/api';
   import MultiSelect from '$lib/MultiSelect.svelte';
   import EmptyState from '$lib/EmptyState.svelte';
-  import { exportRowsToCsv } from '$lib/utils/csvExport.js';
   import {
     buildPnlByAccountMonthParams, normalizePnlByAccountMonthResponse,
     buildPivotRows, formatMonthLabel,
   } from '$lib/data/historicalPnlByMonth.js';
+  // agAggFmt is the theme-agnostic '—'-for-null / aggCompact valueFormatter
+  // (pure function, no DOM/theme coupling) already used by NavBreakdown —
+  // reused here verbatim instead of duplicating it, so the historical
+  // pivot's null-vs-zero rendering matches every other aggregate grid
+  // in the app (see historicalPnlByMonth.js's own null/zero invariant).
+  import { agAggFmt } from '$lib/data/algoGridUtils.js';
 
   // ModuleRegistry is registered inside onMount after the dynamic import.
 
@@ -1576,7 +1581,7 @@
     _perfLtpTimers.clear();
     _perfFlash.dispose();
     [fundsGrid, navGrid, holdingsSummaryGrid, holdingsAllGrid,
-     positionsSummaryGrid, positionsAllGrid]
+     positionsSummaryGrid, positionsAllGrid, histPnlGrid]
       .forEach(g => g?.destroy());
   });
 
@@ -1620,9 +1625,14 @@
     showHistoricalPnl && !!$authStore.user && hasCap('view_audit', _histCaps, _histRole)
   );
 
-  // Account/Month multiselect state — empty array = "all" (server-side
-  // default), matching the Account-scope filter convention above.
-  let _histAccounts = $state(/** @type {string[]} */ ([]));
+  // Account filter — UNIFIED with the page-level `selectedAccounts`
+  // (the same AccountMultiSelect bound at the head of the timestamp
+  // row, already scoping Funds/NAV/Positions/Holdings below). This
+  // container used to carry its own independent Account multiselect;
+  // removed so there is exactly one account picker on the page, per
+  // the operator's "don't build a second, parallel account-selection
+  // UI when one already exists" instruction. Month stays its own
+  // control — nothing else on this page needs a month filter.
   let _histMonths   = $state(/** @type {string[]} */ ([]));
   // Last successful response — kept on a fetch failure so a transient
   // network blip never blanks an already-rendered table (see the
@@ -1651,7 +1661,7 @@
     _histLoading = true;
     try {
       const params = buildPnlByAccountMonthParams({
-        accounts: _histAccounts, months: _histMonths,
+        accounts: selectedAccounts, months: _histMonths,
       });
       const resp = await fetchHistoryPnlByAccountMonth(params);
       if (gen !== _histReqGen) return; // superseded by a newer filter change
@@ -1672,75 +1682,149 @@
   }
 
   // Re-fetch whenever the container becomes visible, or either filter
-  // changes. Server does the filtering (available_accounts/
-  // available_months on every response are always the FULL unfiltered
-  // set, so the multiselect option lists never shrink as the operator
-  // narrows accounts/months — no separate unfiltered fetch is needed).
+  // changes. `selectedAccounts` is the page-level shared filter (see
+  // above); `_histMonths` is this container's own. Server does the
+  // filtering (available_months on every response is always the FULL
+  // unfiltered set, so the Month multiselect's own option list never
+  // shrinks as the operator narrows months — no separate unfiltered
+  // fetch is needed).
   $effect(() => {
     if (!_canViewHistoricalPnl) return;
     // Referenced for their reactive dependency — re-run on any change.
-    _histAccounts; _histMonths;
+    selectedAccounts; _histMonths;
     _loadHistoricalPnl();
   });
 
-  /** Filtered month rows for display — the CardHeader Search control
-   *  narrows by a case-insensitive substring match on the formatted
-   *  month label (e.g. typing "apr" keeps only "Apr 2026" rows). */
-  const _histDisplayRows = $derived.by(() => {
-    const rows = _histPivot.monthRows;
-    const q = _histSearch.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter((r) => formatMonthLabel(r.month).toLowerCase().includes(q));
-  });
+  // ── ag-Grid rendering — "look like the Breakdown grid" ───────────────
+  // Operator: "make historical performance container to look like
+  // breakdown container. the grid to look breakdown grid for cell
+  // decoration, borders, alignment, total row decoration. reuse the
+  // code." The reference is THIS page's own "Breakdown" cards
+  // (positionsAllGrid / holdingsAllGrid, `title="Breakdown"` above) —
+  // same cream `ag-theme-ramboq` theme, same CardHeader shell, already
+  // on this exact page. Rather than imitate their look with new CSS,
+  // this grid is built with the SAME `makeGrid()` factory, the SAME
+  // `ag-theme-quartz {theme}` class, and the SAME `pnlCls`/`numericHdr`/
+  // `RA`/`defaultCol` helpers those grids use — so the outer border,
+  // navy header, cell dividers, zebra striping, and totals-row
+  // decoration all come from the one shared `.ag-theme-ramboq` CSS
+  // block (app.css) instead of a second, duplicated copy of it.
+  //
+  // One deliberate deviation from byte-for-byte parity: value cells use
+  // `agAggFmt` (renders `null` as '—'), not this page's own local
+  // `aggFmtGrid` (renders `null` as '', which the Breakdown grids use
+  // for their own numeric columns). historicalPnlByMonth.js's own
+  // contract requires an absent (account, month) cell to render as '—',
+  // never blank or '0' — a backfill is actively filling historical
+  // gaps, and either alternative would misread as "confirmed data".
+  // Both declared $state — this section is mounted behind
+  // `{#if _canViewHistoricalPnl}`, and grid creation happens lazily in
+  // a reactive $effect (not synchronously in onMount, the way the
+  // always-mounted Breakdown grids above are created). A plain `let`
+  // here (NavBreakdown.svelte's `_pGrid`/etc. convention) only keeps
+  // working there because a continuous external store poll happens to
+  // re-trigger its row-update effects regardless of creation timing —
+  // this container has no such poll (one-shot fetch per filter
+  // change), so without `$state` a fetch that resolves before the
+  // lazy ag-Grid module import finishes would populate `_histGridRows`
+  // while nothing is listening, and the grid would never receive it.
+  // `histPnlEl` mirrors NavBreakdown's own `$state(null)` element refs
+  // (`_pEl`/`_mEl`/…) for the identical reason: `bind:this` must be
+  // reactive for the creation effect below to notice the element.
+  /** @type {HTMLElement|null} */
+  let histPnlEl = $state(null);
+  /** @type {import('ag-grid-community').GridApi|null} */
+  let histPnlGrid = $state.raw(null);
 
-  function _histCell(v) {
-    return v == null ? '—' : aggCompact(v);
-  }
+  /** Account columns are dynamic — one per `_histPivot.accounts`,
+   *  which changes as the shared account filter narrows/widens. */
+  const _histColDefs = $derived.by(() => [
+    { field: 'month', headerName: 'Month', flex: 1.3, minWidth: 92 },
+    ..._histPivot.accounts.map((a) => ({
+      field: a, headerName: a, flex: 1, minWidth: 68,
+      type: 'numericColumn', headerClass: numericHdr,
+      cellClass: pnlCls, valueFormatter: agAggFmt,
+    })),
+    { field: 'monthTotal', headerName: 'Month Total', flex: 1, minWidth: 96,
+      type: 'numericColumn', headerClass: numericHdr,
+      cellClass: pnlCls, valueFormatter: agAggFmt },
+  ]);
 
-  /** Sign-aware cell color. `--c-long`/`--c-short` (#4ade80/#f87171) are
-   *  the dark-theme neon palette — fine on the algo navy background,
-   *  but ~1.7:1 contrast against this page's #fffdf8 cream background
-   *  (well under WCAG's 4.5:1 floor). Reuses the EXACT light-theme
-   *  values `.ag-theme-ramboq .pnl-gain`/`.pnl-loss` already define in
-   *  app.css (#065f46 / #991b1b) instead of inventing a new color, so
-   *  this pivot's P&L tone matches every other P&L cell on this same
-   *  public page. `isDark` (ag-theme-algo) keeps the neon pair for the
-   *  one hypothetical future dark-theme embed. */
-  function _histSignColor(v) {
-    if (v == null) return '';
-    if (isDark) return v >= 0 ? 'var(--c-long)' : 'var(--c-short)';
-    return v >= 0 ? '#065f46' : '#991b1b';
-  }
+  const _histGridRows = $derived.by(() => _histPivot.monthRows.map((r) => {
+    /** @type {Record<string, any>} */
+    const row = { month: formatMonthLabel(r.month) };
+    for (const a of _histPivot.accounts) row[a] = r.cellsByAccount[a];
+    row.monthTotal = r.monthTotal;
+    return row;
+  }));
 
-  /** CSV export — Month + one column per account + Month Total, plus
-   *  the Account Total and Grand Total rows, matching the on-screen
-   *  pivot exactly. Absent cells export as '' (blank), not the
-   *  display-only '—' glyph, so the file stays spreadsheet-friendly. */
-  function _histDownloadCsv() {
+  /** Account Total + Grand Total — pinned bottom, same as every other
+   *  grid's single TOTAL row (`_applyPinnedTotal`), except this pivot
+   *  has two tiers. Both share the shared `.ag-row.totals-row` class
+   *  (bold, uppercase, champagne-on-navy) via the `getRowClass`
+   *  override passed to `makeGrid()` below — matching the Breakdown
+   *  grid's TOTAL-row decoration exactly, including the automatic
+   *  UPPERCASE text-transform (labels stay "Account Total"/"Grand
+   *  Total" in source; the CSS renders them uppercase). Pinned rows are
+   *  not subject to `quickFilterText`, so — like the old hand-rolled
+   *  table — they stay visible regardless of the Search box. */
+  const _histPinnedRows = $derived.by(() => {
     const accts = _histPivot.accounts;
-    const fmtCell = (v) => (v == null ? '' : String(v));
-    const columns = [
-      { header: 'Month', key: 'month' },
-      ...accts.map((a) => ({ header: a, key: a, format: fmtCell })),
-      { header: 'Month Total', key: 'monthTotal', format: fmtCell },
-    ];
-    const rows = _histPivot.monthRows.map((r) => {
-      /** @type {Record<string, any>} */
-      const row = { month: formatMonthLabel(r.month) };
-      for (const a of accts) row[a] = r.cellsByAccount[a];
-      row.monthTotal = r.monthTotal;
-      return row;
-    });
     const acctTotalRow = { month: 'Account Total' };
     for (const a of accts) acctTotalRow[a] = _histNorm.account_totals[a] ?? null;
     acctTotalRow.monthTotal = null;
-    rows.push(acctTotalRow);
     const grandRow = { month: 'Grand Total' };
     for (const a of accts) grandRow[a] = null;
     grandRow.monthTotal = _histNorm.grand_total;
-    rows.push(grandRow);
-    exportRowsToCsv(rows, columns, 'historical-performance.csv');
-  }
+    return [acctTotalRow, grandRow];
+  });
+
+  /** Lazy grid lifecycle — mirrors the `_pGrid`/`_mGrid`/… pattern in
+   *  NavBreakdown.svelte: create once the element is bound, destroy +
+   *  null the handle if the element goes away (e.g. `_canViewHistoricalPnl`
+   *  flips false and the `{#if}` around the whole section unmounts),
+   *  so a later remount creates a fresh grid instead of reusing a
+   *  stale/destroyed handle. */
+  $effect(() => {
+    if (!_agGridReady || !histPnlEl) {
+      if (histPnlGrid) { try { histPnlGrid.destroy(); } catch (_) {} histPnlGrid = null; }
+      return;
+    }
+    if (histPnlGrid) return;
+    histPnlGrid = makeGrid(histPnlEl, _histColDefs, [], null, {
+      getRowClass: (p) => {
+        const m = p.data?.month;
+        return (m === 'Account Total' || m === 'Grand Total') ? 'totals-row' : '';
+      },
+      // `makeGrid()`'s own default `getRowId` keys on `tradingsymbol`/
+      // `account` (positions/holdings row shape) — this pivot's rows
+      // have neither, so every row (pinned rows included) would collide
+      // on id `''` and the rowData diff would collapse to one row.
+      // Month labels ("Jan 2026", …) plus the two literal total labels
+      // are all unique, so `month` alone is a safe row id here.
+      getRowId: ({ data }) => data?.month ?? '',
+    });
+  });
+
+  $effect(() => {
+    try { histPnlGrid?.setGridOption('columnDefs', _histColDefs); } catch (_) {}
+  });
+
+  $effect(() => {
+    if (!histPnlGrid) return;
+    try {
+      histPnlGrid.setGridOption('rowData', _histGridRows);
+      histPnlGrid.setGridOption('pinnedBottomRowData', _histPinnedRows);
+    } catch (_) {}
+  });
+
+  // Search box — same `quickFilterText` wiring as `_filterPositions` /
+  // `_filterHoldings` above (the Breakdown grids' own CardHeader Search
+  // convention), replacing the old hand-rolled JS substring filter.
+  $effect(() => {
+    const v = _histSearch;
+    try { histPnlGrid?.setGridOption('quickFilterText', v); } catch (_) {}
+  });
 </script>
 
 <div class="perf-root" class:perf-dark={isDark}>
@@ -1925,7 +2009,7 @@
     showControls={showGridControls}
     onDownload={() => positionsAllGrid?.exportDataAsCsv({ fileName: 'positions.csv' })}
   />
-  <div bind:this={positionsAllEl} class="ag-theme-quartz {theme} w-full"></div>
+  <div bind:this={positionsAllEl} class="ag-theme-quartz {theme} w-full" data-testid="positions-breakdown-grid"></div>
 </section>
 
 <section class="perf-grid-card"
@@ -1959,33 +2043,38 @@
       bind:filter={_histSearch}
       label="Historical Performance"
       showControls={true}
-      onDownload={_histDownloadCsv}
-    />
-    <div class="hist-pnl-filters">
-      <div class="hist-pnl-select">
-        <span class="hist-pnl-select-lbl">Account</span>
-        <MultiSelect
-          bind:value={_histAccounts}
-          options={_histNorm.available_accounts.map((a) => ({ value: a, label: a }))}
-          placeholder="All accounts"
-          theme={compactHeader ? 'dark' : 'light'}
-          ariaLabel="Filter by account" />
-      </div>
-      <div class="hist-pnl-select">
-        <span class="hist-pnl-select-lbl">Month</span>
-        <MultiSelect
-          bind:value={_histMonths}
-          options={_histNorm.available_months.map((m) => ({ value: m, label: formatMonthLabel(m) }))}
-          placeholder="All months"
-          theme={compactHeader ? 'dark' : 'light'}
-          ariaLabel="Filter by month" />
-      </div>
-      {#if _histLoading}
-        <span class="hist-pnl-loading" role="status" aria-live="polite">Loading…</span>
-      {/if}
-    </div>
+      loading={_histLoading}
+      onDownload={() => histPnlGrid?.exportDataAsCsv({
+        fileName: 'historical-performance.csv',
+        // ag-Grid's CSV export applies each column's valueFormatter by
+        // default — that would export "1.23L" / "—" instead of a raw
+        // number, unlike the old hand-rolled `_histDownloadCsv` (which
+        // deliberately exported raw numbers, '' for an absent cell, so
+        // the file stays spreadsheet-friendly). processCellCallback
+        // restores that: the raw numeric value, or '' when absent.
+        processCellCallback: (p) => p.value ?? '',
+      })}
+    >
+      {#snippet middle()}
+        <!-- Month filter — moved into the header's middle zone, same
+             placement convention as the derivatives Legs/Paired/Exp
+             Close view-picker (`.cand-view-select` in that page's
+             CardHeader middle snippet). Account filter is gone — the
+             page-level AccountMultiSelect (above) now drives this
+             container too; see `selectedAccounts` in `_loadHistoricalPnl`. -->
+        <div class="hist-pnl-select">
+          <span class="hist-pnl-select-lbl">Month</span>
+          <MultiSelect
+            bind:value={_histMonths}
+            options={_histNorm.available_months.map((m) => ({ value: m, label: formatMonthLabel(m) }))}
+            placeholder="All months"
+            theme={compactHeader ? 'dark' : 'light'}
+            ariaLabel="Filter by month" />
+        </div>
+      {/snippet}
+    </CardHeader>
 
-    {#if _histDisplayRows.length === 0}
+    {#if _histPivot.monthRows.length === 0}
       <EmptyState
         variant="compact"
         message={_histLoading
@@ -1993,61 +2082,18 @@
           : _histFailed
             ? "Couldn't load historical P&L — try again."
             : 'No historical P&L data for the current filter.'} />
-    {:else}
-      <div class="hist-pnl-table-wrap">
-        <table class="hist-pnl-table">
-          <thead>
-            <tr>
-              <th class="hist-pnl-th-month">Month</th>
-              {#each _histPivot.accounts as acct}
-                <th class="hist-pnl-th-num">{acct}</th>
-              {/each}
-              <th class="hist-pnl-th-num">Month Total</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each _histDisplayRows as row (row.month)}
-              {@const mt = row.monthTotal}
-              <tr>
-                <td class="hist-pnl-td-month">{formatMonthLabel(row.month)}</td>
-                {#each _histPivot.accounts as acct}
-                  {@const v = row.cellsByAccount[acct]}
-                  <td class="hist-pnl-td-num"
-                      style:color={_histSignColor(v)}>
-                    {_histCell(v)}
-                  </td>
-                {/each}
-                <td class="hist-pnl-td-num hist-pnl-td-total"
-                    style:color={_histSignColor(mt)}>
-                  {_histCell(mt)}
-                </td>
-              </tr>
-            {/each}
-            <tr class="hist-pnl-row-subtotal">
-              <td class="hist-pnl-td-month">Account Total</td>
-              {#each _histPivot.accounts as acct}
-                {@const v = _histNorm.account_totals[acct] ?? null}
-                <td class="hist-pnl-td-num"
-                    style:color={_histSignColor(v)}>
-                  {_histCell(v)}
-                </td>
-              {/each}
-              <td class="hist-pnl-td-num">—</td>
-            </tr>
-            <tr class="hist-pnl-row-grand">
-              <td class="hist-pnl-td-month">Grand Total</td>
-              {#each _histPivot.accounts as _acct}
-                <td class="hist-pnl-td-num">—</td>
-              {/each}
-              <td class="hist-pnl-td-num hist-pnl-td-total"
-                  style:color={_histSignColor(_histNorm.grand_total)}>
-                {_histCell(_histNorm.grand_total)}
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
     {/if}
+    <!-- Grid div stays mounted unconditionally (never behind an {#if})
+         so `histPnlGrid` survives an empty-rows transition — hiding it
+         with class:hidden, not unmounting, is what lets the lazy grid
+         lifecycle effect above reuse the same instance across re-fetches.
+         ag-theme-quartz {theme} is the EXACT class the Breakdown grids
+         below use — same cream `.ag-theme-ramboq` border/header/cell/
+         totals-row CSS, reused verbatim rather than re-implemented. -->
+    <div bind:this={histPnlEl}
+         class="ag-theme-quartz {theme} w-full"
+         class:hidden={_histPivot.monthRows.length === 0}
+         data-testid="hist-pnl-grid"></div>
   </section>
 {/if}
 
@@ -2393,29 +2439,30 @@
     .acct-multi { width: 6rem; }
   }
 
-  /* ── Historical Performance (view_audit-gated pivot) ──────────────────
-     Cream-theme tokens only — this page never renders this container on
-     the dark/algo theme (PerformancePage is mounted exactly once, on the
-     public /performance route). --card-* tokens come from .card-theme-
-     cream so the palette stays correct if a future dark-theme embed ever
-     flips compactHeader. --c-long/--c-short are :root-level tokens (not
-     theme-scoped), safe to use directly for the profit/loss sign. */
+  /* ── Historical Performance ────────────────────────────────────────
+     2026-11-28: converted from a hand-rolled <table> with its own CSS
+     to a real ag-Grid using the exact same `ag-theme-quartz {theme}`
+     class + `makeGrid()` factory as the "Breakdown" cards above
+     (positionsAllEl / holdingsAllEl) — per the operator's "reuse the
+     code" instruction. The outer border, navy header, cell dividers,
+     zebra striping, numeric right-alignment, and TOTAL-row decoration
+     (bold + uppercase + champagne-on-navy) all come from the one
+     shared `.ag-theme-ramboq` CSS block (above in this file) — nothing
+     here duplicates it. Only the Month filter's own small header-zone
+     wrapper is still bespoke, since no shared component owns that. */
   .perf-hist-pnl {
     margin-top: 0.5rem;
   }
-  .hist-pnl-filters {
-    display: flex;
-    align-items: center;
-    gap: 0.6rem;
-    flex-wrap: wrap;
-    margin: 0.4rem 0 0.6rem;
-  }
+  /* Month filter — lives in CardHeader's `middle` zone (see markup),
+     same placement convention as the derivatives Legs/Paired/Exp
+     Close view-picker's `.cand-view-select` wrapper on that page's own
+     CardHeader. */
   .hist-pnl-select {
     display: flex;
     align-items: center;
     gap: 0.35rem;
     /* Fixed width wrapper — MultiSelect itself is width:100% and will
-       otherwise claim the whole filter row on a narrow viewport. */
+       otherwise claim the whole header row on a narrow viewport. */
     width: 9.5rem;
     min-width: 0;
   }
@@ -2427,61 +2474,8 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
   }
-  .hist-pnl-loading {
-    font-size: var(--fs-sm);
-    color: var(--card-muted-text, #736448);
-    font-family: var(--font-numeric);
-  }
   @media (max-width: 639px) {
-    .hist-pnl-select { width: 7.5rem; }
-  }
-
-  /* Table scrolls horizontally on its own — the outer page must not
-     overflow (mobile viewport rule) even with several account columns. */
-  .hist-pnl-table-wrap {
-    overflow-x: auto;
-    max-width: 100%;
-  }
-  .hist-pnl-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-family: var(--font-numeric);
-    font-size: var(--fs-sm);
-    white-space: nowrap;
-  }
-  .hist-pnl-table th,
-  .hist-pnl-table td {
-    padding: 0.3rem 0.6rem;
-    border-bottom: 1px solid var(--card-ts-divider, #d8d4cc);
-    text-align: right;
-  }
-  .hist-pnl-th-month,
-  .hist-pnl-td-month {
-    text-align: left;
-    color: var(--card-active-row-text, #1a2744);
-  }
-  .hist-pnl-table th {
-    font-weight: 700;
-    text-transform: uppercase;
-    font-size: var(--fs-xs);
-    letter-spacing: 0.04em;
-    color: var(--card-muted-text, #736448);
-  }
-  .hist-pnl-td-num {
-    font-variant-numeric: tabular-nums;
-  }
-  .hist-pnl-td-total {
-    font-weight: 700;
-  }
-  /* Account Total / Grand Total — bold + amber top border, matching
-     this page's own TOTAL-row convention for summary rows. */
-  .hist-pnl-row-subtotal td,
-  .hist-pnl-row-grand td {
-    font-weight: 700;
-    border-top: 1px solid var(--card-active-border, rgba(212, 146, 12, 0.5));
-  }
-  .hist-pnl-row-grand td {
-    background: var(--card-active-row-bg, rgba(212, 146, 12, 0.13));
+    .hist-pnl-select { width: 7rem; }
   }
 
   /* Funds & NAV tabs — sub-tab strip rendered by AlgoTabs. The

@@ -8,6 +8,26 @@
  * via canned fixtures — the real table is actively being backfilled on
  * dev/prod right now, so asserting against live data would be flaky.
  *
+ * 2026-11-28 restyle — the container was converted from a hand-rolled
+ * <table> to a real ag-Grid, built with the SAME `makeGrid()` factory and
+ * `ag-theme-quartz {theme}` class as this page's own "Breakdown" cards
+ * (positionsAllEl / holdingsAllEl, `data-testid="positions-breakdown-grid"`)
+ * — per the operator's "make it look like the Breakdown container ...
+ * reuse the code" instruction. This spec was rewritten to match: ag-Grid
+ * locators instead of <table>/<tr>/<td>, and several assertions now
+ * compare this grid's COMPUTED STYLE against the reference Breakdown
+ * grid directly, rather than a hardcoded literal — so a future palette
+ * change to `.ag-theme-ramboq` can't silently desync the two without
+ * failing this spec.
+ *
+ * Same pass also unified the Account filter: the container's own
+ * independent Account multiselect was removed, and the page-level
+ * `AccountMultiSelect` (shared with Funds/NAV/Positions/Holdings below)
+ * now drives this container's `accounts=` param too. The Month
+ * multiselect stayed container-specific, but moved into the CardHeader's
+ * `middle` zone (next to the title), matching the derivatives Legs/
+ * Paired/Exp Close view-picker's header placement convention.
+ *
  * Auth / RBAC note: the container is gated on hasCap('view_audit', ...).
  * `userRole`/`userCaps` are populated ONLY by bootstrapRBAC(), which is
  * called exclusively from the (algo) layout's onMount — the public
@@ -30,13 +50,20 @@
  * Five quality dimensions (per project convention):
  *  1. SSOT   — table headers/rows/totals all read from the ONE mocked
  *              response; no second hand-computed total in the test
- *              that could silently drift from the fixture.
+ *              that could silently drift from the fixture. Border/
+ *              zebra/totals-row/alignment assertions read the LIVE
+ *              Breakdown grid's own computed style, never a literal.
  *  2. Perf   — fully mocked; no live-backend round trips.
- *  3. Stale  — n/a (new feature, no legacy code path to grep for).
- *  4. Reuse  — exercises the real MultiSelect/CardHeader/EmptyState
- *              components the page imports; no bespoke picker.
- *  5. UX     — absent-cell '—' vs real-zero '0' distinction, and a
- *              375px viewport overflow check.
+ *  3. Stale  — the old `.hist-pnl-table`/`.hist-pnl-row-*` selectors and
+ *              the container's own "Filter by account" picker are gone;
+ *              every selector below targets the real ag-Grid DOM or the
+ *              shared page-level account picker.
+ *  4. Reuse  — exercises the real MultiSelect/AccountMultiSelect/
+ *              CardHeader/EmptyState components the page imports; no
+ *              bespoke picker remains for Account.
+ *  5. UX     — absent-cell '—' vs real-zero '0' distinction, TOTAL-row
+ *              decoration, Month-column left-alignment, numeric
+ *              right-alignment, and a 375px viewport overflow check.
  */
 
 import { test, expect } from '@playwright/test';
@@ -91,11 +118,8 @@ const WHOAMI_ADMIN = {
  * most-recently-registered matching handler first.
  *
  * @param {import('@playwright/test').Page} page
- * @returns {{ getLastPnlUrl: () => string }}
  */
 async function mockEverything(page) {
-  let lastPnlUrl = '';
-
   // Generic safety net for every other endpoint the (algo) shell and
   // PerformancePage's own loadAll() touch (broker health, market
   // status, conn status, holdings/positions/funds/nav, settings,
@@ -113,14 +137,24 @@ async function mockEverything(page) {
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(WHOAMI_ADMIN) });
   });
 
+  // Page-level AccountMultiSelect's own option list — PerformancePage
+  // derives `accounts` (the picker's options) from rawPositions/
+  // rawHoldings/rawFunds ROW-level `.account`, not `summary` (see
+  // `applyData()`'s `allAccts` build). Two accounts matching the
+  // historical fixtures above, so picking one of them in the SHARED
+  // picker is meaningful here too.
+  await page.route('**/api/positions**', (route) => {
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ rows: [{ account: 'Z1####' }, { account: 'Z2####' }], summary: [] }),
+    });
+  });
+
   await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
-    lastPnlUrl = route.request().url();
-    const u = new URL(lastPnlUrl);
+    const u = new URL(route.request().url());
     const body = u.searchParams.get('accounts') ? FIXTURE_FILTERED_Z1 : FIXTURE_ALL;
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
   });
-
-  return { getLastPnlUrl: () => lastPnlUrl };
 }
 
 /** Navigate to a light (algo) page (triggers bootstrapRBAC in the
@@ -140,6 +174,19 @@ async function navigateToPerformanceViaShortcut(page) {
   await page.waitForURL('**/performance', { timeout: 10_000 });
 }
 
+/** The historical-performance grid's root element (ag-Grid mounts
+ *  .ag-header-cell / .ag-row / .ag-cell inside it — no <table>). */
+function histGrid(page) {
+  return page.locator('[data-testid="hist-pnl-grid"]');
+}
+
+/** The reference "Breakdown" grid this container is styled to match —
+ *  the Positions tab's own Breakdown card, visible by default
+ *  (`activeTab` defaults to 'positions'). */
+function referenceBreakdownGrid(page) {
+  return page.locator('[data-testid="positions-breakdown-grid"]');
+}
+
 test.describe('PerformancePage — Historical Performance container', () => {
 
   test.beforeEach(async ({ page }) => {
@@ -154,68 +201,118 @@ test.describe('PerformancePage — Historical Performance container', () => {
     await expect(heading).toBeVisible({ timeout: 10_000 });
   });
 
-  test('both multiselects default to "All accounts" / "All months" with nothing pre-selected', async ({ page }) => {
+  test('has no Account picker of its own — only the Month multiselect, in the header', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
     await expect(page.getByText('Historical Performance', { exact: true })).toBeVisible({ timeout: 10_000 });
 
-    await expect(page.getByLabel('Filter by account')).toContainText('All accounts');
+    // Month filter is still here, still labeled the same way.
     await expect(page.getByLabel('Filter by month')).toContainText('All months');
+    // The container's own former "Filter by account" picker is gone —
+    // there is exactly one account picker on the page (the shared one).
+    await expect(page.getByLabel('Filter by account')).toHaveCount(0);
+    await expect(page.getByLabel('Filter by broker account')).toHaveCount(1);
   });
 
-  test('table header shows Month, the mocked accounts, and Month Total', async ({ page }) => {
+  test('grid header shows Month, the mocked accounts, and Month Total', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
-    const table = page.locator('.hist-pnl-table');
-    await expect(table).toBeVisible({ timeout: 10_000 });
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
 
-    const headers = table.locator('thead th');
-    await expect(headers).toHaveCount(4); // Month, Z1####, Z2####, Month Total
-    await expect(headers.nth(0)).toHaveText('Month');
-    await expect(headers.nth(1)).toHaveText('Z1####');
-    await expect(headers.nth(2)).toHaveText('Z2####');
-    await expect(headers.nth(3)).toHaveText('Month Total');
+    // ag-Grid positions header cells with absolute `left:` offsets, not
+    // DOM source order (confirmed: DOM insertion order can legitimately
+    // differ from visual left-to-right order once a later
+    // `setGridOption('columnDefs', …)` call rebuilds a column) — so
+    // locate each header by its own `col-id`, never `.nth()`.
+    await expect(grid.locator('.ag-header-cell')).toHaveCount(4); // Month, Z1####, Z2####, Month Total
+    await expect(grid.locator('.ag-header-cell[col-id="month"]')).toContainText('Month');
+    await expect(grid.locator('.ag-header-cell[col-id="Z1####"]')).toContainText('Z1####');
+    await expect(grid.locator('.ag-header-cell[col-id="Z2####"]')).toContainText('Z2####');
+    await expect(grid.locator('.ag-header-cell[col-id="monthTotal"]')).toContainText('Month Total');
   });
 
-  test('Account Total and Grand Total rows render the fixture totals', async ({ page }) => {
+  test('Account Total and Grand Total rows render the fixture totals, pinned and uppercase', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
-    const table = page.locator('.hist-pnl-table');
-    await expect(table).toBeVisible({ timeout: 10_000 });
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
 
-    const acctTotalRow = table.locator('tr.hist-pnl-row-subtotal');
+    const acctTotalRow = grid.locator('.ag-row', { hasText: 'Account Total' });
     await expect(acctTotalRow).toBeVisible();
-    await expect(acctTotalRow).toContainText('Account Total');
-    // Z1#### account_total = 39000 → $lib/format.js's aggCompact renders
-    // the K-suffix form "39K" ((1,000 ≤ |v| < 100,000) → round(v/1000)+'K').
+    await expect(acctTotalRow).toHaveClass(/totals-row/);
+    // Z1#### account_total = 39000 → $lib/data/algoGridUtils.js's
+    // agAggFmt → aggCompact renders the K-suffix form "39K".
     await expect(acctTotalRow).toContainText('39K');
+    // Pinned-bottom rows are not subject to the Search box's
+    // quickFilterText — same "always visible" contract the old
+    // hand-rolled table had.
+    await expect(acctTotalRow).toHaveClass(/ag-row-pinned/);
 
-    const grandRow = table.locator('tr.hist-pnl-row-grand');
+    const grandRow = grid.locator('.ag-row', { hasText: 'Grand Total' });
     await expect(grandRow).toBeVisible();
-    await expect(grandRow).toContainText('Grand Total');
+    await expect(grandRow).toHaveClass(/totals-row/);
     await expect(grandRow).toContainText('48K');
+    await expect(grandRow).toHaveClass(/ag-row-pinned/);
+
+    // Uppercase comes from the shared `.ag-row.totals-row` CSS
+    // (text-transform), not from the label text itself — confirm the
+    // computed style, since Playwright's own text matchers read the
+    // raw (un-transformed) DOM text node.
+    await expect(acctTotalRow).toHaveCSS('text-transform', 'uppercase');
+    await expect(acctTotalRow).toHaveCSS('font-weight', '700');
   });
 
   test('an absent (account, month) cell renders "—", never "0" or blank', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
-    const table = page.locator('.hist-pnl-table');
-    await expect(table).toBeVisible({ timeout: 10_000 });
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
 
-    // Z2#### has no cell for 2026-11 in FIXTURE_ALL. Find the Nov 2026
-    // row and read its Z2#### cell (3rd <td>, after Month + Z1####).
-    const novRow = table.locator('tbody tr', { hasText: 'Nov 2026' });
+    // Z2#### has no cell for 2026-11 in FIXTURE_ALL.
+    const novRow = grid.locator('.ag-row', { hasText: 'Nov 2026' });
     await expect(novRow).toBeVisible();
-    const z2Cell = novRow.locator('td').nth(2);
+    const z2Cell = novRow.locator('[col-id="Z2####"]');
     await expect(z2Cell).toHaveText('—');
 
     // Sanity: Z1#### (a genuinely present, negative value) in the SAME
     // row is NOT '—'.
-    const z1Cell = novRow.locator('td').nth(1);
+    const z1Cell = novRow.locator('[col-id="Z1####"]');
     await expect(z1Cell).not.toHaveText('—');
   });
 
-  test('picking an account sends accounts= to the endpoint and narrows the table', async ({ page }) => {
+  test('a genuine realized_pnl of 0.0 renders "0.00", never "—"', async ({ page }) => {
+    const FIXTURE_WITH_ZERO = {
+      cells: [
+        { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
+        { account: 'Z2####', month: '2026-10', realized_pnl: 0 }, // genuine flat/break-even month
+      ],
+      accounts: ['Z1####', 'Z2####'],
+      months: ['2026-10'],
+      available_accounts: ['Z1####', 'Z2####'],
+      available_months: ['2026-10'],
+      month_totals: { '2026-10': 50000 },
+      account_totals: { 'Z1####': 50000, 'Z2####': 0 },
+      grand_total: 50000,
+    };
+    await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(FIXTURE_WITH_ZERO) });
+    });
+
     await navigateToPerformanceViaShortcut(page);
-    const table = page.locator('.hist-pnl-table');
-    await expect(table).toBeVisible({ timeout: 10_000 });
-    await expect(table.locator('thead th')).toHaveCount(4);
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+
+    const octRow = grid.locator('.ag-row', { hasText: 'Oct 2026' });
+    const z2Cell = octRow.locator('[col-id="Z2####"]');
+    // agAggFmt → aggCompact → $lib/format.js's _decFmt for |v| < 1000 —
+    // "0.00", 2 decimal places, the SAME convention every other
+    // agAggFmt-formatted cell in the app renders a real zero with.
+    await expect(z2Cell).toHaveText('0.00');
+    await expect(z2Cell).not.toHaveText('—');
+  });
+
+  test('picking an account in the SHARED page-level picker sends accounts= and narrows the grid', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+    await expect(grid.locator('.ag-header-cell')).toHaveCount(4);
 
     let requestedAccounts = null;
     page.on('request', (req) => {
@@ -225,21 +322,91 @@ test.describe('PerformancePage — Historical Performance container', () => {
       }
     });
 
-    await page.getByLabel('Filter by account').click();
+    // The shared top-level picker, NOT a container-local one — this is
+    // the whole point of the unification.
+    await page.getByLabel('Filter by broker account').click();
     await page.locator('.rbq-multi-option-label', { hasText: 'Z1####' }).click();
-    // Close the dropdown panel so it doesn't obscure the table.
+    // Close the dropdown panel so it doesn't obscure the grid.
     await page.keyboard.press('Escape');
 
     // The narrowed response (FIXTURE_FILTERED_Z1) has only 1 account column.
-    await expect(table.locator('thead th')).toHaveCount(3, { timeout: 8000 }); // Month, Z1####, Month Total
+    await expect(grid.locator('.ag-header-cell')).toHaveCount(3, { timeout: 8000 }); // Month, Z1####, Month Total
     expect(requestedAccounts).toBe('Z1####');
+  });
+
+  // ── "Reuse the code" — cell decoration, borders, alignment match the
+  // real Breakdown grid, by computed style, not a hardcoded literal. ──
+  test('outer border and odd-row zebra background match the Breakdown grid', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    const reference = referenceBreakdownGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+    await expect(reference).toBeVisible({ timeout: 10_000 });
+
+    const [gridBorder, refBorder] = await Promise.all([
+      grid.evaluate((el) => getComputedStyle(el).borderTop),
+      reference.evaluate((el) => getComputedStyle(el).borderTop),
+    ]);
+    expect(gridBorder).toBe(refBorder);
+
+    const [gridRadius, refRadius] = await Promise.all([
+      grid.evaluate((el) => getComputedStyle(el).borderRadius),
+      reference.evaluate((el) => getComputedStyle(el).borderRadius),
+    ]);
+    expect(gridRadius).toBe(refRadius);
+
+    // Zebra striping — the odd-row background var comes through the
+    // SHARED `.ag-theme-ramboq` theme block (cream #f5f2eb), not the
+    // dark `--grid-row-alt-bg` token (that token is canonical only
+    // inside `.ag-theme-algo` — this page never mounts that theme).
+    // Comparing to the live reference grid's own odd row proves the
+    // two agree, regardless of which literal backs it.
+    const oddRowSelector = '.ag-row-odd';
+    const [gridOdd, refOdd] = await Promise.all([
+      grid.locator(oddRowSelector).first().evaluate((el) => getComputedStyle(el).backgroundColor),
+      reference.locator(oddRowSelector).first().evaluate((el) => getComputedStyle(el).backgroundColor),
+    ]);
+    expect(gridOdd).toBe(refOdd);
+  });
+
+  test('TOTAL-row background differs from a regular row, same as the Breakdown grid', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+
+    const totalBg = await grid.locator('.ag-row.totals-row').first()
+      .evaluate((el) => getComputedStyle(el).backgroundColor);
+    const bodyBg = await grid.locator('.ag-row:not(.totals-row)').first()
+      .evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(totalBg).not.toBe(bodyBg);
+  });
+
+  test('Month column is left-aligned; account/total columns are right-aligned, matching this grid\'s own numeric convention', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+
+    // No `type:'numericColumn'`/cellClass on the Month column — it falls
+    // through to ag-Grid's own default (no text-align override), which
+    // Chrome resolves to the logical default 'start' (== left for this
+    // LTR app), rather than the literal 'left' keyword — same default
+    // every other non-numeric identity column in the app renders with.
+    const monthCell = grid.locator('.ag-row').first().locator('[col-id="month"]');
+    await expect(monthCell).toHaveCSS('text-align', 'start');
+
+    // Account/Month Total columns carry `type:'numericColumn'`, which
+    // ag-Grid's built-in `.ag-right-aligned-cell` class renders with an
+    // explicit `text-align: right !important` (app.css) — the SAME
+    // class every numeric column in the Breakdown grids uses.
+    const acctCell = grid.locator('.ag-row').first().locator('[col-id="Z1####"]');
+    await expect(acctCell).toHaveCSS('text-align', 'right');
   });
 
   test('375px viewport: the page does not overflow horizontally', async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 800 });
     await navigateToPerformanceViaShortcut(page);
     await expect(page.getByText('Historical Performance', { exact: true })).toBeVisible({ timeout: 10_000 });
-    await expect(page.locator('.hist-pnl-table')).toBeVisible();
+    await expect(histGrid(page)).toBeVisible();
 
     const overflow = await page.evaluate(() => {
       const doc = document.documentElement;
@@ -275,35 +442,6 @@ test.describe('PerformancePage — Historical Performance container', () => {
 
     await expect(page.getByText('Historical Performance', { exact: true })).toHaveCount(0);
     expect(pnlHits).toBe(0);
-  });
-
-  // ── Real-zero vs absent — template-level proof, not just the Vitest unit ──
-  test('a genuine realized_pnl of 0.0 renders "0.00", never "—"', async ({ page }) => {
-    const FIXTURE_WITH_ZERO = {
-      cells: [
-        { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
-        { account: 'Z2####', month: '2026-10', realized_pnl: 0 }, // genuine flat/break-even month
-      ],
-      accounts: ['Z1####', 'Z2####'],
-      months: ['2026-10'],
-      available_accounts: ['Z1####', 'Z2####'],
-      available_months: ['2026-10'],
-      month_totals: { '2026-10': 50000 },
-      account_totals: { 'Z1####': 50000, 'Z2####': 0 },
-      grand_total: 50000,
-    };
-    await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
-      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(FIXTURE_WITH_ZERO) });
-    });
-
-    await navigateToPerformanceViaShortcut(page);
-    const table = page.locator('.hist-pnl-table');
-    await expect(table).toBeVisible({ timeout: 10_000 });
-
-    const octRow = table.locator('tbody tr', { hasText: 'Oct 2026' });
-    const z2Cell = octRow.locator('td').nth(2); // Month, Z1####, Z2####
-    await expect(z2Cell).toHaveText('0.00');
-    await expect(z2Cell).not.toHaveText('—');
   });
 
   // ── Logout regression — a confirmed gap in rbac.js (userCaps/userRole
