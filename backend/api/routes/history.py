@@ -10,8 +10,12 @@ GET /api/admin/history/tradebook    — broker_pnl_history where report_type='tr
 GET /api/admin/history/ledger       — broker_pnl_history where report_type='ledger'
 GET /api/admin/history/pnl-summary  — broker_pnl_history pnl rows, grouped by
                                        (symbol_root, segment) win/loss aggregate
+GET /api/admin/history/pnl-by-account-month — broker_pnl_history pnl rows,
+                                       grouped by (account, month) pivot
+                                       (Performance page "Historical
+                                       Performance" container)
 
-All seven are cap-gated by `view_audit` — same gate as the audit log;
+All eight are cap-gated by `view_audit` — same gate as the audit log;
 designated / risk / admin only (broader than "admin-only" in the strict
 sense — intentional, matching this file's existing convention for a
 read-only surface).
@@ -271,6 +275,37 @@ class _PnlSummaryRow(msgspec.Struct):
 class PnlSummaryResponse(msgspec.Struct):
     rows:  list[_PnlSummaryRow]
     total: int
+
+
+class _PnlByAccountMonthCell(msgspec.Struct):
+    """One (account, month) data point, sourced from
+    `backend.api.algo.pnl_history.get_pnl_by_account_month()`'s already-
+    deduped `cells` dict. A month with no synced `report_type='pnl'` row
+    for this account simply never produces one of these — the frontend
+    pivot must treat an absent cell as unknown (render '—'), never as a
+    confirmed 0."""
+    account:      str      # masked form, e.g. 'Z1####'
+    month:        str      # 'YYYY-MM'
+    realized_pnl: float
+
+
+class PnlByAccountMonthResponse(msgspec.Struct):
+    """Account × month pivot for the Performance page's "Historical
+    Performance" container. `accounts`/`months` are the column/row
+    headers for the CURRENTLY FILTERED table (derived from `cells`
+    itself, so they can never disagree with what's actually rendered).
+    `available_accounts`/`available_months` are the FULL, unfiltered
+    set — this is what the Account/Month multiselects populate their own
+    option lists from, so narrowing the filter never also narrows what
+    the operator can pick next."""
+    cells:              list[_PnlByAccountMonthCell]
+    accounts:           list[str]            # filtered column set, sorted
+    months:             list[str]             # filtered row set, sorted ascending ('YYYY-MM')
+    available_accounts: list[str]            # full set, sorted
+    available_months:   list[str]            # full set, sorted ascending
+    month_totals:       dict[str, float]     # keyed by month, filtered set
+    account_totals:     dict[str, float]     # keyed by account, filtered set
+    grand_total:        float
 
 
 # ---------------------------------------------------------------------------
@@ -1313,6 +1348,63 @@ class HistoryController(Controller):
             result, account=account, segment=segment, expiry_from=ef, expiry_to=et,
         )
         return PnlSummaryResponse(rows=rows, total=len(rows))
+
+    @get("/pnl-by-account-month", guards=[cap_guard("view_audit")])
+    async def pnl_by_account_month(
+        self,
+        accounts: Optional[str] = None,   # comma-separated, raw or already-masked
+        months:   Optional[str] = None,   # comma-separated 'YYYY-MM'
+        broker:   Optional[str] = None,
+    ) -> PnlByAccountMonthResponse:
+        """Account × month pivot of realized P&L for the Performance
+        page's "Historical Performance" container — wraps
+        `backend.api.algo.pnl_history.get_pnl_by_account_month()`, which
+        reuses the IDENTICAL latest-pull-wins dedup rule `/realized-pnl`
+        and `/pnl-summary` use (see that function's own docstring) via a
+        shared subquery helper — never a bare `SUM(realized_pnl)`, which
+        would double-count an in-progress month re-pulled on a growing
+        range.
+
+        Imports from `backend.api.algo.pnl_history` directly, NOT via
+        `scripts.kite_console_pnl_sync`'s re-export — this function is
+        new and was never added to that script's own re-export list.
+
+        `accounts`/`months` omitted or empty means "all", matching the
+        frontend multiselect's default-all convention.
+        `available_accounts`/`available_months` in the response always
+        report the FULL unfiltered set, so narrowing the filter never
+        also narrows what the multiselect itself offers next.
+
+        A (account, month) pair with no synced `report_type='pnl'` row
+        is simply absent from `cells` — never a fabricated 0.0. Dhan
+        accounts never carry `report_type='pnl'` rows (Dhan's backfill
+        is tradebook/ledger only — see
+        `backend.api.algo.pnl_history`'s own module docstring), so a
+        Dhan account never appears here; that's expected, not a defect.
+        """
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+
+        acct_list = _accounts_filter(accounts)
+        month_list = _accounts_filter(months)
+        result = await get_pnl_by_account_month(
+            accounts=acct_list or None, months=month_list or None, broker=broker,
+        )
+        cells = [
+            _PnlByAccountMonthCell(account=a, month=m, realized_pnl=float(p))
+            for (a, m), p in result["cells"].items()
+        ]
+        filtered_accounts = sorted({a for (a, _m) in result["cells"].keys()})
+        filtered_months = sorted({m for (_a, m) in result["cells"].keys()})
+        return PnlByAccountMonthResponse(
+            cells=cells,
+            accounts=filtered_accounts,
+            months=filtered_months,
+            available_accounts=result["available_accounts"],
+            available_months=result["available_months"],
+            month_totals=result["month_totals"],
+            account_totals=result["account_totals"],
+            grand_total=result["grand_total"],
+        )
 
     @post("/funds/backfill", guards=[admin_guard])
     async def backfill_funds(self, data: FundsBackfillRequest) -> FundsBackfillResponse:

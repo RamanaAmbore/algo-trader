@@ -33,5 +33,5 @@
 </svelte:head>
 
 <div class="card-theme-cream">
-  <PerformancePage showGridControls={false} />
+  <PerformancePage showGridControls={false} showHistoricalPnl={true} />
 </div>

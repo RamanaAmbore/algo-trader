@@ -296,6 +296,45 @@ async def ingest_rows(session, masked_account: str, segment: str, report_type: s
 # `ingest_rows()` upserts each dedup_key in place, never duplicating it.
 # ---------------------------------------------------------------------------
 
+def _pnl_ranked_latest_subquery(filters: list):
+    """Shared window-function subquery — the ONE place the "latest
+    pull_range_end wins, per (account, segment, symbol, expiry,
+    pull_range_start)" dedup rule is implemented. `get_accumulated_pnl()`
+    and `get_pnl_by_account_month()` both build on this exact subquery,
+    so the dedup rule can never silently diverge between the two.
+
+    Deliberately NOT `date_trunc('month', ...)` anywhere — this table's
+    `pull_range_start` is already floored to the 1st of its calendar
+    month by `sync_account()` for every `report_type='pnl'` row (see
+    this module's own docstring / `get_accumulated_pnl()`'s docstring),
+    so no separate month-bucketing SQL is needed, and this stays
+    portable to the SQLite fixture this module's own tests run against
+    (SQLite has no `date_trunc`).
+
+    `filters` is the caller's own WHERE-condition list (already includes
+    `T.report_type == "pnl"` and any `account`/`broker`/etc. filter) —
+    this function adds nothing to it, just builds the ranked/latest
+    subquery over whatever rows those filters admit."""
+    from sqlalchemy import select, func, and_
+    from backend.api.models import BrokerPnlHistory
+
+    T = BrokerPnlHistory
+    rn = func.row_number().over(
+        partition_by=(T.account, T.segment, T.symbol, T.expiry, T.pull_range_start),
+        order_by=(T.pull_range_end.desc(), T.updated_at.desc()),
+    ).label("rn")
+
+    ranked = (
+        select(
+            T.account, T.segment, T.instrument_type, T.symbol_root,
+            T.symbol, T.expiry, T.pull_range_start, T.realized_pnl, rn,
+        )
+        .where(and_(*filters))
+        .subquery()
+    )
+    return select(ranked).where(ranked.c.rn == 1).subquery()
+
+
 async def get_accumulated_pnl(
     account: "str | None" = None,
     instrument_type: "str | None" = None,
@@ -376,7 +415,7 @@ async def get_accumulated_pnl(
     was last called with in this process — the same precondition every
     other `mask_account()` consumer in this codebase already has.
     """
-    from sqlalchemy import select, func, and_
+    from sqlalchemy import select, func
     from backend.api.models import BrokerPnlHistory
     from backend.api.database import async_session
     from backend.shared.helpers.utils import mask_account
@@ -394,20 +433,7 @@ async def get_accumulated_pnl(
     if broker:
         filters.append(T.broker == broker.strip().lower())
 
-    rn = func.row_number().over(
-        partition_by=(T.account, T.segment, T.symbol, T.expiry, T.pull_range_start),
-        order_by=(T.pull_range_end.desc(), T.updated_at.desc()),
-    ).label("rn")
-
-    ranked = (
-        select(
-            T.account, T.segment, T.instrument_type, T.symbol_root,
-            T.symbol, T.expiry, T.pull_range_start, T.realized_pnl, rn,
-        )
-        .where(and_(*filters))
-        .subquery()
-    )
-    latest_per_month = select(ranked).where(ranked.c.rn == 1).subquery()
+    latest_per_month = _pnl_ranked_latest_subquery(filters)
 
     group_cols = (
         latest_per_month.c.account, latest_per_month.c.segment,
@@ -439,4 +465,152 @@ async def get_accumulated_pnl(
         "groups": groups,
         "by_account_root_expiry": by_account_root_expiry,
         "overall_total": overall_total,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Account × month pivot — built for the Performance page's "Historical
+# Performance" container (2026-11-28). A SIBLING of get_accumulated_pnl(),
+# not an overload of it: the two have different return shapes, and this
+# one's `account`/`month` filtering happens in Python over the FULL
+# unfiltered result (so `available_accounts`/`available_months` can report
+# the complete set a multiselect needs for its OWN option list, independent
+# of whatever the operator has currently narrowed to) rather than being
+# pushed into the SQL WHERE clause. Reuses `_pnl_ranked_latest_subquery()`
+# — the identical dedup rule `get_accumulated_pnl()` uses — never a second,
+# independently-written window-function query.
+# ---------------------------------------------------------------------------
+
+async def get_pnl_by_account_month(
+    accounts: "list[str] | None" = None,
+    months: "list[str] | None" = None,
+    broker: "str | None" = None,
+) -> dict:
+    """Realized P&L (`broker_pnl_history`, `report_type='pnl'`) grouped by
+    (account, month), where `month` is the row's own `pull_range_start`
+    — already floored to the 1st of its calendar month by
+    `sync_account()` for every real PNL pull (see `get_accumulated_pnl()`'s
+    own docstring for the full reasoning) — rendered as `'YYYY-MM'`.
+
+    Dedup is the IDENTICAL "latest `pull_range_end` wins, per (account,
+    segment, symbol, expiry, `pull_range_start`)" rule
+    `get_accumulated_pnl()` uses, via the shared
+    `_pnl_ranked_latest_subquery()` helper. An in-progress month that has
+    been re-pulled several times (the exact incident this function's
+    design guards against) contributes exactly ONE value for that
+    (account, month) cell — the latest pull's total — never a sum of
+    every snapshot.
+
+    `accounts`, when given, is a list of RAW or already-masked broker
+    account codes — matched double-mask-safe (both the literal value
+    and its `mask_account()`-translated form are accepted, mirroring
+    `history.py:_hist_realized_pnl_account_candidates()`), since
+    `BrokerPnlHistory.account` stores only the masked form and
+    `mask_account()` is not idempotent. `months`, when given, is a list
+    of `'YYYY-MM'` strings, matched exactly (after `.strip()`).  Both
+    `None` (the default) and an empty list mean "no filter" — every
+    account / every month included.
+
+    IMPORTANT: `accounts`/`months` narrow which CELLS are returned
+    (`cells`, `month_totals`, `account_totals`, `grand_total`) — they do
+    NOT narrow `available_accounts`/`available_months`, which always
+    report the FULL set found in the table before any filter, so a
+    frontend multiselect's own option list never shrinks along with an
+    operator's current selection.
+
+    Returns:
+        {
+          "cells": {(account, month): pnl, ...},     # already filtered
+          "available_accounts": [masked account codes, sorted],  # UNfiltered
+          "available_months":   ['YYYY-MM', ...],                # UNfiltered, sorted
+          "month_totals":   {month: pnl},             # sum across accounts, filtered set
+          "account_totals": {account: pnl},           # sum across months, filtered set
+          "grand_total": float,
+        }
+
+    A (account, month) combination with no synced `report_type='pnl'`
+    row for it is simply ABSENT from `cells` — never a fabricated `0.0`
+    (missing-vs-zero convention, same as every other margin/P&L surface
+    in this codebase). This commonly means "not yet backfilled/synced
+    for that month", not "confirmed flat".
+
+    Dhan accounts never carry `report_type='pnl'` rows — Dhan's own
+    backfill (`scripts/dhan_pnl_sync.py`) only ever writes `tradebook`/
+    `ledger` rows, since Dhan's REST API has no P&L-statement endpoint
+    (see that script's own module docstring). A Dhan account therefore
+    never appears in `available_accounts` here — expected, not a defect.
+    """
+    from sqlalchemy import select, func
+    from backend.api.models import BrokerPnlHistory
+    from backend.api.database import async_session
+    from backend.shared.helpers.utils import mask_account
+
+    T = BrokerPnlHistory
+    filters = [T.report_type == "pnl"]
+    if broker:
+        filters.append(T.broker == broker.strip().lower())
+
+    latest_per_month = _pnl_ranked_latest_subquery(filters)
+    group_cols = (latest_per_month.c.account, latest_per_month.c.pull_range_start)
+    stmt = (
+        select(*group_cols, func.sum(latest_per_month.c.realized_pnl).label("total_pnl"))
+        .group_by(*group_cols)
+    )
+
+    async with async_session() as session:
+        result = await session.execute(stmt)
+        rows = result.all()
+
+    all_cells: dict = {}
+    available_accounts: set = set()
+    available_months: set = set()
+    for acct, month_start, total in rows:
+        if month_start is None:
+            # A pnl row with no pull_range_start can't be bucketed into a
+            # real calendar month — skip rather than fabricate a bucket.
+            continue
+        month_key = month_start.strftime("%Y-%m")
+        total_f = float(total) if total is not None else 0.0
+        key = (acct, month_key)
+        all_cells[key] = all_cells.get(key, 0.0) + total_f
+        available_accounts.add(acct)
+        available_months.add(month_key)
+
+    account_candidates: "set[str] | None" = None
+    if accounts:
+        account_candidates = set()
+        for a in accounts:
+            if not a:
+                continue
+            account_candidates.add(a)
+            try:
+                account_candidates.add(mask_account(a))
+            except Exception:
+                pass
+
+    month_candidates: "set[str] | None" = None
+    if months:
+        month_candidates = {m.strip() for m in months if m and m.strip()}
+
+    cells: dict = {}
+    month_totals: dict = {}
+    account_totals: dict = {}
+    grand_total = 0.0
+    for (acct, month_key), pnl in all_cells.items():
+        if account_candidates is not None and acct not in account_candidates:
+            continue
+        if month_candidates is not None and month_key not in month_candidates:
+            continue
+        cells[(acct, month_key)] = pnl
+        month_totals[month_key] = month_totals.get(month_key, 0.0) + pnl
+        account_totals[acct] = account_totals.get(acct, 0.0) + pnl
+        grand_total += pnl
+
+    return {
+        "cells": cells,
+        "available_accounts": sorted(available_accounts),
+        "available_months": sorted(available_months),
+        "month_totals": month_totals,
+        "account_totals": account_totals,
+        "grand_total": grand_total,
     }

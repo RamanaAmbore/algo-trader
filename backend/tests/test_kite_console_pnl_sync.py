@@ -4731,6 +4731,237 @@ class TestGetAccumulatedPnlBrokerFilter:
         assert result["groups"] == {}
 
 
+class TestGetPnlByAccountMonth:
+    """`backend.api.algo.pnl_history.get_pnl_by_account_month()` — the
+    account × month pivot behind `/api/admin/history/pnl-by-account-month`
+    (the Performance page "Historical Performance" container). Imported
+    directly from `backend.api.algo.pnl_history`, NOT via
+    `scripts.kite_console_pnl_sync`'s re-export — this function was never
+    added to that script's own re-export list (it stays untouched per
+    this change's scope). Reuses `_pnl_ranked_latest_subquery()`, the
+    IDENTICAL dedup machinery `get_accumulated_pnl()` uses — the tests
+    below exercise that shared dedup against the real in-progress-month
+    multi-snapshot incident this whole feature was built to guard
+    against."""
+
+    @pytest.mark.asyncio
+    async def test_in_progress_month_resynced_three_times_counts_once(self, recon_session_factory):
+        """Mirrors the real incident: the current month gets re-pulled
+        daily with a growing pull_range_end, producing THREE snapshot
+        rows for the same (account, segment, symbol, expiry,
+        pull_range_start) bucket. A naive SUM would triple-count; the
+        real rule picks only the latest pull_range_end."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 10),
+                realized_pnl=40000.0,
+                updated_at=datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc),
+            )
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 20),
+                realized_pnl=70000.0,
+                updated_at=datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc),
+            )
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=91000.0,
+                updated_at=datetime(2026, 11, 26, 10, 0, tzinfo=timezone.utc),
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+
+        assert result["cells"][(_RECON_MASKED_ACCOUNT, "2026-11")] == pytest.approx(91000.0), (
+            f"expected the LATEST pull's total (91000) for the one in-progress "
+            f"month — a naive SUM would wrongly give 201000, got {result['cells']}"
+        )
+        assert result["grand_total"] == pytest.approx(91000.0)
+
+    @pytest.mark.asyncio
+    async def test_two_distinct_months_land_in_separate_cells(self, recon_session_factory):
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 10, 1), pull_range_end=date(2026, 10, 31),
+                realized_pnl=50000.0,
+            )
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=70000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+
+        assert result["cells"][(_RECON_MASKED_ACCOUNT, "2026-10")] == pytest.approx(50000.0)
+        assert result["cells"][(_RECON_MASKED_ACCOUNT, "2026-11")] == pytest.approx(70000.0)
+        assert result["grand_total"] == pytest.approx(120000.0)
+
+    @pytest.mark.asyncio
+    async def test_different_symbols_within_one_month_are_summed(self, recon_session_factory):
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, symbol="NIFTY25DEC25000CE", symbol_root="NIFTY",
+                instrument_type="option", segment="derivatives",
+                expiry=date(2025, 12, 24),
+                pull_range_start=date(2025, 12, 1), pull_range_end=date(2025, 12, 24),
+                realized_pnl=10000.0,
+            )
+            await _insert_pnl_row(
+                session, symbol="NIFTY25DEC25500PE", symbol_root="NIFTY",
+                instrument_type="option", segment="derivatives",
+                expiry=date(2025, 12, 24),
+                pull_range_start=date(2025, 12, 1), pull_range_end=date(2025, 12, 24),
+                realized_pnl=-4000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+        assert result["cells"][(_RECON_MASKED_ACCOUNT, "2025-12")] == pytest.approx(6000.0)
+
+    @pytest.mark.asyncio
+    async def test_account_filter_matches_raw_or_masked_form(self, recon_session_factory):
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account=_RECON_MASKED_ACCOUNT,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=15000.0,
+            )
+            await _insert_pnl_row(
+                session, account="D1####", broker="dhan",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=9000.0,
+            )
+            await session.commit()
+
+        # Raw broker code (the Zerodha account was registered as "ZG0790"
+        # in this fixture module) must resolve to its masked form.
+        result = await get_pnl_by_account_month(accounts=["ZG0790"])
+        assert result["cells"] == {(_RECON_MASKED_ACCOUNT, "2026-11"): pytest.approx(15000.0)}
+        assert result["grand_total"] == pytest.approx(15000.0)
+
+        # Already-masked form round-trips too.
+        result2 = await get_pnl_by_account_month(accounts=[_RECON_MASKED_ACCOUNT])
+        assert result2["cells"] == {(_RECON_MASKED_ACCOUNT, "2026-11"): pytest.approx(15000.0)}
+
+    @pytest.mark.asyncio
+    async def test_month_filter_narrows_cells(self, recon_session_factory):
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 10, 1), pull_range_end=date(2026, 10, 31),
+                realized_pnl=50000.0,
+            )
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=70000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month(months=["2026-11"])
+        assert result["cells"] == {(_RECON_MASKED_ACCOUNT, "2026-11"): pytest.approx(70000.0)}
+        assert result["grand_total"] == pytest.approx(70000.0)
+
+    @pytest.mark.asyncio
+    async def test_available_sets_are_never_narrowed_by_the_filter(self, recon_session_factory):
+        """`available_accounts`/`available_months` must report the FULL
+        set regardless of any `accounts=`/`months=` filter — a frontend
+        multiselect's own option list must never shrink along with the
+        operator's current selection."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account=_RECON_MASKED_ACCOUNT,
+                pull_range_start=date(2026, 10, 1), pull_range_end=date(2026, 10, 31),
+                realized_pnl=50000.0,
+            )
+            await _insert_pnl_row(
+                session, account="D1####", broker="dhan",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=70000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month(
+            accounts=[_RECON_MASKED_ACCOUNT], months=["2026-10"],
+        )
+        assert sorted(result["available_accounts"]) == sorted(["D1####", _RECON_MASKED_ACCOUNT])
+        assert sorted(result["available_months"]) == ["2026-10", "2026-11"]
+        # But the filtered cells/totals only reflect the narrowed selection.
+        assert result["cells"] == {(_RECON_MASKED_ACCOUNT, "2026-10"): pytest.approx(50000.0)}
+
+    @pytest.mark.asyncio
+    async def test_missing_account_month_combination_is_absent_not_zero(self, recon_session_factory):
+        """A (account, month) pair with no synced pnl row must never
+        appear as a fabricated 0.0 — it must simply be absent from
+        `cells` (missing-vs-zero convention)."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=30000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+        assert (_RECON_MASKED_ACCOUNT, "2026-10") not in result["cells"]
+        assert (_RECON_MASKED_ACCOUNT, "2026-11") in result["cells"]
+
+    @pytest.mark.asyncio
+    async def test_totals_are_internally_consistent(self, recon_session_factory):
+        """grand_total must equal both Σ month_totals and Σ account_totals
+        — the three are different projections of the exact same filtered
+        cell set, never independently (re)computed."""
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, account=_RECON_MASKED_ACCOUNT,
+                pull_range_start=date(2026, 10, 1), pull_range_end=date(2026, 10, 31),
+                realized_pnl=50000.0,
+            )
+            await _insert_pnl_row(
+                session, account=_RECON_MASKED_ACCOUNT,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=-20000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month()
+        assert result["grand_total"] == pytest.approx(sum(result["month_totals"].values()))
+        assert result["grand_total"] == pytest.approx(sum(result["account_totals"].values()))
+        assert result["grand_total"] == pytest.approx(30000.0)
+
+    @pytest.mark.asyncio
+    async def test_broker_filter_excludes_other_brokers_rows(self, recon_session_factory):
+        from backend.api.algo.pnl_history import get_pnl_by_account_month
+        async with recon_session_factory() as session:
+            await _insert_pnl_row(
+                session, broker="kite", account=_RECON_MASKED_ACCOUNT,
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=50000.0,
+            )
+            await _insert_pnl_row(
+                session, broker="dhan", account="D1####",
+                pull_range_start=date(2026, 11, 1), pull_range_end=date(2026, 11, 26),
+                realized_pnl=30000.0,
+            )
+            await session.commit()
+
+        result = await get_pnl_by_account_month(broker="dhan")
+        assert result["cells"] == {("D1####", "2026-11"): pytest.approx(30000.0)}
+
+
 class TestReconcileAgainstDailyBook:
     @pytest.mark.asyncio
     async def test_clean_match_no_discrepancy(self, recon_session_factory):

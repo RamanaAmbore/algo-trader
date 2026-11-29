@@ -585,6 +585,17 @@ export const backfillHistoryFunds = (/** @type {{account:string, from_date:strin
  *  + response normalizer this is paired with. */
 export const fetchHistoryRealizedPnl = (params = {}) =>
   _get(`/admin/history/realized-pnl${_toQs(params)}`, { auth: true });
+/** Account × month realized-P&L pivot for the Performance page's
+ *  "Historical Performance" container. Params: accounts, months (both
+ *  optional, comma-separated — omitted/empty means "all"). See
+ *  $lib/data/historicalPnlByMonth.js for the param builder + response
+ *  normalizer this is paired with. `_toQs` (URLSearchParams-backed, not
+ *  hand-built string concatenation) is load-bearing here specifically —
+ *  masked account codes carry a literal '#', which starts a URL
+ *  fragment and truncates a hand-built query string; URLSearchParams
+ *  percent-encodes it correctly as '%23'. */
+export const fetchHistoryPnlByAccountMonth = (params = {}) =>
+  _get(`/admin/history/pnl-by-account-month${_toQs(params)}`, { auth: true });
 
 /** GET /api/admin/audit — paginated audit log with filters. Gated
  *  by the `view_audit` cap server-side (admin / risk / ops). */

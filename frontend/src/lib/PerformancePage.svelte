@@ -82,6 +82,17 @@
   import { postSortGroups2Level } from '$lib/data/pulseGridSetup.js';
   import { holdingsDayPnlStore } from '$lib/data/holdingsDayPnlStore.svelte.js';
 
+  // "Historical Performance" container (view_audit-gated) ───────────────
+  import { userRole, userCaps, hasCap } from '$lib/rbac';
+  import { fetchHistoryPnlByAccountMonth } from '$lib/api';
+  import MultiSelect from '$lib/MultiSelect.svelte';
+  import EmptyState from '$lib/EmptyState.svelte';
+  import { exportRowsToCsv } from '$lib/utils/csvExport.js';
+  import {
+    buildPnlByAccountMonthParams, normalizePnlByAccountMonthResponse,
+    buildPivotRows, formatMonthLabel,
+  } from '$lib/data/historicalPnlByMonth.js';
+
   // ModuleRegistry is registered inside onMount after the dynamic import.
 
   const {
@@ -106,6 +117,12 @@
     // When false, grid section CardHeaders render title-only with no
     // search/download/refresh controls. Set false on public /performance.
     showGridControls  = true,
+    // When true, renders the "Historical Performance" account × month
+    // pivot container (gated separately on the view_audit cap — see
+    // _canViewHistoricalPnl below). Default false so no other mount
+    // point picks this up silently; only the public /performance
+    // route passes true.
+    showHistoricalPnl = false,
   } = $props();
   const isDark = $derived(theme === 'ag-theme-algo');
 
@@ -1562,6 +1579,168 @@
      positionsSummaryGrid, positionsAllGrid]
       .forEach(g => g?.destroy());
   });
+
+  // ── "Historical Performance" container (view_audit-gated) ────────────
+  //
+  // Bridge legacy rbac.js stores into Svelte-5 $state so $derived
+  // doesn't stale-cache the initial [] / 'partner' boot values — same
+  // pattern as every other admin page gated on hasCap() (see
+  // admin/audit/+page.svelte and the rbac_designated_admin.spec.js
+  // regression this guards against). A bare
+  // `$derived(hasCap(..., $userCaps, $userRole))` is the KNOWN-BUGGY
+  // shape; do not simplify to that.
+  //
+  // This container is reachable on the PUBLIC /performance route, but
+  // only ever actually renders for an operator who authenticated
+  // inside the (algo) shell (which calls bootstrapRBAC() on mount) and
+  // then client-navigated here (e.g. the `g v` shortcut) — userRole/
+  // userCaps are singleton stores that survive that in-app navigation.
+  // A fresh, anonymous load of /performance never gets a populated
+  // $userCaps (no RBAC bootstrap happens on the public layout — and it
+  // must not: adding one there would mean an unauthenticated /whoami
+  // call for every anonymous visitor), so this container stays hidden
+  // for them, by design — not a bug.
+  let _histCaps = $state(/** @type {string[]} */ ([]));
+  let _histRole = $state(/** @type {string} */ ('partner'));
+  $effect(() => { _histCaps = $userCaps; });
+  $effect(() => { _histRole = $userRole; });
+  // Confirmed gap, not fixed app-wide here: authStore.logout() (stores.js)
+  // never resets rbac.js's userCaps/userRole singletons — they're a
+  // separate module with no cross-reference. Within the SAME tab, an
+  // operator who signs out after userCaps/userRole were already
+  // populated would otherwise still pass hasCap('view_audit', ...) with
+  // stale admin-tier caps. The `$authStore.user` check closes it for
+  // THIS container only — reading $authStore directly in a $derived is
+  // the pre-existing, working convention on this same page (see
+  // _perfCtxOpsAllowed above), unlike the legacy userCaps/userRole
+  // writables, which need the bridge above them. Every other cap-gated
+  // page in the app shares this same latent gap; flagged, not fixed
+  // here (out of this task's scope).
+  const _canViewHistoricalPnl = $derived(
+    showHistoricalPnl && !!$authStore.user && hasCap('view_audit', _histCaps, _histRole)
+  );
+
+  // Account/Month multiselect state — empty array = "all" (server-side
+  // default), matching the Account-scope filter convention above.
+  let _histAccounts = $state(/** @type {string[]} */ ([]));
+  let _histMonths   = $state(/** @type {string[]} */ ([]));
+  // Last successful response — kept on a fetch failure so a transient
+  // network blip never blanks an already-rendered table (see the
+  // Staleness indicator freeze rule — same convention, different
+  // surface). `null` until the first fetch resolves.
+  let _histResponse = $state(/** @type {unknown} */ (null));
+  let _histLoading  = $state(false);
+  // True only while the MOST RECENT fetch attempt has failed and there
+  // is no last-good response to fall back to — distinct from "genuinely
+  // no rows for this filter" so the empty state never tells the
+  // operator "no data" when the real answer is "couldn't load". Cleared
+  // on every successful response, including a later retry.
+  let _histFailed   = $state(false);
+  let _fsHistPnl    = $state(false);
+  let _histSearch   = $state('');
+  // Request-generation guard — a slower, now-superseded fetch (e.g. the
+  // operator picked a different account before the first request
+  // resolved) must never clobber a newer response.
+  let _histReqGen = 0;
+
+  const _histNorm = $derived(normalizePnlByAccountMonthResponse(_histResponse));
+  const _histPivot = $derived(buildPivotRows(_histNorm));
+
+  async function _loadHistoricalPnl() {
+    const gen = ++_histReqGen;
+    _histLoading = true;
+    try {
+      const params = buildPnlByAccountMonthParams({
+        accounts: _histAccounts, months: _histMonths,
+      });
+      const resp = await fetchHistoryPnlByAccountMonth(params);
+      if (gen !== _histReqGen) return; // superseded by a newer filter change
+      _histResponse = resp;
+      _histFailed = false;
+    } catch (e) {
+      if (gen !== _histReqGen) return;
+      // Keep the last good _histResponse untouched — never blank an
+      // already-rendered table on a transient failure. Only flag
+      // "failed" when there's no prior data to fall back to, so the
+      // empty state can distinguish "couldn't load" from "genuinely
+      // no rows for this filter".
+      if (_histResponse == null) _histFailed = true;
+      toast.error('Historical P&L: load failed');
+    } finally {
+      if (gen === _histReqGen) _histLoading = false;
+    }
+  }
+
+  // Re-fetch whenever the container becomes visible, or either filter
+  // changes. Server does the filtering (available_accounts/
+  // available_months on every response are always the FULL unfiltered
+  // set, so the multiselect option lists never shrink as the operator
+  // narrows accounts/months — no separate unfiltered fetch is needed).
+  $effect(() => {
+    if (!_canViewHistoricalPnl) return;
+    // Referenced for their reactive dependency — re-run on any change.
+    _histAccounts; _histMonths;
+    _loadHistoricalPnl();
+  });
+
+  /** Filtered month rows for display — the CardHeader Search control
+   *  narrows by a case-insensitive substring match on the formatted
+   *  month label (e.g. typing "apr" keeps only "Apr 2026" rows). */
+  const _histDisplayRows = $derived.by(() => {
+    const rows = _histPivot.monthRows;
+    const q = _histSearch.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((r) => formatMonthLabel(r.month).toLowerCase().includes(q));
+  });
+
+  function _histCell(v) {
+    return v == null ? '—' : aggCompact(v);
+  }
+
+  /** Sign-aware cell color. `--c-long`/`--c-short` (#4ade80/#f87171) are
+   *  the dark-theme neon palette — fine on the algo navy background,
+   *  but ~1.7:1 contrast against this page's #fffdf8 cream background
+   *  (well under WCAG's 4.5:1 floor). Reuses the EXACT light-theme
+   *  values `.ag-theme-ramboq .pnl-gain`/`.pnl-loss` already define in
+   *  app.css (#065f46 / #991b1b) instead of inventing a new color, so
+   *  this pivot's P&L tone matches every other P&L cell on this same
+   *  public page. `isDark` (ag-theme-algo) keeps the neon pair for the
+   *  one hypothetical future dark-theme embed. */
+  function _histSignColor(v) {
+    if (v == null) return '';
+    if (isDark) return v >= 0 ? 'var(--c-long)' : 'var(--c-short)';
+    return v >= 0 ? '#065f46' : '#991b1b';
+  }
+
+  /** CSV export — Month + one column per account + Month Total, plus
+   *  the Account Total and Grand Total rows, matching the on-screen
+   *  pivot exactly. Absent cells export as '' (blank), not the
+   *  display-only '—' glyph, so the file stays spreadsheet-friendly. */
+  function _histDownloadCsv() {
+    const accts = _histPivot.accounts;
+    const fmtCell = (v) => (v == null ? '' : String(v));
+    const columns = [
+      { header: 'Month', key: 'month' },
+      ...accts.map((a) => ({ header: a, key: a, format: fmtCell })),
+      { header: 'Month Total', key: 'monthTotal', format: fmtCell },
+    ];
+    const rows = _histPivot.monthRows.map((r) => {
+      /** @type {Record<string, any>} */
+      const row = { month: formatMonthLabel(r.month) };
+      for (const a of accts) row[a] = r.cellsByAccount[a];
+      row.monthTotal = r.monthTotal;
+      return row;
+    });
+    const acctTotalRow = { month: 'Account Total' };
+    for (const a of accts) acctTotalRow[a] = _histNorm.account_totals[a] ?? null;
+    acctTotalRow.monthTotal = null;
+    rows.push(acctTotalRow);
+    const grandRow = { month: 'Grand Total' };
+    for (const a of accts) grandRow[a] = null;
+    grandRow.monthTotal = _histNorm.grand_total;
+    rows.push(grandRow);
+    exportRowsToCsv(rows, columns, 'historical-performance.csv');
+  }
 </script>
 
 <div class="perf-root" class:perf-dark={isDark}>
@@ -1762,6 +1941,115 @@
   />
   <div bind:this={holdingsAllEl} class="ag-theme-quartz {theme} w-full"></div>
 </section>
+
+<!-- Historical Performance — account × month realized-P&L pivot,
+     gated on the view_audit cap (see _canViewHistoricalPnl above).
+     Not tied to the Positions/Holdings tab toggle above — always its
+     own standalone section once visible. showControls is explicitly
+     TRUE here (not showGridControls) — the sole /performance mount
+     passes showGridControls={false} for the public book-view grids,
+     but this card only ever renders for an already view_audit-gated
+     operator, so Search/Fullscreen/Download are safe and useful. -->
+{#if _canViewHistoricalPnl}
+  <section class="perf-grid-card perf-hist-pnl"
+           class:fs-card-on={_fsHistPnl}>
+    <CardHeader
+      title="Historical Performance"
+      bind:isFullscreen={_fsHistPnl}
+      bind:filter={_histSearch}
+      label="Historical Performance"
+      showControls={true}
+      onDownload={_histDownloadCsv}
+    />
+    <div class="hist-pnl-filters">
+      <div class="hist-pnl-select">
+        <span class="hist-pnl-select-lbl">Account</span>
+        <MultiSelect
+          bind:value={_histAccounts}
+          options={_histNorm.available_accounts.map((a) => ({ value: a, label: a }))}
+          placeholder="All accounts"
+          theme={compactHeader ? 'dark' : 'light'}
+          ariaLabel="Filter by account" />
+      </div>
+      <div class="hist-pnl-select">
+        <span class="hist-pnl-select-lbl">Month</span>
+        <MultiSelect
+          bind:value={_histMonths}
+          options={_histNorm.available_months.map((m) => ({ value: m, label: formatMonthLabel(m) }))}
+          placeholder="All months"
+          theme={compactHeader ? 'dark' : 'light'}
+          ariaLabel="Filter by month" />
+      </div>
+      {#if _histLoading}
+        <span class="hist-pnl-loading" role="status" aria-live="polite">Loading…</span>
+      {/if}
+    </div>
+
+    {#if _histDisplayRows.length === 0}
+      <EmptyState
+        variant="compact"
+        message={_histLoading
+          ? 'Loading historical P&L…'
+          : _histFailed
+            ? "Couldn't load historical P&L — try again."
+            : 'No historical P&L data for the current filter.'} />
+    {:else}
+      <div class="hist-pnl-table-wrap">
+        <table class="hist-pnl-table">
+          <thead>
+            <tr>
+              <th class="hist-pnl-th-month">Month</th>
+              {#each _histPivot.accounts as acct}
+                <th class="hist-pnl-th-num">{acct}</th>
+              {/each}
+              <th class="hist-pnl-th-num">Month Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each _histDisplayRows as row (row.month)}
+              {@const mt = row.monthTotal}
+              <tr>
+                <td class="hist-pnl-td-month">{formatMonthLabel(row.month)}</td>
+                {#each _histPivot.accounts as acct}
+                  {@const v = row.cellsByAccount[acct]}
+                  <td class="hist-pnl-td-num"
+                      style:color={_histSignColor(v)}>
+                    {_histCell(v)}
+                  </td>
+                {/each}
+                <td class="hist-pnl-td-num hist-pnl-td-total"
+                    style:color={_histSignColor(mt)}>
+                  {_histCell(mt)}
+                </td>
+              </tr>
+            {/each}
+            <tr class="hist-pnl-row-subtotal">
+              <td class="hist-pnl-td-month">Account Total</td>
+              {#each _histPivot.accounts as acct}
+                {@const v = _histNorm.account_totals[acct] ?? null}
+                <td class="hist-pnl-td-num"
+                    style:color={_histSignColor(v)}>
+                  {_histCell(v)}
+                </td>
+              {/each}
+              <td class="hist-pnl-td-num">—</td>
+            </tr>
+            <tr class="hist-pnl-row-grand">
+              <td class="hist-pnl-td-month">Grand Total</td>
+              {#each _histPivot.accounts as _acct}
+                <td class="hist-pnl-td-num">—</td>
+              {/each}
+              <td class="hist-pnl-td-num hist-pnl-td-total"
+                  style:color={_histSignColor(_histNorm.grand_total)}>
+                {_histCell(_histNorm.grand_total)}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </section>
+{/if}
 
 {#if _chartModalSym}
   <ChartModal
@@ -2104,6 +2392,98 @@
     .tabs-row { gap: 0.3rem; }
     .acct-multi { width: 6rem; }
   }
+
+  /* ── Historical Performance (view_audit-gated pivot) ──────────────────
+     Cream-theme tokens only — this page never renders this container on
+     the dark/algo theme (PerformancePage is mounted exactly once, on the
+     public /performance route). --card-* tokens come from .card-theme-
+     cream so the palette stays correct if a future dark-theme embed ever
+     flips compactHeader. --c-long/--c-short are :root-level tokens (not
+     theme-scoped), safe to use directly for the profit/loss sign. */
+  .perf-hist-pnl {
+    margin-top: 0.5rem;
+  }
+  .hist-pnl-filters {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+    margin: 0.4rem 0 0.6rem;
+  }
+  .hist-pnl-select {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    /* Fixed width wrapper — MultiSelect itself is width:100% and will
+       otherwise claim the whole filter row on a narrow viewport. */
+    width: 9.5rem;
+    min-width: 0;
+  }
+  .hist-pnl-select-lbl {
+    flex: none;
+    font-size: var(--fs-sm);
+    font-weight: 700;
+    color: var(--card-muted-text, #736448);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .hist-pnl-loading {
+    font-size: var(--fs-sm);
+    color: var(--card-muted-text, #736448);
+    font-family: var(--font-numeric);
+  }
+  @media (max-width: 639px) {
+    .hist-pnl-select { width: 7.5rem; }
+  }
+
+  /* Table scrolls horizontally on its own — the outer page must not
+     overflow (mobile viewport rule) even with several account columns. */
+  .hist-pnl-table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+  }
+  .hist-pnl-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--font-numeric);
+    font-size: var(--fs-sm);
+    white-space: nowrap;
+  }
+  .hist-pnl-table th,
+  .hist-pnl-table td {
+    padding: 0.3rem 0.6rem;
+    border-bottom: 1px solid var(--card-ts-divider, #d8d4cc);
+    text-align: right;
+  }
+  .hist-pnl-th-month,
+  .hist-pnl-td-month {
+    text-align: left;
+    color: var(--card-active-row-text, #1a2744);
+  }
+  .hist-pnl-table th {
+    font-weight: 700;
+    text-transform: uppercase;
+    font-size: var(--fs-xs);
+    letter-spacing: 0.04em;
+    color: var(--card-muted-text, #736448);
+  }
+  .hist-pnl-td-num {
+    font-variant-numeric: tabular-nums;
+  }
+  .hist-pnl-td-total {
+    font-weight: 700;
+  }
+  /* Account Total / Grand Total — bold + amber top border, matching
+     this page's own TOTAL-row convention for summary rows. */
+  .hist-pnl-row-subtotal td,
+  .hist-pnl-row-grand td {
+    font-weight: 700;
+    border-top: 1px solid var(--card-active-border, rgba(212, 146, 12, 0.5));
+  }
+  .hist-pnl-row-grand td {
+    background: var(--card-active-row-bg, rgba(212, 146, 12, 0.13));
+  }
+
   /* Funds & NAV tabs — sub-tab strip rendered by AlgoTabs. The
      canonical AlgoTabs amber palette (var(--c-action) + rgba(251,191,36,0.10)
      fill) is overridden here to champagne so this strip matches the
