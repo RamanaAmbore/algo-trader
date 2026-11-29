@@ -352,6 +352,68 @@ def mask_account(s: str) -> str:
     return _scalar_mask(s)
 
 
+def unmask_account(masked: str) -> str:
+    """Reverse of `mask_account()` — resolves an already-masked string
+    (e.g. 'Z1####') back to the real account code (e.g. 'ZG0790') via
+    the live `_REGISTRY`.
+
+    Exists for a privileged (admin/designated) caller reading a data
+    source whose own records are masked AT WRITE TIME — e.g.
+    `BrokerPnlHistory.account`, which stores only the masked form
+    because a raw code must never reach that table (see its own model
+    docstring). Without this, an admin would see unmasked codes on
+    every OTHER grid but masked codes on that one, purely as an
+    artifact of where the masking happened, not because they're any
+    less entitled to the real value.
+
+    O(n) over the registry per call (n is the account count, typically
+    single digits) — cheap, and simpler than maintaining a second,
+    separately-invalidated reverse map in lockstep with `register_accounts()`.
+
+    Returns the input UNCHANGED when it doesn't match any currently
+    registered masked form — 'TOTAL', an empty string, a value that
+    was never masked, or an account that existed in the data but has
+    since been removed from the live registry. Never raises, never
+    guesses: an unresolvable value degrades to "still masked", not to
+    a wrong real account."""
+    if not masked or masked == "TOTAL":
+        return masked
+    for real, m in _REGISTRY.items():
+        if m == masked:
+            return real
+    return masked
+
+
+def remap_account_keyed_dict(d: dict, translate) -> dict:
+    """Rebuild `d` with every key passed through `translate` — the
+    account itself when the key is a bare account string, or just the
+    FIRST element when the key is a tuple (e.g. `(account, month)`,
+    as `get_pnl_by_account_month()`'s `cells` dict uses). `translate`
+    is typically `mask_account` or `unmask_account`.
+
+    Shared by any endpoint whose result dict is keyed by account (or
+    by an account-led tuple) — e.g. `account_totals`, `cells` — so a
+    translation never needs its own hand-rolled loop per caller."""
+    out = {}
+    for k, v in d.items():
+        k = (translate(k[0]), *k[1:]) if isinstance(k, tuple) else translate(k)
+        out[k] = v
+    return out
+
+
+def remap_account_field_rows(rows: list, translate, field: str = "account") -> list:
+    """Rewrite `field` (default `'account'`) on every dict in `rows`
+    through `translate` — IN PLACE, and also returned for chaining.
+    `translate` is typically `mask_account` or `unmask_account`.
+
+    Shared by any endpoint whose result is a list of per-row dicts
+    carrying an account field — e.g. `segment_cells`, a tradebook row
+    — so a translation never needs its own hand-rolled loop per caller."""
+    for row in rows:
+        row[field] = translate(row[field])
+    return rows
+
+
 def mask_column(col):
     return col.astype(str).map(mask_account)
 

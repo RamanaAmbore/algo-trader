@@ -59,7 +59,7 @@ from datetime import date as _date, datetime, timedelta, timezone
 from typing import Optional
 
 import msgspec
-from litestar import Controller, get, post
+from litestar import Controller, Request, get, post
 from litestar.exceptions import HTTPException
 from sqlalchemy import select, and_, or_ as _sa_or, desc, false as _sa_false, func as _func
 
@@ -69,10 +69,13 @@ from backend.api.database import (
     PnlHistorySourceUnavailable,
 )
 from backend.api.models import AlgoOrder, DailyBook, BrokerPnlHistory
-from backend.api.auth_guard import admin_guard
+from backend.api.auth_guard import admin_guard, is_admin_request
 from backend.api.rbac import cap_guard
 from backend.shared.helpers.settings import get_int
 from backend.shared.helpers.ramboq_logger import get_logger
+from backend.shared.helpers.utils import (
+    unmask_account, remap_account_keyed_dict, remap_account_field_rows,
+)
 
 logger = get_logger(__name__)
 
@@ -1047,6 +1050,53 @@ async def _hist_call_pnl_source(coro_factory):
         ) from e
 
 
+def _unmask_pnl_by_account_month_result(result: dict) -> dict:
+    """Remap every account-carrying field in
+    `get_pnl_by_account_month()`'s raw result dict through
+    `unmask_account()`, via the SAME two generic helpers
+    (`remap_account_keyed_dict`, `remap_account_field_rows`) any other
+    masked-at-source endpoint in this codebase would reuse — no
+    endpoint-specific loop logic lives here, only the field list.
+
+    Why this exists: `BrokerPnlHistory.account` is always the
+    already-masked form (a raw broker code never reaches that table —
+    see the model's own docstring), so `get_pnl_by_account_month()`
+    only ever sees masked strings and has nothing of its own to
+    unmask. Without this, an admin/designated caller would see REAL
+    account codes on `/api/positions`/`/api/holdings` but masked codes
+    on this one grid, purely as an artifact of which table the data
+    came from — not because they're any less entitled to the real
+    value for the SAME account. Call only when `is_admin_request()`
+    is true; a masked/demo caller must never reach this.
+
+    `/realized-pnl`, `/tradebook` and `/ledger` read the SAME
+    always-masked `BrokerPnlHistory.account` column and carry the
+    identical latent inconsistency for their own (`view_audit`-gated)
+    callers — out of scope here (the operator's own complaint was
+    about this one grid vs. the Positions/Holdings Breakdown grids on
+    one page), but the exact same two generic helpers would close it
+    there too, with no new loop logic, should that ever be asked for.
+
+    Mutates and returns the SAME dict (the caller discards its own
+    reference immediately after), rather than a deep copy — this
+    result is freshly built per-request by `get_pnl_by_account_month()`,
+    never a shared/cached object, so in-place mutation here is safe.
+    """
+    result["cells"] = remap_account_keyed_dict(result["cells"], unmask_account)
+    for key in ("segment_cells", "segment_net_cells"):
+        remap_account_field_rows(result.get(key, []), unmask_account)
+    for key in (
+        "available_accounts", "account_totals",
+        "charges_account_totals", "net_account_totals",
+    ):
+        val = result.get(key)
+        if isinstance(val, list):
+            result[key] = [unmask_account(a) for a in val]
+        elif isinstance(val, dict):
+            result[key] = remap_account_keyed_dict(val, unmask_account)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Controller
 # ---------------------------------------------------------------------------
@@ -1477,6 +1527,7 @@ class HistoryController(Controller):
     @get("/pnl-by-account-month")
     async def pnl_by_account_month(
         self,
+        request: Request,
         accounts: Optional[str] = None,   # comma-separated, raw or already-masked
         months:   Optional[str] = None,   # comma-separated 'YYYY-MM'
         broker:   Optional[str] = None,
@@ -1490,16 +1541,23 @@ class HistoryController(Controller):
         the same logic"). This matches `/api/positions` and
         `/api/holdings`, which carry no cap guard either and rely
         purely on masking, not authentication, to protect account
-        identity. Unlike those two routes, there is nothing to mask
-        HERE at read time: `BrokerPnlHistory.account` is ALWAYS the
-        already-masked form — a raw broker account code is never
+        identity.
+
+        UNMASK, not re-mask, for an admin/designated caller (2026-11-29,
+        follow-up fix — operator: "masking for other grids and historical
+        grid is not consistent"). `BrokerPnlHistory.account` is ALWAYS
+        the already-masked form — a raw broker account code is never
         written to that table at all (see the model's own docstring,
-        `backend/api/models.py`). So every caller, authenticated or
-        not, already receives identical, already-masked account
-        strings; removing the guard changes WHO can call this route,
-        never WHAT it returns. `is_admin_request()`-based re-masking
-        (the pattern `positions_helpers.py:_apply_account_mask` uses)
-        would be a no-op here and is deliberately not added.
+        `backend/api/models.py`) — so the usual `positions_helpers.py:
+        _apply_account_mask` pattern (mask for everyone EXCEPT admin) is
+        backwards here: there is nothing to mask, only something to
+        reveal. `_unmask_pnl_by_account_month_result()` runs the OPPOSITE
+        transform — `unmask_account()` — when `is_admin_request(request)`
+        is true, so an admin/designated viewer sees the SAME real codes
+        on this grid as on Breakdown, instead of masked codes here and
+        real ones everywhere else purely because of which table the
+        data happened to come from. A masked/demo caller is untouched —
+        this is additive privilege, never a new way to leak identity.
 
         Wraps `backend.api.algo.pnl_history.get_pnl_by_account_month()`, which
         reuses the IDENTICAL latest-pull-wins dedup rule `/realized-pnl`
@@ -1545,6 +1603,8 @@ class HistoryController(Controller):
         result = await _hist_call_pnl_source(lambda: get_pnl_by_account_month(
             accounts=acct_list or None, months=month_list or None, broker=broker,
         ))
+        if is_admin_request(request):
+            result = _unmask_pnl_by_account_month_result(result)
         cells = [
             _PnlByAccountMonthCell(account=a, month=m, realized_pnl=float(p))
             for (a, m), p in result["cells"].items()

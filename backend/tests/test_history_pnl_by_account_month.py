@@ -27,10 +27,16 @@ narrows/replaces `cells`). An earlier draft of this file added a
 was reversed by the operator before it shipped and is NOT part of this
 file — see `backend/api/algo/pnl_history.py`'s own module docstring
 for the full history.
+
+2026-11-29 — the handler gained a required `request` param and now
+conditionally unmasks its output (`_call()` below patches
+`is_admin_request` so every pre-existing test keeps asserting on
+masked output by default; `TestPnlByAccountMonthAdminUnmask` is the
+dedicated coverage for the new behaviour).
 """
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -42,6 +48,8 @@ from backend.api.routes.history import (
 )
 
 _PATCH_TARGET = "backend.api.algo.pnl_history.get_pnl_by_account_month"
+_IS_ADMIN_TARGET = "backend.api.routes.history.is_admin_request"
+_NON_ADMIN_REQUEST = MagicMock()
 
 # Every mocked return value must carry "segment_cells" — the route
 # handler reads `result["segment_cells"]` unconditionally.
@@ -70,6 +78,22 @@ def _canned_result() -> dict:
         "account_totals": {"Z1####": 30000.0, "Z2####": 9000.0},
         "grand_total": 39000.0,
     }
+
+
+async def _call(result=None, mock_fn=None, is_admin=False, **kwargs):
+    """Invoke the handler once, with `get_pnl_by_account_month` mocked
+    (either to always return `result`, or via a caller-supplied
+    `mock_fn` for call-argument assertions afterward) and
+    `is_admin_request` patched to `is_admin`. Every pre-existing test
+    in this file wants `is_admin=False` (masked output, the default);
+    `TestPnlByAccountMonthAdminUnmask` is the only class that passes
+    `is_admin=True`. One shared helper instead of a hand-rolled
+    double-`patch` block per test."""
+    fn = mock_fn if mock_fn is not None else AsyncMock(return_value=result)
+    with patch(_PATCH_TARGET, fn), patch(_IS_ADMIN_TARGET, return_value=is_admin):
+        return await HistoryController.pnl_by_account_month.fn(
+            None, _NON_ADMIN_REQUEST, **kwargs,
+        )
 
 
 class TestPnlByAccountMonthGuard:
@@ -102,8 +126,7 @@ class TestPnlByAccountMonthGuard:
 class TestPnlByAccountMonthEndpoint:
     @pytest.mark.asyncio
     async def test_returns_the_full_pivot_shape(self):
-        with patch(_PATCH_TARGET, AsyncMock(return_value=_canned_result())):
-            result = await HistoryController.pnl_by_account_month.fn(None)
+        result = await _call(result=_canned_result())
 
         assert isinstance(result, PnlByAccountMonthResponse)
         expected = sorted([
@@ -123,8 +146,7 @@ class TestPnlByAccountMonthEndpoint:
 
     @pytest.mark.asyncio
     async def test_empty_result_case(self):
-        with patch(_PATCH_TARGET, AsyncMock(return_value=_EMPTY_RESULT)):
-            result = await HistoryController.pnl_by_account_month.fn(None)
+        result = await _call(result=_EMPTY_RESULT)
         assert result.cells == []
         assert result.segment_cells == []
         assert result.accounts == []
@@ -139,10 +161,7 @@ class TestPnlByAccountMonthEndpoint:
         filter"), matching the frontend multiselect's default-all
         convention."""
         mock_fn = AsyncMock(return_value=_EMPTY_RESULT)
-        with patch(_PATCH_TARGET, mock_fn):
-            await HistoryController.pnl_by_account_month.fn(
-                None, accounts="ZG0790,ZJ6294", months="2026-10,2026-11",
-            )
+        await _call(mock_fn=mock_fn, accounts="ZG0790,ZJ6294", months="2026-10,2026-11")
         mock_fn.assert_awaited_once_with(
             accounts=["ZG0790", "ZJ6294"], months=["2026-10", "2026-11"], broker=None,
         )
@@ -150,26 +169,23 @@ class TestPnlByAccountMonthEndpoint:
     @pytest.mark.asyncio
     async def test_omitted_accounts_and_months_means_no_filter(self):
         mock_fn = AsyncMock(return_value=_EMPTY_RESULT)
-        with patch(_PATCH_TARGET, mock_fn):
-            await HistoryController.pnl_by_account_month.fn(None)
+        await _call(mock_fn=mock_fn)
         mock_fn.assert_awaited_once_with(accounts=None, months=None, broker=None)
 
     @pytest.mark.asyncio
     async def test_broker_param_forwarded(self):
         mock_fn = AsyncMock(return_value=_EMPTY_RESULT)
-        with patch(_PATCH_TARGET, mock_fn):
-            await HistoryController.pnl_by_account_month.fn(None, broker="dhan")
+        await _call(mock_fn=mock_fn, broker="dhan")
         mock_fn.assert_awaited_once_with(accounts=None, months=None, broker="dhan")
 
     @pytest.mark.asyncio
     async def test_response_never_calls_mask_account_a_second_time(self):
         """`BrokerPnlHistory.account` (and therefore every key the
         underlying function returns) is already masked —
-        `mask_account()` is NOT idempotent, so the route must pass the
-        stored values straight through, never re-mask them. A
+        `mask_account()` is NOT idempotent, so a non-admin caller must
+        get the stored values straight through, never re-masked. A
         double-masked 'Z1####' would come back as 'Z#####'."""
-        with patch(_PATCH_TARGET, AsyncMock(return_value=_canned_result())):
-            result = await HistoryController.pnl_by_account_month.fn(None)
+        result = await _call(result=_canned_result())
         accounts_in_cells = {c.account for c in result.cells}
         assert "Z#####" not in accounts_in_cells
         assert {"Z1####", "Z2####"} == accounts_in_cells
@@ -178,8 +194,7 @@ class TestPnlByAccountMonthEndpoint:
 
     @pytest.mark.asyncio
     async def test_segment_cells_round_trip_into_the_response(self):
-        with patch(_PATCH_TARGET, AsyncMock(return_value=_canned_result())):
-            result = await HistoryController.pnl_by_account_month.fn(None)
+        result = await _call(result=_canned_result())
 
         assert isinstance(result.segment_cells, list)
         assert all(isinstance(c, _PnlBySegmentCell) for c in result.segment_cells)
@@ -192,8 +207,7 @@ class TestPnlByAccountMonthEndpoint:
         """For a given (account, month), its segment_cells must sum to
         the EXACT same value as the combined `cells` entry — both are
         derived from the same underlying rows and must never disagree."""
-        with patch(_PATCH_TARGET, AsyncMock(return_value=_canned_result())):
-            result = await HistoryController.pnl_by_account_month.fn(None)
+        result = await _call(result=_canned_result())
 
         combined = {(c.account, c.month): c.realized_pnl for c in result.cells}
         segment_sums: dict = {}
@@ -206,8 +220,7 @@ class TestPnlByAccountMonthEndpoint:
 
     @pytest.mark.asyncio
     async def test_empty_segment_cells_is_a_real_empty_list(self):
-        with patch(_PATCH_TARGET, AsyncMock(return_value=_EMPTY_RESULT)):
-            result = await HistoryController.pnl_by_account_month.fn(None)
+        result = await _call(result=_EMPTY_RESULT)
         assert result.segment_cells == []
 
     # ── Gross/Charges/Net (2026-11-28) ─────────────────────────────────
@@ -223,8 +236,7 @@ class TestPnlByAccountMonthEndpoint:
             "grand_charges_total": 500.0,
             "grand_net_total": 38500.0,
         })
-        with patch(_PATCH_TARGET, AsyncMock(return_value=canned)):
-            result = await HistoryController.pnl_by_account_month.fn(None)
+        result = await _call(result=canned)
 
         assert result.charges_month_totals == {"2026-10": 500.0}
         assert result.net_month_totals == {"2026-10": 49500.0}
@@ -244,8 +256,7 @@ class TestPnlByAccountMonthEndpoint:
             "charges_account_totals": {}, "net_account_totals": {},
             "grand_charges_total": None, "grand_net_total": None,
         })
-        with patch(_PATCH_TARGET, AsyncMock(return_value=canned)):
-            result = await HistoryController.pnl_by_account_month.fn(None)
+        result = await _call(result=canned)
 
         assert result.charges_month_totals == {}
         assert result.net_month_totals == {}
@@ -257,11 +268,75 @@ class TestPnlByAccountMonthEndpoint:
         """A caller (or a stale mock) still on the pre-Charges/Net
         8-key shape must not crash the route — `.get(..., default)` at
         every new field."""
-        with patch(_PATCH_TARGET, AsyncMock(return_value=_canned_result())):
-            result = await HistoryController.pnl_by_account_month.fn(None)
+        result = await _call(result=_canned_result())
         assert result.charges_month_totals == {}
         assert result.net_month_totals == {}
         assert result.charges_account_totals == {}
         assert result.net_account_totals == {}
         assert result.grand_charges_total is None
         assert result.grand_net_total is None
+
+
+class TestPnlByAccountMonthAdminUnmask:
+    """2026-11-29 follow-up — operator: "masking for other grids and
+    historical grid is not consistent". `BrokerPnlHistory.account` is
+    always already-masked at write time, so an admin/designated caller
+    used to see REAL codes on Positions/Holdings but masked codes on
+    this one grid. `is_admin_request(request) is True` now runs every
+    account-carrying field through `unmask_account()` before the
+    response is built — see `_unmask_pnl_by_account_month_result()` and
+    the two generic helpers it composes
+    (`remap_account_keyed_dict`/`remap_account_field_rows` in
+    `backend/shared/helpers/utils.py`)."""
+
+    @pytest.mark.asyncio
+    async def test_admin_request_sees_real_account_codes_everywhere_in_the_response(self):
+        with patch(
+            "backend.shared.helpers.utils._REGISTRY",
+            {"ZG0790": "Z1####", "ZJ6294": "Z2####"},
+        ):
+            result = await _call(result=_canned_result(), is_admin=True)
+
+        assert {c.account for c in result.cells} == {"ZG0790", "ZJ6294"}
+        assert {c.account for c in result.segment_cells} == {"ZG0790", "ZJ6294"}
+        assert result.accounts == ["ZG0790", "ZJ6294"]
+        assert result.available_accounts == ["ZG0790", "ZJ6294"]
+        assert result.account_totals == {"ZG0790": 30000.0, "ZJ6294": 9000.0}
+
+    @pytest.mark.asyncio
+    async def test_non_admin_request_still_sees_masked_codes_for_the_same_data(self):
+        """Same canned result, same registry — only `is_admin` flips.
+        Pins that the two requests genuinely diverge only on identity,
+        never on the underlying P&L figures."""
+        with patch(
+            "backend.shared.helpers.utils._REGISTRY",
+            {"ZG0790": "Z1####", "ZJ6294": "Z2####"},
+        ):
+            masked_result = await _call(result=_canned_result(), is_admin=False)
+
+        assert {c.account for c in masked_result.cells} == {"Z1####", "Z2####"}
+        by_key = {(c.account, c.month): c.realized_pnl for c in masked_result.cells}
+        assert by_key[("Z2####", "2026-11")] == 9000.0
+        assert masked_result.account_totals == {"Z1####": 30000.0, "Z2####": 9000.0}
+
+    @pytest.mark.asyncio
+    async def test_a_masked_account_absent_from_the_live_registry_is_left_unresolved(self):
+        """A stale/retired account (or 'TOTAL') that the live registry
+        no longer knows about degrades to "still masked" — never a
+        wrong real account, and never a crash."""
+        canned = _canned_result()
+        with patch("backend.shared.helpers.utils._REGISTRY", {}):
+            result = await _call(result=canned, is_admin=True)
+        assert {c.account for c in result.cells} == {"Z1####", "Z2####"}
+
+    @pytest.mark.asyncio
+    async def test_charges_and_net_account_totals_also_unmasked(self):
+        canned = _canned_result()
+        canned.update({
+            "charges_account_totals": {"Z1####": 500.0},
+            "net_account_totals": {"Z1####": 29500.0},
+        })
+        with patch("backend.shared.helpers.utils._REGISTRY", {"ZG0790": "Z1####"}):
+            result = await _call(result=canned, is_admin=True)
+        assert result.charges_account_totals == {"ZG0790": 500.0}
+        assert result.net_account_totals == {"ZG0790": 29500.0}
