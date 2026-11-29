@@ -631,6 +631,69 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     expect(text).toBe('20,000');
   });
 
+  test('SOURCE (2026-11-28 Y-position follow-up): the breakeven label anchors above both pills, not at the chart baseline', () => {
+    // Operator: beyond the z-order/colour fixes, the label's actual
+    // vertical position must move so it sits ABOVE both pills with
+    // clear separation, not merely paint on top of them with
+    // contrast. The old `pinY = (height - PAD_B) - 6` anchored to the
+    // chart baseline — directly inside the band both pills occupy.
+    // New formula clears the topmost (Day P&L) pill's own top edge
+    // with a gap, floored against PAD_T so a pathologically short
+    // chart can't push the label off the top.
+    const src = readFileSync(PAYOFF_PATH, 'utf8');
+    const pinsIdx = src.indexOf('const bePins = $derived.by(');
+    expect(pinsIdx, 'bePins derivation not found').toBeGreaterThan(-1);
+    const block = src.slice(pinsIdx, pinsIdx + 1500);
+
+    expect(block).not.toMatch(/const pinY = \(height - PAD_B\) - 6/);
+    expect(block).toMatch(/const dayPillTop = height - PAD_B - 48/);
+    expect(block).toMatch(/const beGap = 10/);
+    expect(block).toMatch(/const beFloor = PAD_T \+ 90/);
+    expect(block).toMatch(/const bePinY = Math\.max\(dayPillTop - beGap, beFloor\)/);
+    expect(block).toMatch(/const pinY = bePinY/);
+  });
+
+  test('LIVE (2026-11-28 Y-position follow-up): the breakeven label, when rendered, sits fully above both the Exp and Day P&L pills with a visible gap', async ({ page }) => {
+    // Same tolerant pattern as the other breakeven LIVE tests in this
+    // file — this harness does not reliably render a breakeven marker
+    // (a pre-existing, unrelated gap; see those tests' own comments).
+    // When a label IS present, this confirms the real rendered
+    // bounding box, not just the source formula, actually clears
+    // both pills vertically (bottom edge of the label strictly above
+    // the top edge of the higher — Day P&L — pill), not merely that
+    // it paints on top of them in z-order (already covered by the
+    // z-order test above).
+    await gotoNiftyStrategy(page, { expPnl: 2345, todayPnl: 1500 });
+
+    const beLabel = page.locator('.payoff-be-label-text').first();
+    const beCount = await beLabel.count();
+    if (beCount === 0) {
+      test.info().annotations.push({
+        type: 'skip-reason',
+        description: 'No breakeven label rendered under this fixture — a pre-existing, unrelated pipeline gap; the Y-position assertion cannot run without a real label.',
+      });
+      return;
+    }
+    const dayPill = page.locator('.payoff-day-pnl-pill').first();
+    const expPill = page.locator('.payoff-exp-pill').first();
+    await expect(dayPill).toBeVisible({ timeout: 15_000 });
+    await expect(expPill).toBeVisible({ timeout: 15_000 });
+
+    const beBox = await beLabel.boundingBox();
+    const dayBox = await dayPill.boundingBox();
+    const expBox = await expPill.boundingBox();
+    expect(beBox).not.toBeNull();
+    expect(dayBox).not.toBeNull();
+    expect(expBox).not.toBeNull();
+
+    // The label's BOTTOM edge (y + height, the larger y value) must
+    // sit above (smaller y than) the TOP edge of the higher-up (Day
+    // P&L) pill, with a real visible gap — not merely touching.
+    const beBottom = beBox.y + beBox.height;
+    expect(beBottom, `label bottom (${beBottom}) must clear the Day P&L pill's top (${dayBox.y}) by a visible margin`).toBeLessThan(dayBox.y - 2);
+    expect(beBottom, `label bottom (${beBottom}) must clear the Exp P&L pill's top (${expBox.y}) by a visible margin`).toBeLessThan(expBox.y - 2);
+  });
+
   test('LIVE (2026-11-28 z-order fix): the breakeven label, when rendered, comes after both the Exp and Day P&L pills in real DOM order (not element-at-point — the fg svg is pointer-events:none)', async ({ page }) => {
     // breakevens: [spot] in gotoNiftyStrategy is meant to put the BE
     // line (and its label) at the SAME x as the pills, reproducing the

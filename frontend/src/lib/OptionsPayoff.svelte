@@ -278,23 +278,67 @@
        ? breakevens.filter(b => b != null)
        : (breakeven != null ? [breakeven] : [])));
 
-  // BE label pin positions — vertical text just above the chart baseline,
-  // alternating sides per BE so adjacent labels never overlap each other
-  // or the central spot marker. Inside the plot area, doesn't compete
-  // with σ-tick price labels in the bottom padding band.
+  // BE label pin positions — vertical text, alternating sides per BE
+  // so adjacent labels never overlap each other or the central spot
+  // marker.
+  // Y-position (2026-11-28, same-day follow-up to the z-order +
+  // white-fill fixes on the label itself — operator: the label must
+  // sit ABOVE both the Exp P&L and Day P&L pills with clear vertical
+  // separation, not merely paint on top of them with contrast; the
+  // z-order and colour work stay, this is additive). The label used
+  // to anchor at `(height - PAD_B) - 6` — just above the chart
+  // BASELINE — which is exactly the band the two pills occupy
+  // (confirmed: that old anchor sat between the Exp pill's own span,
+  // `[height-PAD_B-21, height-PAD_B-3]`, and the Day pill's,
+  // `[height-PAD_B-48, height-PAD_B-30]`).
+  // `_dayPillTop` re-derives the Day pill's own top-edge formula
+  // independently — `dayChipY = (height - PAD_B - 18 - 3) - 27`,
+  // i.e. `height - PAD_B - 48` — rather than reading it from the
+  // template, since `bePins` is computed here in <script>, outside
+  // that pill's own `{@const}` scope anyway (same reasoning the Day
+  // pill's own comment gives for re-deriving the Exp pill's formula).
+  // Targets the DAY pill specifically because it is the topmost
+  // (smallest-y) of the two — clearing it automatically clears the
+  // Exp P&L pill beneath it too. Computed unconditionally, even when
+  // `dayPnl` is null and the Day pill itself doesn't render — bePins
+  // has no visibility into that prop, and the small extra headroom
+  // costs nothing when the pill is genuinely absent.
+  // `_beGap` (10px) is the intended clear whitespace above that
+  // edge. `_beFloor` protects against a pathologically short chart
+  // pushing the label off the TOP edge: `PAD_T` (14) plus an
+  // approximate worst-case label height (~80px, enough for an 11-
+  // character "1,25,000.00"-style price at this font size, plus a
+  // small margin — the same per-character-width heuristic the pills'
+  // own chip-width formulas use elsewhere in this file). `Math.max`
+  // means the floor only ever WINS when the "ideal" gap-above-the-
+  // pill value would be smaller than it — i.e. only in that
+  // pathologically short case — accepting some residual closeness to
+  // the pills there rather than rendering the label invisibly off-
+  // chart. At this component's real default height (280) and every
+  // larger height a real caller uses, the ideal value wins outright.
+  // All labels share this same Y position — only `dx`/`anchor`
+  // (left/right side) differ per breakeven. Computed INSIDE this
+  // `$derived.by` (not as a bare top-level `const`) so it stays
+  // reactive to `height` the same way `expChipY`/`dayChipY` do via
+  // their own `{@const}` — a plain top-level `const` referencing a
+  // reactive prop only evaluates once, at component init, and would
+  // never follow a later `height` change.
   /** @type {Array<{be:number,label:string,pinY:number,dx:number,anchor:string}>} */
   const bePins = $derived.by(() => {
+    const dayPillTop = height - PAD_B - 48;
+    const beGap = 10;
+    const beFloor = PAD_T + 90;
+    const bePinY = Math.max(dayPillTop - beGap, beFloor);
     return breakevenList.map((be, i) => {
       const label = priceFmt(be);
-      // All labels share the same Y baseline. Operator: "verticals
-      // at the same position for breakeven lines the first label
-      // before the line and the next label after the line".
-      // Alternate side per BE — even-index labels sit BEFORE the
-      // vertical line (left side), odd-index labels sit AFTER it
-      // (right side). For the typical 2-BE iron condor / vertical
-      // spread shape that's first BE on left, second BE on right
-      // so the two labels never overlap each other or the chart's
-      // central spot marker.
+      // Operator: "verticals at the same position for breakeven
+      // lines the first label before the line and the next label
+      // after the line". Alternate side per BE — even-index labels
+      // sit BEFORE the vertical line (left side), odd-index labels
+      // sit AFTER it (right side). For the typical 2-BE iron condor /
+      // vertical spread shape that's first BE on left, second BE on
+      // right so the two labels never overlap each other or the
+      // chart's central spot marker.
       const side = i % 2 === 0 ? 'left' : 'right';
       // Right-side labels nudged further out (+10 vs -4 on the
       // left). Operator: "the right side label move towards right
@@ -304,7 +348,7 @@
       // so they don't crowd into the chart's right edge / spot
       // marker area.
       const dx = side === 'left' ? -4 : 10;
-      const pinY = (height - PAD_B) - 6;
+      const pinY = bePinY;
       const anchor = 'start';
       return { be, label, pinY, dx, anchor };
     });
@@ -1979,12 +2023,17 @@
            Placed as the LAST children of this foreground svg — AFTER
            the Exp P&L and Day P&L pills above, so the label paints on
            top of both of them. The SPOT pill does NOT need to move:
-           it sits at `spotChipY = PAD_T + 3`, while even the
-           tallest/longest BE label reaches only to roughly
-           baseline−22 at most (a short vertical run, not the whole
-           chart height) — the two can never intersect, so the spot
+           it sits at `spotChipY = PAD_T + 3` (y≈17 at this
+           component's real 320px height), spanning only its own
+           18px-tall chip. Even after the Y-position follow-up below
+           moved this label's own anchor up to clear the pills (worst
+           case, an 11-character price label reaching up to roughly
+           y≈130 at that same height — see the `bePins` derivation's
+           own comment for the exact numbers), that worst-case top
+           edge still sits well below the spot pill's own bottom edge
+           (≈35) — the two still can never intersect, so the spot
            pill keeps its existing, unaffected on-top relationship
-           with this label precisely as before this change.
+           with this label.
            Correction to an earlier version of this comment: `.payoff-
            stats` is actually `z-index: 3`, BELOW the foreground svg's
            `z-index: 4` — the foreground svg's own opening-tag comment
@@ -1993,15 +2042,40 @@
            panel), while TEXT LABELS are meant to stay underneath it.
            Moving this label into the foreground svg DOES put it above
            `.payoff-stats` in z-order, a real departure from that
-           stated rule for text labels specifically. In practice the
-           two never visually intersect: `.payoff-stats` is a small
-           fixed box pinned to the top-left corner, while this label
-           is anchored to the chart BASELINE (bottom) — confirmed via
-           a live bounding-box check (see the dedicated Playwright
-           test for this). Flagged here rather than silently accepted:
-           if a future caller ever repositions `.payoff-stats` away
-           from the top-left, or widens it to cover more of the chart,
-           this label could end up rendering over it. -->
+           stated rule for text labels specifically.
+           Second correction (2026-11-28, Y-position follow-up — see
+           the `bePins` derivation's own comment above for the full
+           reasoning): this label is NO LONGER anchored to the chart
+           BASELINE. It moved up to clear both pills, which brings it
+           meaningfully closer to `.payoff-stats`'s own top-left
+           corner than before. At this component's real deployed
+           height (320px, non-fullscreen, 1:1 viewBox-to-CSS scale) a
+           long breakeven price label (worst case, an 11-character
+           "1,25,000.00"-style value) can now reach to roughly y≈130
+           CSS px, while `.payoff-stats` can extend to roughly y≈180
+           CSS px when every stat row is present — these ranges
+           genuinely overlap, more so than the old baseline-anchored
+           position did (which was already borderline close in the
+           same worst case). This is NOT a legibility problem — the
+           white fill + dark-navy halo this label already uses reads
+           fine against `.payoff-stats`'s own dark translucent
+           background too — only a visual-crowding one, and only when
+           BOTH conditions hold: a long price label AND it lands on
+           the chart's left side (where `.payoff-stats` sits) AND the
+           stat panel is showing most of its optional rows. In
+           fullscreen mode the SVG stretches non-uniformly (`.fs-card-
+           on`'s CSS height overrides `--chart-h`, while the viewBox
+           stays the same `height` prop value), which SPREADS this
+           label's viewBox-unit position across more CSS pixels,
+           making the overlap less likely there, not more. Flagged
+           and left unresolved — out of scope for this positional fix,
+           which was asked to clear the PILLS specifically. The
+           existing Playwright non-intersection test for this label
+           and `.payoff-stats` could not be exercised against a real
+           rendered label when this was written, for a separate,
+           already-documented reason (see that test's own comment) —
+           so this risk is reasoned from measured CSS values, not
+           confirmed empirically either way. -->
       <!-- Colour (2026-11-28, same-day follow-up — operator: the label
            must stay clearly legible against whatever sits behind it,
            not just on top of it in z-order — specifically the Exp
