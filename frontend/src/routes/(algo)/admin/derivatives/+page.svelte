@@ -6270,13 +6270,32 @@
               <span class="num"></span><!-- exp pnl -->
               <span class="num"></span><!-- Capt % — not a tradable leg -->
               <span class="num"></span><!-- extrinsic -->
-              <span></span>
-              <span class="num"></span>
-              <span class="num"></span>
-              <span class="num"></span>
-              <span class="num"></span>
-              <span class="num"></span>
-              <span class="num"></span>
+              <span></span><!-- iv -->
+              <span class="num"></span><!-- delta -->
+              <span class="num"></span><!-- gamma -->
+              <span class="num"></span><!-- theta -->
+              <span class="num"></span><!-- vega -->
+              <span class="num"></span><!-- ev — last of the 22 .cand-grid-no-state
+                   tracks (checkbox+symbol+account+19 numeric columns). 2026-11-28
+                   fix: this row used to carry one extra blank numeric cell here
+                   than there are column tracks — a genuine orphan element with no
+                   explicit column assignment. CSS Grid auto-placement wrapped that
+                   23rd item into a second, auto-sized implicit row, so the row's
+                   real 26px height (`.cand-row`'s own SSOT) ended up split across
+                   TWO row tracks instead of one — every real cell's content-driven
+                   row track only got ~18.6px instead of the full 26px, and
+                   `align-items: stretch` correctly stretched cells to fill THAT
+                   smaller track, not the row's full height. That's what made this
+                   row's checkbox (and every other cell) sit visibly higher/smaller
+                   than a real leg row's own cells (operator bug report,
+                   screenshot-confirmed: "the grid cells are using standalone
+                   code" — they weren't; this was a plain orphan-element layout bug,
+                   not a bypass of the shared pinned-cell mechanism, which the
+                   background computed-style probe confirmed was never bypassed).
+                   Track count must always equal 22 for 'legs' mode (23 with St
+                   included for 'paired'/'expiry') — verify against
+                   `.cand-grid`/`.cand-grid-no-state`'s own column list above before
+                   adding or removing a cell here. -->
             </div>
           {/if}
           {#each displayedCandidates as c, _ci (c.source + '|' + c.account + '|' + c.symbol + '|' + (c._splitTag ?? c._ord ?? _ci) + '|' + (c.lot_piece_label ?? '') + '|' + (c._pairId ?? '') + '|' + (c._band ?? '') + '|' + (c.draftId != null ? c.draftId : (c._ord ?? _ci)))}
@@ -9141,8 +9160,21 @@
        CandidateLegRow.svelte's `.cand-row` height SSOT exactly so the
        anchor row is the same height as every real leg row beneath it,
        not shorter or taller (2026-10-18 follow-up — a brief attempt at
-       "shorter" was reverted per operator: just match, don't shrink). */
-    min-height: var(--grid-row-height);
+       "shorter" was reverted per operator: just match, don't shrink).
+       CORRECTION (2026-11-28, operator bug report — checkbox/cell
+       alignment looked off between the anchor row and a real leg row):
+       `min-height` is a FLOOR, not a fixed size — it does not force
+       this row to the SAME resolved height as a leg row, only prevent
+       it going shorter. Measured live: this row resolved to 31px while
+       a real leg row (CandidateLegRow.svelte's `.cand-row`, same
+       `min-height` token) resolved to exactly 26px — none of this row's
+       own children need more than ~24px, so nothing here legitimately
+       required the extra ~5px; it was a plain SSOT drift from using
+       `min-height` here against `height` (implicitly) everywhere else
+       in this family of rows. `height` forces the two to match exactly,
+       which is the parity this rule's own name and comment already
+       claimed. */
+    height: var(--grid-row-height);
     box-sizing: border-box;
     align-items: stretch;
   }
