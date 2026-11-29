@@ -268,23 +268,33 @@ test.describe('Derivatives Legs grid — underlying-anchor row (sync with Positi
     expect(Math.abs(info.topGap - info.bottomGap)).toBeLessThanOrEqual(3);
   });
 
-  test('the anchor row\'s background uses the SAME --c-underlying-bg token Positions\' own row-und treatment uses (2026-10-18 follow-up)', async ({ page }) => {
+  test('the anchor row\'s background uses the SAME --c-underlying-bg token Positions\' own row-und treatment uses (2026-10-18 follow-up; updated 2026-11-29 for the two-layer opaque composite fix)', async ({ page }) => {
     await loginAsAdmin(page);
     await _mockEndpoints(page);
     await page.goto(DERIV_URL, { waitUntil: 'domcontentloaded' });
 
     const anchor = page.locator('.cand-body-rows > .cand-row-underlying-anchor');
     await expect(anchor).toBeVisible({ timeout: 15_000 });
-    const [rowBg, rootVar] = await Promise.all([
-      anchor.evaluate((el) => getComputedStyle(el).backgroundColor),
+    const [rowBgVar, bgImage, rootVar] = await Promise.all([
+      anchor.evaluate((el) => getComputedStyle(el).getPropertyValue('--row-bg')),
+      anchor.evaluate((el) => getComputedStyle(el).backgroundImage),
       page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--c-underlying-bg').trim()),
     ]);
-    // --c-underlying-bg is an rgba() string; the row's computed background
-    // must resolve to that same color (not the old flat gray). Compare
-    // parsed numeric channels, not raw text — the browser may normalise
-    // trailing zeros (e.g. "0.10" -> "0.1") differently than the source.
+    // --c-underlying-bg is an rgba() string. 2026-11-29 fix: the row's own
+    // `background` is now the SAME two-layer opaque composite (tint over
+    // an opaque navy floor) that `.cand-headrow`/`.cand-row-total` already
+    // use, so a plain `backgroundColor` read now resolves to the OPAQUE
+    // floor, not the tint — the tint lives in `--row-bg` (read by the
+    // pinned cells' own `.grid-pin-bg`) and in the gradient's own stops.
+    // Compare parsed numeric channels, not raw text — the browser may
+    // normalise trailing zeros (e.g. "0.10" -> "0.1") differently.
     const parse = (s) => (s.match(/[\d.]+/g) || []).map(Number);
-    expect(parse(rowBg)).toEqual(parse(rootVar));
+    expect(parse(rowBgVar)).toEqual(parse(rootVar));
+    // The gradient's own two stops must also carry that exact tint, so
+    // every cell in the row — pinned or not — composites against it.
+    expect(bgImage).toMatch(/^linear-gradient\(.+\),\s*/);
+    const gradientStops = parse(bgImage.split('),')[0]);
+    expect(gradientStops).toEqual(parse(rootVar));
   });
 
   test('the anchor row\'s rendered height equals a real leg row\'s height (2026-10-18, item 3 fix — anchor was taller before min-height parity)', async ({ page }) => {

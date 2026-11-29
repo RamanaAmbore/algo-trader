@@ -8786,13 +8786,33 @@
      column's max-content. */
   /* Alternating row backgrounds for legs grid — stripe class is passed
      from the {#each} index so band-header elements (also grid children)
-     do not consume nth-child positions and corrupt the pattern. */
+     do not consume nth-child positions and corrupt the pattern.
+     Two-layer opaque composite (2026-11-29 follow-up to the anchor-row
+     fix below, operator bug report on that row's own cell-color
+     mismatch): `.cand-scroll`/`.opt-legs-card`'s ambient background is a
+     top-to-bottom GRADIENT (`rgb(39,53,82)` at the top → `rgb(29,42,68)`
+     at the bottom), not the flat navy the pinned-cell `.grid-pin-bg`
+     composite assumes. A plain `background-color` here (no opaque
+     floor) let every row's NON-pinned cells (transparent spans) show
+     through to whatever the gradient resolves to AT THAT ROW'S OWN
+     vertical position, while its PINNED cells (checkbox/Symbol/Account
+     — `.grid-pin-bg`) always composited against the flat `#1d2a44`
+     floor regardless of position — a real, visible color mismatch
+     within a single row for any row near the top of the grid, same
+     defect class the anchor row below was reported for. Mirrors
+     `.cand-headrow`'s and `.cand-row-total`'s own already-established
+     `linear-gradient(<tint>,<tint>), #1d2a44` composite (see either
+     rule's own comment for that precedent) rather than inventing a
+     second formula — now every row type in this grid uses the ONE
+     shared two-layer-opaque pattern. */
   :global(.cand-row.row-tint-odd):not(:global(.cand-row-total)) {
-    background-color: var(--row-tint-odd-bg);
+    background:
+      linear-gradient(var(--row-tint-odd-bg), var(--row-tint-odd-bg)),
+      var(--grid-pin-bg-base, #1d2a44);
     --row-bg: var(--row-tint-odd-bg);
   }
   :global(.cand-row.row-tint-even):not(:global(.cand-row-total)) {
-    background-color: transparent;
+    background: var(--grid-pin-bg-base, #1d2a44);
     --row-bg: transparent;
   }
 
@@ -9147,12 +9167,33 @@
      — several existing tests/selectors use `.cand-row` to mean "a real,
      checkbox-bearing leg row" (e.g. `.cand-row.first()`); this row is
      neither (its checkbox is always-checked/disabled, never part of
-     the enabled-leg set), and must never be the match for those. */
+     the enabled-leg set), and must never be the match for those.
+     CORRECTION (2026-11-29, operator bug report — "the first row has
+     gold cell and account cell have different colors compared to rest
+     of the cells of the same row"): a flat `background-color` here let
+     this row's non-pinned cells (LTP/Chg% and every blank numeric span
+     — all transparent spans with no background of their own) show
+     through to `.cand-scroll`/`.opt-legs-card`'s ambient top-to-bottom
+     GRADIENT (`rgb(39,53,82)` at the top → `rgb(29,42,68)` at the
+     bottom), while this row's PINNED cells (checkbox/Symbol/Account —
+     `.grid-pin-bg`) always composite against the FLAT `#1d2a44` floor
+     regardless of scroll position. The anchor row sits directly under
+     the header — the single lightest point of that gradient — so the
+     mismatch was most visible exactly where the operator saw it: the
+     pinned Symbol ("GOLD") and Account cells read visibly darker than
+     the rest of that same row. Fixed with the identical two-layer
+     composite `.cand-headrow` and `.cand-row-total` already use for
+     this exact reason (see either rule's own comment) — now every
+     cell in this row, pinned or not, composites against the SAME
+     opaque floor. `--row-bg` (read by the pinned cells' own
+     `grid-pin-bg`) is unchanged. */
   .cand-row-underlying-anchor {
     display: grid;
     grid-template-columns: subgrid;
     grid-column: 1 / -1;
-    background: var(--c-underlying-bg);
+    background:
+      linear-gradient(var(--c-underlying-bg), var(--c-underlying-bg)),
+      var(--grid-pin-bg-base, #1d2a44);
     --row-bg: var(--c-underlying-bg);
     border-bottom: 1px solid var(--sep-color);
     cursor: default;
