@@ -73,10 +73,24 @@ def _canned_result() -> dict:
 
 
 class TestPnlByAccountMonthGuard:
-    def test_guarded_by_view_audit_cap_same_as_sibling_endpoints(self):
+    """2026-11-29 — the `view_audit` guard was removed (operator:
+    "whatever logic is applied for other grids in public performance
+    page for view, should be applied to the new container... it is the
+    same logic"). This route is now PUBLIC, matching `/api/positions`
+    and `/api/holdings` (no cap guard either). Safe because
+    `BrokerPnlHistory.account` is always already-masked at write time —
+    there is no raw account code in this table for any caller to see,
+    so removing the guard changes WHO can call the route, never WHAT
+    it returns. Every OTHER `/api/admin/history/*` sibling still
+    carries real unmasked account/order detail and stays `view_audit`-
+    gated — this route is deliberately the one exception, not the start
+    of a broader rollback."""
+
+    def test_pnl_by_account_month_has_no_guard(self):
         handler = HistoryController.pnl_by_account_month
-        assert len(handler.guards) == 1
-        assert handler.guards[0].__name__ == "cap_guard__view_audit"
+        assert not handler.guards
+
+    def test_sibling_endpoints_still_guarded_by_view_audit_cap(self):
         for sibling in (
             HistoryController.list_orders, HistoryController.list_trades,
             HistoryController.list_funds, HistoryController.list_realized_pnl,

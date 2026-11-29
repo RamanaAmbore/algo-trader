@@ -82,8 +82,7 @@
   import { postSortGroups2Level } from '$lib/data/pulseGridSetup.js';
   import { holdingsDayPnlStore } from '$lib/data/holdingsDayPnlStore.svelte.js';
 
-  // "Historical Performance" container (view_audit-gated) ───────────────
-  import { userRole, userCaps, hasCap } from '$lib/rbac';
+  // "Historical Performance" container ────────────────────────────────
   import { fetchHistoryPnlByAccountMonth } from '$lib/api';
   import EmptyState from '$lib/EmptyState.svelte';
   import {
@@ -121,11 +120,11 @@
     // When false, grid section CardHeaders render title-only with no
     // search/download/refresh controls. Set false on public /performance.
     showGridControls  = true,
-    // When true, renders the "Historical Performance" account × month
-    // pivot container (gated separately on the view_audit cap — see
-    // _canViewHistoricalPnl below). Default false so no other mount
-    // point picks this up silently; only the public /performance
-    // route passes true.
+    // When true, renders the "Historical Performance" flat account ×
+    // month table (see _canViewHistoricalPnl below — no other gate;
+    // same always-rendered convention as the Breakdown grids). Default
+    // false so no other mount point picks this up silently; only the
+    // public /performance route passes true.
     showHistoricalPnl = false,
   } = $props();
   const isDark = $derived(theme === 'ag-theme-algo');
@@ -1584,45 +1583,30 @@
       .forEach(g => g?.destroy());
   });
 
-  // ── "Historical Performance" container (view_audit-gated) ────────────
+  // ── "Historical Performance" container ───────────────────────────────
   //
-  // Bridge legacy rbac.js stores into Svelte-5 $state so $derived
-  // doesn't stale-cache the initial [] / 'partner' boot values — same
-  // pattern as every other admin page gated on hasCap() (see
-  // admin/audit/+page.svelte and the rbac_designated_admin.spec.js
-  // regression this guards against). A bare
-  // `$derived(hasCap(..., $userCaps, $userRole))` is the KNOWN-BUGGY
-  // shape; do not simplify to that.
+  // 2026-11-29 (operator correction) — this container now follows the
+  // EXACT same visibility rule as every other grid on this page
+  // (positionsAllGrid / holdingsAllGrid: "always in the DOM — no {#if}
+  // wrapper", gated on nothing but their own mount). It previously also
+  // required `hasCap('view_audit', ...)` against the rbac.js singleton
+  // stores (`$userCaps`/`$userRole`), which are populated ONLY by
+  // bootstrapRBAC() — and that runs only inside the authenticated
+  // (algo) admin shell's layout, never on this public layout. The
+  // practical effect: the container never rendered on a direct/fresh
+  // load of /performance, even for a genuinely logged-in admin — only
+  // a same-tab client-side navigation FROM the (algo) shell (where the
+  // singleton stores were already warm) ever showed it. That mismatch
+  // is now fixed by removing the cap/role dependency entirely.
   //
-  // This container is reachable on the PUBLIC /performance route, but
-  // only ever actually renders for an operator who authenticated
-  // inside the (algo) shell (which calls bootstrapRBAC() on mount) and
-  // then client-navigated here (e.g. the `g v` shortcut) — userRole/
-  // userCaps are singleton stores that survive that in-app navigation.
-  // A fresh, anonymous load of /performance never gets a populated
-  // $userCaps (no RBAC bootstrap happens on the public layout — and it
-  // must not: adding one there would mean an unauthenticated /whoami
-  // call for every anonymous visitor), so this container stays hidden
-  // for them, by design — not a bug.
-  let _histCaps = $state(/** @type {string[]} */ ([]));
-  let _histRole = $state(/** @type {string} */ ('partner'));
-  $effect(() => { _histCaps = $userCaps; });
-  $effect(() => { _histRole = $userRole; });
-  // Confirmed gap, not fixed app-wide here: authStore.logout() (stores.js)
-  // never resets rbac.js's userCaps/userRole singletons — they're a
-  // separate module with no cross-reference. Within the SAME tab, an
-  // operator who signs out after userCaps/userRole were already
-  // populated would otherwise still pass hasCap('view_audit', ...) with
-  // stale admin-tier caps. The `$authStore.user` check closes it for
-  // THIS container only — reading $authStore directly in a $derived is
-  // the pre-existing, working convention on this same page (see
-  // _perfCtxOpsAllowed above), unlike the legacy userCaps/userRole
-  // writables, which need the bridge above them. Every other cap-gated
-  // page in the app shares this same latent gap; flagged, not fixed
-  // here (out of this task's scope).
-  const _canViewHistoricalPnl = $derived(
-    showHistoricalPnl && !!$authStore.user && hasCap('view_audit', _histCaps, _histRole)
-  );
+  // Masking is unaffected by this change and still correct: the grid's
+  // Account column already reuses this page's own shared `acctFill` /
+  // `acctCellRenderer` / `acctCellStyle`, driven by the SAME `maskAccounts`
+  // derived (line ~177, `$authStore.user?.role`-based) every other grid
+  // on this page uses — so an anonymous/demo viewer sees masked codes
+  // and an admin/designated viewer sees unmasked ones, identically to
+  // Breakdown/Summary.
+  const _canViewHistoricalPnl = $derived(showHistoricalPnl);
 
   // Account filter — UNIFIED with the page-level `selectedAccounts`
   // (the same AccountMultiSelect bound at the head of the timestamp
@@ -2058,17 +2042,20 @@
 
 <!-- Historical Performance — flat Account×Month realized-P&L table
      (2026-11-29, no Month picker — operator: "the historical
-     performance, does not need monthly dropdown. you can remove it"),
-     gated on the view_audit cap (see _canViewHistoricalPnl above).
-     Not tied to the Positions/Holdings tab toggle above — always its
-     own standalone section once visible. showControls is explicitly
-     TRUE here (not showGridControls) — the sole /performance mount
-     passes showGridControls={false} for the public book-view grids,
-     but this card only ever renders for an already view_audit-gated
-     operator, so Search/Fullscreen/Download are safe and useful. The
-     shared page-level AccountMultiSelect (above) still drives this
-     container's `accounts=` filter — see `selectedAccounts` in
-     `_loadHistoricalPnl`. -->
+     performance, does not need monthly dropdown. you can remove it").
+     Visibility is now unconditional on `showHistoricalPnl` alone — see
+     _canViewHistoricalPnl above — matching the Breakdown grids' own
+     "always in the DOM" convention, same as every other grid on this
+     page. Not tied to the Positions/Holdings tab toggle above —
+     always its own standalone section once visible. showControls is
+     explicitly TRUE here (not showGridControls, which the public
+     /performance mount sets false for the book-view grids) — kept from
+     before this fix; Search/Fullscreen/Download now show for every
+     viewer of this card, including anonymous ones, which is an open
+     question worth revisiting for consistency with the other grids,
+     not addressed here. The shared page-level AccountMultiSelect
+     (above) still drives this container's `accounts=` filter — see
+     `selectedAccounts` in `_loadHistoricalPnl`. -->
 {#if _canViewHistoricalPnl}
   <section class="perf-grid-card perf-hist-pnl"
            class:fs-card-on={_fsHistPnl}>

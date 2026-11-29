@@ -27,19 +27,31 @@
  * code" instruction — and the page-level shared `AccountMultiSelect`
  * (no container-local Account picker).
  *
- * Auth / RBAC note: the container is gated on hasCap('view_audit', ...).
- * `userRole`/`userCaps` are populated ONLY by bootstrapRBAC(), which is
- * called exclusively from the (algo) layout's onMount — the public
- * (public) layout that wraps /performance never calls it (by design —
- * adding an authenticated /whoami call to a public layout would mean an
- * unauthenticated fetch for every anonymous visitor). So a direct
- * `page.goto('/performance')` NEVER sees the container, even with a
- * valid session token in sessionStorage. The real path an operator
- * actually reaches this container is: sign in → land on an (algo) page
- * (bootstrapRBAC runs) → client-navigate to /performance (the `g v`
- * Bloomberg-style shortcut, or any other in-SPA `goto()`) — the
- * singleton userRole/userCaps stores survive that client-side nav. This
- * spec reproduces exactly that path rather than a direct load.
+ * Auth / RBAC note (2026-11-29 fix — operator: "whatever logic is
+ * applied for other grids in public performance page for view, should
+ * be applied to the new container... it is the same logic"). The
+ * container previously required hasCap('view_audit', ...) against the
+ * rbac.js singleton stores, which are populated ONLY by bootstrapRBAC()
+ * — called exclusively from the (algo) layout's onMount, never from the
+ * public (public) layout. The practical effect was that a direct
+ * `page.goto('/performance')` never showed the container, even for a
+ * genuinely logged-in admin — only a same-tab client-side navigation
+ * FROM an (algo) page kept the singletons warm enough to pass. That gate
+ * is now REMOVED entirely: `_canViewHistoricalPnl` is just
+ * `showHistoricalPnl`, matching this page's own Breakdown grids
+ * (positionsAllGrid/holdingsAllGrid — "always in the DOM, no {#if}
+ * wrapper"). Backend: `GET /pnl-by-account-month` lost its own
+ * `view_audit` guard the same day, for the same reason — see
+ * `backend/tests/test_history_pnl_by_account_month.py::TestPnlByAccountMonthGuard`.
+ * Masking is unaffected: the grid's Account column reuses the page's
+ * shared `maskAccounts`-driven cellRenderer, same as every other grid,
+ * and the underlying `BrokerPnlHistory.account` column is ALWAYS
+ * already-masked at write time regardless of viewer, so there is
+ * nothing to "unmask" on this specific grid for anyone. The old
+ * via-SPA-shortcut path (`navigateToPerformanceViaShortcut`) still
+ * works and most tests below still use it as a convenient, realistic
+ * "signed in" setup — it is simply no longer the ONLY path, which the
+ * direct-load tests near the end of this file now confirm.
  *
  * Every /api/** call is mocked (a generic catch-all registered FIRST,
  * then specific overrides registered after — Playwright tries the
@@ -481,8 +493,8 @@ test.describe('PerformancePage — Historical Performance container', () => {
     ).toBeLessThanOrEqual(overflow.clientWidth + 2);
   });
 
-  // ── Negative test — direct load never shows the container ──────────────
-  test('a direct page.goto never shows the container, and never fires the fetch (RBAC never bootstraps on the public layout)', async ({ page }) => {
+  // ── Fixed 2026-11-29 — direct load now shows the container ───────────
+  test('a direct page.goto DOES show the container and fires the fetch, same as the Breakdown grids', async ({ page }) => {
     let pnlHits = 0;
     // Registered AFTER the beforeEach's mockEverything() — takes
     // precedence (most-recently-registered-first) — so hits are
@@ -494,23 +506,43 @@ test.describe('PerformancePage — Historical Performance container', () => {
     });
 
     // loginAsAdmin() in beforeEach already primed a real, valid session
-    // token via addInitScript — this is NOT the anonymous-visitor case,
-    // it's a signed-in operator who happens to load /performance
-    // directly (bookmark, fresh tab, refresh) rather than navigating
-    // in-app from an (algo) page.
+    // token via addInitScript — a signed-in operator who loads
+    // /performance directly (bookmark, fresh tab, refresh) rather than
+    // navigating in-app from an (algo) page. Before the 2026-11-29 fix
+    // this never showed the container at all; it now must, exactly
+    // like positionsAllGrid/holdingsAllGrid already do on this same load.
     await page.goto(`${BASE}/performance`, { waitUntil: 'domcontentloaded' });
-    // Give any async onMount effects a window to fire, if they were
-    // going to.
-    await page.waitForTimeout(1500);
 
-    await expect(page.getByText('Historical Performance', { exact: true })).toHaveCount(0);
-    expect(pnlHits).toBe(0);
+    await expect(page.getByText('Historical Performance', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
+    expect(pnlHits).toBeGreaterThan(0);
   });
 
-  // ── Logout regression — a confirmed gap in rbac.js (userCaps/userRole
-  // are never cleared by authStore.logout()), closed for THIS container
-  // only via the explicit $authStore.user check in _canViewHistoricalPnl. ──
-  test('signing out, then navigating to Performance again, hides the container and fires no new request', async ({ page }, testInfo) => {
+  test('a direct, never-authenticated page.goto (true anonymous/demo visitor) ALSO shows the container', async ({ page }) => {
+    // Overrides the outer beforeEach's loginAsAdmin() for this one test
+    // only — a genuinely anonymous visitor, no session token at all.
+    // The backend route carries no view_audit guard any more and the
+    // underlying BrokerPnlHistory.account column is always pre-masked,
+    // so there is nothing for an anonymous caller to be denied.
+    let pnlHits = 0;
+    await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
+      pnlHits++;
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(FIXTURE_ALL) });
+    });
+    await page.context().clearCookies();
+    await page.goto(`${BASE}/performance`, { waitUntil: 'domcontentloaded' });
+
+    await expect(page.getByText('Historical Performance', { exact: true })).toBeVisible({ timeout: 10_000 });
+    expect(pnlHits).toBeGreaterThan(0);
+    // The fixture's own masked account strings ('Z1####' etc.) render
+    // verbatim — same value an admin viewer sees for this specific
+    // grid, because the source data has no raw form to unmask.
+    await expect(histCell(page, 'Z1####|2026-10', 'account')).toHaveText('Z1####');
+  });
+
+  // ── Logout no longer hides the container — it follows the same rule
+  // as every other grid on the page (always rendered once mounted). ──
+  test('signing out, then navigating to Performance again, keeps the container visible and keeps fetching', async ({ page }, testInfo) => {
     // Skipped on mobile-landscape (800×360, isMobile+hasTouch) only — a
     // Playwright/Chromium mobile-emulation quirk at this extreme
     // aspect ratio reports the nav button as "visible, enabled and
@@ -556,10 +588,16 @@ test.describe('PerformancePage — Historical Performance container', () => {
       await page.locator('a.pub-nav-btn', { hasText: 'Performance' }).click();
     }
     await page.waitForURL('**/performance', { timeout: 10_000 });
-    await page.waitForTimeout(1000);
 
-    await expect(page.getByText('Historical Performance', { exact: true })).toHaveCount(0);
-    expect(pnlHits).toBe(hitsWhileSignedIn); // no fetch fired post-logout
+    // Still visible and still fetching — the container no longer
+    // depends on auth state at all, same as positionsAllGrid/
+    // holdingsAllGrid, which also never hide on logout. This also
+    // means the pre-2026-11-29 "stale rbac.js singleton after
+    // logout" gap this test used to guard against is moot: there is
+    // no cap check left for it to corrupt.
+    await expect(page.getByText('Historical Performance', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
+    expect(pnlHits).toBeGreaterThan(hitsWhileSignedIn);
   });
 
 });

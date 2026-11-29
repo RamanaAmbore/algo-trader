@@ -1474,7 +1474,7 @@ class HistoryController(Controller):
         )
         return PnlSummaryResponse(rows=rows, total=len(rows))
 
-    @get("/pnl-by-account-month", guards=[cap_guard("view_audit")])
+    @get("/pnl-by-account-month")
     async def pnl_by_account_month(
         self,
         accounts: Optional[str] = None,   # comma-separated, raw or already-masked
@@ -1482,8 +1482,26 @@ class HistoryController(Controller):
         broker:   Optional[str] = None,
     ) -> PnlByAccountMonthResponse:
         """Account × month pivot of realized P&L for the Performance
-        page's "Historical Performance" container — wraps
-        `backend.api.algo.pnl_history.get_pnl_by_account_month()`, which
+        page's "Historical Performance" container.
+
+        PUBLIC — no `view_audit` guard (removed 2026-11-29, operator:
+        "whatever logic is applied for other grids in public performance
+        page for view, should be applied to the new container... it is
+        the same logic"). This matches `/api/positions` and
+        `/api/holdings`, which carry no cap guard either and rely
+        purely on masking, not authentication, to protect account
+        identity. Unlike those two routes, there is nothing to mask
+        HERE at read time: `BrokerPnlHistory.account` is ALWAYS the
+        already-masked form — a raw broker account code is never
+        written to that table at all (see the model's own docstring,
+        `backend/api/models.py`). So every caller, authenticated or
+        not, already receives identical, already-masked account
+        strings; removing the guard changes WHO can call this route,
+        never WHAT it returns. `is_admin_request()`-based re-masking
+        (the pattern `positions_helpers.py:_apply_account_mask` uses)
+        would be a no-op here and is deliberately not added.
+
+        Wraps `backend.api.algo.pnl_history.get_pnl_by_account_month()`, which
         reuses the IDENTICAL latest-pull-wins dedup rule `/realized-pnl`
         and `/pnl-summary` use (see that function's own docstring) via a
         shared subquery helper — never a bare `SUM(realized_pnl)`, which
