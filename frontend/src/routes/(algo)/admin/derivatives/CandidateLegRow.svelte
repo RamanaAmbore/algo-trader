@@ -427,7 +427,29 @@
        draft row did nothing. -->
   <span class="cand-sym cand-sym-acct grid-pin-sticky"
     use:longPress={(ev) => { onContextMenu(c, ev); }}>
-    {#if (() => { const rl = rootOfLabel(c.symbol, c.exchange || ''); return rl !== c.symbol; })()}
+    <!-- 2026-11-29 fix (operator bug report: "gold is showing in two
+         rows... the positions grid is following different logic
+         compared to pulse positions"): a REAL held MCX/CDS front-month
+         FUTURE row used to take the SAME `rootOfLabel()` virtual-root
+         branch MarketPulse applies to its own held-future rows and this
+         grid's own synthetic underlying-anchor row (+page.svelte's
+         `legsUnderlyingAnchor`, which legitimately renders bare "GOLD")
+         — so a held GOLD future leg ALSO rendered as bare "GOLD",
+         visually indistinguishable from the anchor directly above it.
+         Operator correction: a row that genuinely represents a held
+         FUTURES contract must show its OWN full real symbol (e.g.
+         "GOLD-27NOV26-FUT" via `formatSymbol`), never the virtual root,
+         so it never collides with the anchor's label. `rootOfLabel()`
+         only ever differs from `c.symbol` for a futures contract in the
+         first place (`rootOf()` passes options/equities through
+         unchanged — see rootOf.js) — so `c.kind !== 'fut'` here is a
+         belt-and-suspenders guard, not the thing doing the real work.
+         DELIBERATE, confirmed divergence from MarketPulse: Pulse's own
+         Positions grid still shows a held front-month future as bare
+         "GOLD" (confirmed live, dev.ramboq.com) — this derivatives-only
+         change was NOT also applied to Pulse; see this fix's own
+         CLAUDE.md entry for why. -->
+    {#if c.kind !== 'fut' && (() => { const rl = rootOfLabel(c.symbol, c.exchange || ''); return rl !== c.symbol; })()}
       <span class="sym-main {_optClass}" title={c.symbol}>{rootOfLabel(c.symbol, c.exchange || '')}</span>
     {:else}
       <span class="sym-main {_optClass}">{formatSymbol(c.symbol)}</span>

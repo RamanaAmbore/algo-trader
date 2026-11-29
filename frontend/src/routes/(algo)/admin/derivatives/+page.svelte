@@ -992,7 +992,19 @@
    *  Close tab has its own expiry-band grouping. Spot/close/chg% reuse
    *  `resolveUnderlyingSpotTriple` — the SAME extracted formula the
    *  Snapshot grid's row for this exact underlying already computes, so
-   *  the two surfaces can never disagree. */
+   *  the two surfaces can never disagree.
+   *
+   *  2026-11-29 operator bug report ("gold is showing in two rows... the
+   *  2nd row with account number for gold is not required"): this anchor
+   *  row is NOT the duplicate — it is the legitimate underlying-spot
+   *  row. The actual duplicate was a REAL held future leg rendering
+   *  under the SAME bare virtual-root label ("GOLD") this anchor uses.
+   *  Fixed at the source: `CandidateLegRow.svelte`'s own symbol cell no
+   *  longer applies the virtual-root shortcut to a `kind === 'fut'` row
+   *  — a held future now always shows its OWN full real symbol (e.g.
+   *  "GOLD-27NOV26-FUT"), so it can never collide with this anchor's
+   *  label again. This anchor stays unconditional (still gated only on
+   *  "at least one real CE/PE present", same as before). */
   const legsUnderlyingAnchor = $derived.by(() => {
     if (legsTab === 'expiry' || !selectedUnderlying) return null;
     if (!candidatePositions.some(c => c.kind === 'opt')) return null;
