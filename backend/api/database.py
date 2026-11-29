@@ -174,6 +174,43 @@ class PnlHistorySourceUnavailable(RuntimeError):
     were a confirmed answer."""
 
 
+class _PnlHistoryReadOnlySession(AsyncSession):
+    """`AsyncSession` subclass used ONLY by the dev→prod read-only
+    sessionmaker (`_build_pnl_history_ro_sessionmaker()`) — never by the
+    local `async_session` / `shared_async_session` above.
+
+    A query-time failure against the prod source — a dropped connection,
+    a Postgres restart on prod, a schema-drift `ProgrammingError`
+    (dev-branch code selecting a column prod's own DB doesn't have yet),
+    or the `command_timeout` connect_arg firing mid-query — would
+    otherwise surface as a raw, unmapped `DBAPIError`/`OSError`/
+    `TimeoutError` from inside a route's `async with session_factory()
+    as s: ... await s.execute(...)` block. `resolve_pnl_history_session_
+    factory()`'s own try/except covers only building the engine and the
+    ONE-TIME self-check that runs before this class's first real query —
+    it cannot see a failure on the 2nd, 100th, or 1000th query, long
+    after the self-check has already passed. Wrapping `execute()` here
+    is the one place that catches every later query, for every caller,
+    without a second 503-mapping mechanism at each call site.
+
+    The LOCAL `async_session`/`shared_async_session` are deliberately
+    NEVER given this class — a real local-database error must still
+    propagate as itself, not be reclassified as a prod-source issue."""
+
+    async def execute(self, *args, **kwargs):
+        from sqlalchemy.exc import DBAPIError
+
+        try:
+            return await super().execute(*args, **kwargs)
+        except PnlHistorySourceUnavailable:
+            raise
+        except (DBAPIError, OSError, TimeoutError) as e:
+            logger.error("[PNL-HISTORY-RO] query against prod failed: %s", e)
+            raise PnlHistorySourceUnavailable(
+                f"prod broker_pnl_history query failed: {e}"
+            ) from e
+
+
 _PNL_CROSS_DB_ENABLED: "bool | None" = None
 _pnl_ro_engine = None
 _pnl_ro_sessionmaker = None
@@ -259,20 +296,41 @@ def _build_pnl_history_ro_sessionmaker():
         },
     )
     _pnl_ro_sessionmaker = async_sessionmaker(
-        _pnl_ro_engine, class_=AsyncSession, expire_on_commit=False
+        _pnl_ro_engine, class_=_PnlHistoryReadOnlySession, expire_on_commit=False
     )
     return _pnl_ro_sessionmaker
 
 
 async def _pnl_ro_self_check(factory) -> None:
     """Empirical, not configuration-trusting: asks Postgres itself
-    whether the configured role can write to `broker_pnl_history`. Runs
-    once per process (gated by `_pnl_ro_self_check_done` in the caller)
-    on first real use, not at import/startup, since it needs a live
-    connection and an event loop."""
+    whether the configured role can (a) genuinely read the table and
+    (b) cannot write to it. Runs once per process (gated by
+    `_pnl_ro_self_check_done` in the caller) on first real use, not at
+    import/startup, since it needs a live connection and an event loop.
+
+    This check alone cannot catch every later failure (a prod restart,
+    a schema-drift column mismatch, a mid-query timeout) — those are
+    caught per-query by `_PnlHistoryReadOnlySession.execute()` above,
+    on every call, not just this first one."""
     from sqlalchemy import text
 
     async with factory() as session:
+        can_select = bool((await session.execute(
+            text(
+                "SELECT has_table_privilege(current_user, "
+                "'public.broker_pnl_history', 'SELECT')"
+            )
+        )).scalar())
+        if not can_select:
+            logger.critical(
+                "[PNL-HISTORY-RO] configured pnl_history_ro role CANNOT SELECT "
+                "from broker_pnl_history -- the GRANT is missing or wrong."
+            )
+            raise PnlHistorySourceUnavailable(
+                "configured pnl_history_ro role has no SELECT privilege on "
+                "broker_pnl_history."
+            )
+
         result = await session.execute(
             text(
                 "SELECT has_table_privilege(current_user, "

@@ -1323,15 +1323,27 @@ class HistoryController(Controller):
             conditions.append(BrokerPnlHistory.exchange == exchange.strip().upper())
 
         session_factory = await _hist_pnl_history_session()
-        async with session_factory() as s:
-            total = (await s.execute(
-                select(_func.count(BrokerPnlHistory.id)).where(and_(*conditions))
-            )).scalar_one()
-            rows = (await s.execute(
-                select(BrokerPnlHistory).where(and_(*conditions))
-                  .order_by(desc(BrokerPnlHistory.trade_date), desc(BrokerPnlHistory.id))
-                  .limit(limit).offset(offset)
-            )).scalars().all()
+
+        async def _run_query():
+            async with session_factory() as s:
+                _total = (await s.execute(
+                    select(_func.count(BrokerPnlHistory.id)).where(and_(*conditions))
+                )).scalar_one()
+                _rows = (await s.execute(
+                    select(BrokerPnlHistory).where(and_(*conditions))
+                      .order_by(desc(BrokerPnlHistory.trade_date), desc(BrokerPnlHistory.id))
+                      .limit(limit).offset(offset)
+                )).scalars().all()
+                return _total, _rows
+
+        # Wrapped the same way `_hist_pnl_history_session()` itself is —
+        # a query-time failure on the prod source (a later restart, a
+        # schema-drift column mismatch, a mid-query timeout) surfaces as
+        # `PnlHistorySourceUnavailable` from INSIDE `s.execute()` (see
+        # `_PnlHistoryReadOnlySession` in `backend.api.database`), not
+        # only from building the engine or the one-time self-check —
+        # this must still come back as an explicit 503, never a raw 500.
+        total, rows = await _hist_call_pnl_source(_run_query)
 
         return TradebookListResponse(
             rows=[_hist_tradebook_row(r) for r in rows],
@@ -1389,15 +1401,22 @@ class HistoryController(Controller):
             conditions.append(seg_cond)
 
         session_factory = await _hist_pnl_history_session()
-        async with session_factory() as s:
-            total = (await s.execute(
-                select(_func.count(BrokerPnlHistory.id)).where(and_(*conditions))
-            )).scalar_one()
-            rows = (await s.execute(
-                select(BrokerPnlHistory).where(and_(*conditions))
-                  .order_by(desc(BrokerPnlHistory.trade_date), desc(BrokerPnlHistory.id))
-                  .limit(limit).offset(offset)
-            )).scalars().all()
+
+        async def _run_query():
+            async with session_factory() as s:
+                _total = (await s.execute(
+                    select(_func.count(BrokerPnlHistory.id)).where(and_(*conditions))
+                )).scalar_one()
+                _rows = (await s.execute(
+                    select(BrokerPnlHistory).where(and_(*conditions))
+                      .order_by(desc(BrokerPnlHistory.trade_date), desc(BrokerPnlHistory.id))
+                      .limit(limit).offset(offset)
+                )).scalars().all()
+                return _total, _rows
+
+        # See `/tradebook`'s identical comment above — a later query-time
+        # failure on the prod source must also come back as a 503.
+        total, rows = await _hist_call_pnl_source(_run_query)
 
         return LedgerListResponse(
             rows=[_hist_ledger_row(r) for r in rows],

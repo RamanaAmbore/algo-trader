@@ -67,11 +67,29 @@ def _stub_secrets(monkeypatch, values: dict):
 class _FakeSessionCtx:
     """Minimal async-context-manager stand-in for a sessionmaker's
     `async with factory() as session:` usage — mirrors the convention
-    already used throughout `test_kite_console_pnl_sync.py`."""
+    already used throughout `test_kite_console_pnl_sync.py`.
 
-    def __init__(self, scalar_value=None, raise_on_execute: "Exception | None" = None):
+    `scalar_value` is the single-value legacy shape (every `execute()`
+    call returns the same scalar) — kept for the existing
+    self-check-finds-write-privilege / self-check-passes tests, which
+    only ever issue one execute() before this class existed to issue
+    two (SELECT-check, then write-check). `scalar_values`, when given,
+    is consumed one value per `execute()` call, in order (repeating the
+    last value once exhausted) — needed once `_pnl_ro_self_check()`
+    itself issues two sequential queries. `raise_on_call_index` raises
+    `raise_on_execute` only on that one (0-based) call, so a test can
+    simulate "the self-check passes, then a LATER query fails" —
+    the realistic query-time-failure shape, not merely an engine-build
+    failure."""
+
+    def __init__(
+        self, scalar_value=None, raise_on_execute: "Exception | None" = None,
+        scalar_values: "list | None" = None, raise_on_call_index: "int | None" = None,
+    ):
         self._scalar_value = scalar_value
+        self._scalar_values = scalar_values
         self._raise_on_execute = raise_on_execute
+        self._raise_on_call_index = raise_on_call_index
         self.executed = []
 
     def __call__(self):
@@ -84,8 +102,14 @@ class _FakeSessionCtx:
         return False
 
     async def execute(self, stmt):
+        call_index = len(self.executed)
         self.executed.append(stmt)
-        if self._raise_on_execute is not None:
+        if (
+            self._raise_on_call_index is not None
+            and call_index == self._raise_on_call_index
+        ):
+            raise self._raise_on_execute
+        if self._raise_on_execute is not None and self._raise_on_call_index is None:
             raise self._raise_on_execute
 
         class _Result:
@@ -95,6 +119,9 @@ class _FakeSessionCtx:
             def scalar(self):
                 return self._value
 
+        if self._scalar_values is not None:
+            idx = min(call_index, len(self._scalar_values) - 1)
+            return _Result(self._scalar_values[idx])
         return _Result(self._scalar_value)
 
 
@@ -212,17 +239,19 @@ class TestResolvePnlHistorySessionFactory:
             "pnl_history_ro_db_password": "x",
             "db_user": "rambo_admin",
         })
-        fake_ro = _FakeSessionCtx(scalar_value=False)  # has_table_privilege(...) -> false
+        # [SELECT-check -> True, write-check -> False]: the self-check now
+        # issues two sequential queries.
+        fake_ro = _FakeSessionCtx(scalar_values=[True, False])
         monkeypatch.setattr(db, "_build_pnl_history_ro_sessionmaker", lambda: fake_ro)
 
         factory = await db.resolve_pnl_history_session_factory()
         assert factory is fake_ro
-        assert len(fake_ro.executed) == 1  # self-check ran exactly once
+        assert len(fake_ro.executed) == 2  # self-check ran exactly once (2 queries)
 
         # A second call must NOT re-run the self-check.
         factory2 = await db.resolve_pnl_history_session_factory()
         assert factory2 is fake_ro
-        assert len(fake_ro.executed) == 1
+        assert len(fake_ro.executed) == 2
 
     @pytest.mark.asyncio
     async def test_self_check_finds_write_privilege_raises_unavailable(self, monkeypatch):
@@ -237,7 +266,28 @@ class TestResolvePnlHistorySessionFactory:
             "pnl_history_ro_db_password": "x",
             "db_user": "rambo_admin",
         })
-        fake_ro = _FakeSessionCtx(scalar_value=True)  # has_table_privilege(...) -> TRUE
+        # [SELECT-check -> True, write-check -> True]: role can also write.
+        fake_ro = _FakeSessionCtx(scalar_values=[True, True])
+        monkeypatch.setattr(db, "_build_pnl_history_ro_sessionmaker", lambda: fake_ro)
+
+        with pytest.raises(db.PnlHistorySourceUnavailable):
+            await db.resolve_pnl_history_session_factory()
+
+    @pytest.mark.asyncio
+    async def test_self_check_finds_no_select_privilege_raises_unavailable(self, monkeypatch):
+        """The missing-grant case: the role can't even SELECT. Caught
+        at self-check time, not left to surface as a confusing
+        permission-denied error from the first real query."""
+        _stub_config(
+            monkeypatch, deploy_branch="dev",
+            cap_in_dev={"pnl_history_read_from_prod": True},
+        )
+        _stub_secrets(monkeypatch, {
+            "pnl_history_ro_db_user": "ramboq_pnl_ro",
+            "pnl_history_ro_db_password": "x",
+            "db_user": "rambo_admin",
+        })
+        fake_ro = _FakeSessionCtx(scalar_values=[False])  # SELECT-check -> False
         monkeypatch.setattr(db, "_build_pnl_history_ro_sessionmaker", lambda: fake_ro)
 
         with pytest.raises(db.PnlHistorySourceUnavailable):
@@ -462,7 +512,91 @@ class TestWritersNeverUseTheCrossDbFactory:
     def test_scraper_scripts_write_paths_use_plain_async_session(self):
         import pathlib
 
+        _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
         for rel in ("scripts/kite_console_pnl_sync.py", "scripts/dhan_pnl_sync.py"):
-            text = pathlib.Path(rel).read_text(encoding="utf-8")
+            text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
             assert "resolve_pnl_history_session_factory" not in text
             assert "_build_pnl_history_ro_sessionmaker" not in text
+
+
+class TestQueryTimeFailureTranslation:
+    """A connection/schema failure that happens AFTER the one-time
+    self-check has already passed — a prod Postgres restart, a
+    schema-drift column mismatch, a mid-query timeout. These must still
+    surface as `PnlHistorySourceUnavailable` (-> HTTP 503), never a raw,
+    unmapped exception. Exercises the REAL `_PnlHistoryReadOnlySession`
+    class against a REAL (SQLite in-memory) engine — not a hand-rolled
+    fake — so the translation is proven against genuine SQLAlchemy
+    exception types, not a mocked stand-in."""
+
+    @pytest.fixture
+    async def _ro_session_factory_bad_schema(self):
+        """A `_PnlHistoryReadOnlySession`-backed factory bound to an
+        engine with NO `broker_pnl_history` table at all — the cleanest
+        stand-in for "prod's schema doesn't match this dev-branch code's
+        ORM model yet" (a real `select(BrokerPnlHistory...)` against a
+        missing/mismatched table raises a real `OperationalError`, a
+        `DBAPIError` subclass, exactly as it would against real
+        Postgres schema drift)."""
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+        factory = async_sessionmaker(
+            engine, class_=db._PnlHistoryReadOnlySession, expire_on_commit=False,
+        )
+        yield factory
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_schema_drift_query_raises_source_unavailable(
+        self, _ro_session_factory_bad_schema,
+    ):
+        from sqlalchemy import select
+        from backend.api.models import BrokerPnlHistory
+
+        with pytest.raises(db.PnlHistorySourceUnavailable):
+            async with _ro_session_factory_bad_schema() as s:
+                await s.execute(select(BrokerPnlHistory))
+
+    @pytest.mark.asyncio
+    async def test_local_session_class_never_translates_its_own_errors(self):
+        """Defence against the mirror mistake: the LOCAL path's own
+        `AsyncSession` (never `_PnlHistoryReadOnlySession`) must raise
+        its real exception unchanged — proving the translation is
+        scoped to the read-only class, not accidentally global."""
+        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+        from sqlalchemy import select
+        from sqlalchemy.exc import OperationalError
+        from backend.api.models import BrokerPnlHistory
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+        with pytest.raises(OperationalError):
+            async with factory() as s:
+                await s.execute(select(BrokerPnlHistory))
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_route_handler_maps_a_later_query_failure_to_503(
+        self, monkeypatch, _ro_session_factory_bad_schema,
+    ):
+        """End-to-end through the actual `/tradebook` route handler: the
+        self-check is bypassed directly (simulating "already ran and
+        passed, in an earlier request"), and the route's own query
+        against the schema-drifted factory must come back as an HTTP
+        503, not a raw 500."""
+        from litestar.exceptions import HTTPException
+        from backend.api.routes.history import HistoryController
+
+        async def _fake_resolve():
+            return _ro_session_factory_bad_schema
+
+        monkeypatch.setattr(
+            "backend.api.routes.history.resolve_pnl_history_session_factory",
+            _fake_resolve,
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await HistoryController.list_tradebook.fn(None)
+        assert exc_info.value.status_code == 503
