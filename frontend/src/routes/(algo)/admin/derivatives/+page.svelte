@@ -8466,7 +8466,18 @@
     color: var(--c-action);
     letter-spacing: 0.02em;
     font-variant-numeric: tabular-nums;
-    background: rgba(126,151,184,0.10);
+    /* Opaque base (2026-11-28, operator bug report on the Legs grid's
+       identical pattern — see CandidateLegRow.svelte's `.cand-sym-acct`
+       fix for the full rationale): a flat `rgba(126,151,184,0.10)` is
+       genuinely only 10% opaque, which let scrolled numeric-cell text
+       show through during active horizontal scroll once this cell
+       became sticky. `color-mix` against the app's own opaque card-navy
+       (`#1d2a44`) keeps the IDENTICAL visual tint (this cell already
+       visually blended against this exact navy backdrop before pinning
+       existed) while making the result genuinely opaque. The TOTAL
+       row's own cell is unaffected — `.byund-row-total > span`'s
+       `!important` amber background already wins over this rule. */
+    background: color-mix(in srgb, rgb(126,151,184) 10%, #1d2a44);
     /* Right-edge divider now comes from the shared `.grid-pin-divider`
        utility class (app.css, `--grid-pin-divider`) applied in markup —
        2026-11-28, pinned-identity-column fix — replacing this cell's
@@ -8873,35 +8884,85 @@
      CandidateLegRow.svelte) — an inset box-shadow doesn't add to the
      cell's own box-sizing width, so it can't perturb the lockstep
      subgrid track math the way a real border could.
-     z-index: 1 lets the pinned cells paint over whatever numeric-column
-     content scrolls underneath (shared opaque background colour is
-     already guaranteed: `.cand-row`'s own stripe/long-short/TOTAL/hover
-     backgrounds are flat, uniform fills painted on the ROW container,
-     not per-cell, so a pinned cell's own default-transparent background
-     shows the identical colour regardless of scroll position — Symbol's
-     cell is the one exception, and it already paints its OWN opaque
-     account-tint background (`.cand-sym-acct`), so it's self-contained
-     either way). */
+     z-index + isolation let the pinned cells paint reliably over
+     whatever numeric-column content scrolls underneath. CORRECTION
+     (2026-11-28, operator bug report, screenshot-confirmed): an EARLIER
+     version of this comment claimed a pinned cell's own default-
+     transparent background was enough, reasoning that `.cand-row`'s
+     stripe/long-short/TOTAL/hover backgrounds are flat, uniform fills on
+     the ROW container that would "show through" identically regardless
+     of scroll position. That reasoning covers a STATIC (settled) frame,
+     but the reported symptom was scrolled numeric-cell TEXT visibly
+     showing OVER the pinned cells while actively scrolling — a paint-
+     order / stacking issue, not merely a transparent-background one:
+     during active horizontal scrolling, browsers commonly promote the
+     scrolled content to its own compositing layer, and plain `z-index`
+     on an element with no local stacking context does not always
+     reliably out-rank that layer on every scroll frame. Two independent
+     fixes, both applied:
+       1. `isolation: isolate` forces each pinned cell to establish its
+          OWN stacking context, so its `z-index` is compared explicitly
+          rather than left to the browser's own compositing heuristics
+          during an active scroll gesture.
+       2. Every pinned cell also gets an explicit, OPAQUE base
+          `background-color` — header/anchor/leg-row instances get
+          `#1d2a44` (this file's own established card-navy literal, the
+          dark stop of `--card-bg-elevated`'s gradient every un-striped
+          row already shows through from); TOTAL-row instances get
+          `var(--algo-amber-22)` instead, matching that row's own amber
+          stratum (TOTAL already had a genuinely opaque `!important`
+          container background, but its PINNED cells need their own
+          layer now too, and it must be amber, not navy, or the pinned
+          cells would visibly punch navy holes in the TOTAL row's amber
+          background). Each row-state's own existing tint (stripe/
+          long-short/hover) still layers ON TOP of the navy floor
+          exactly as before — those rules are unchanged. */
+  .cand-headrow > .cand-check-master,
+  .cand-row-underlying-anchor > .cand-anchor-checkbox-cell,
+  .cand-headrow > .cand-state-hdr,
+  .cand-row-underlying-anchor > .cand-state-cell,
+  .cand-headrow > .cand-sym-acct,
+  .cand-row-underlying-anchor > .cand-anchor-label,
+  .cand-headrow > .cand-acct-cell,
+  .cand-row-underlying-anchor > .cand-acct-cell,
+  .cand-row-total > .cand-pin-cb,
+  .cand-row-total > .cand-pin-state,
+  .cand-row-total > .cand-total-label,
+  .cand-row-total > .cand-acct-cell {
+    position: sticky;
+    z-index: 2;
+    isolation: isolate;
+  }
+  .cand-headrow > .cand-check-master,
+  .cand-row-underlying-anchor > .cand-anchor-checkbox-cell,
+  .cand-headrow > .cand-state-hdr,
+  .cand-row-underlying-anchor > .cand-state-cell,
+  .cand-headrow > .cand-sym-acct,
+  .cand-row-underlying-anchor > .cand-anchor-label,
+  .cand-headrow > .cand-acct-cell,
+  .cand-row-underlying-anchor > .cand-acct-cell {
+    background-color: #1d2a44;
+  }
+  .cand-row-total > .cand-pin-cb,
+  .cand-row-total > .cand-pin-state,
+  .cand-row-total > .cand-total-label,
+  .cand-row-total > .cand-acct-cell {
+    background-color: var(--algo-amber-22);
+  }
   .cand-headrow > .cand-check-master,
   .cand-row-underlying-anchor > .cand-anchor-checkbox-cell,
   .cand-row-total > .cand-pin-cb {
-    position: sticky;
     left: 0;
-    z-index: 1;
   }
   .cand-headrow > .cand-state-hdr,
   .cand-row-underlying-anchor > .cand-state-cell,
   .cand-row-total > .cand-pin-state {
-    position: sticky;
     left: 28px;
-    z-index: 1;
   }
   .cand-headrow > .cand-sym-acct,
   .cand-row-underlying-anchor > .cand-anchor-label,
   .cand-row-total > .cand-total-label {
-    position: sticky;
     left: var(--pin-left-symbol, 28px);
-    z-index: 1;
     /* Right-edge divider, matching CandidateLegRow.svelte's own
        `.cand-sym-acct` box-shadow (same rgba, same inset technique) —
        these three row types live in +page.svelte's own template, so
@@ -8912,9 +8973,7 @@
   .cand-headrow > .cand-acct-cell,
   .cand-row-underlying-anchor > .cand-acct-cell,
   .cand-row-total > .cand-acct-cell {
-    position: sticky;
     left: var(--pin-left-account, 56px);
-    z-index: 1;
     box-shadow: inset -1px 0 0 0 var(--grid-pin-divider, rgba(255,255,255,0.08));
   }
   /* Body wrapper (markup: see `.cand-body-rows` div above, between

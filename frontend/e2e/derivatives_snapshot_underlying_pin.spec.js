@@ -167,6 +167,12 @@ test.describe('Derivatives Snapshot grid — Underlying column pinned (shared pr
       '.byund-und base rule must no longer declare its own bespoke box-shadow divider — ' +
         'that is now the shared .grid-pin-divider utility class applied in markup'
     ).not.toMatch(/box-shadow:/);
+    expect(
+      byundUndBlock[0],
+      '.byund-und background must be an opaque color-mix against the navy base, not a flat ' +
+        'translucent rgba() — scrolled content bleed-through regression (operator-reported ' +
+        '2026-11-28 on the Legs grid; identical mechanism here)'
+    ).toContain('color-mix(in srgb, rgb(126,151,184) 10%, #1d2a44)');
   });
 
   test('live: Underlying cells are sticky-positioned, and the generic divider token is the shared one', async ({ page }) => {
@@ -190,6 +196,36 @@ test.describe('Derivatives Snapshot grid — Underlying column pinned (shared pr
     expect(check.rowBoxShadow).toMatch(/rgba\(255,\s*255,\s*255,\s*0\.08\)/);
     // TOTAL deliberately has no divider (box-shadow: none wins there).
     expect(check.totalBoxShadow).toBe('none');
+  });
+
+  // Regression guard for the operator-reported "scrolled column data
+  // shows through the pinned columns" bug (screenshot-confirmed on the
+  // Legs grid, 2026-11-28) — the identical mechanism applied here: the
+  // shared `.grid-pin-sticky` utility now adds `isolation: isolate`, and
+  // `.byund-und`'s own background was fixed from a flat 10%-alpha
+  // `rgba(...)` to a `color-mix(...)` against the opaque navy base.
+  test('live: Underlying cell is fully opaque and isolated (no scroll-through bleed)', async ({ page }) => {
+    await setup(page);
+    const info = await page.locator('.byund-row:not(.byund-row-total) > .byund-und').first().evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { bg: cs.backgroundColor, isolation: cs.isolation };
+    });
+    // Same three real shapes as the Legs-grid spec: `rgb(...)` (always
+    // opaque), `rgba(...)` (alpha is the 4th value), `color(srgb ...)`
+    // (opaque unless it carries a `/ A` segment) — Chromium serializes a
+    // `color-mix(...)` result as the modern `color()` notation, not
+    // legacy `rgb()`/`rgba()`.
+    let isOpaque;
+    if (info.bg.startsWith('rgba(')) {
+      const m = info.bg.match(/[\d.]+\)$/);
+      isOpaque = !!m && parseFloat(m[0]) === 1;
+    } else if (info.bg.startsWith('color(')) {
+      isOpaque = !info.bg.includes('/');
+    } else {
+      isOpaque = info.bg.startsWith('rgb(');
+    }
+    expect(isOpaque, `expected fully opaque background, got "${info.bg}"`).toBe(true);
+    expect(info.isolation).toBe('isolate');
   });
 
   test('live: Underlying column stays visually fixed on further horizontal scroll; a numeric cell does not', async ({ page }) => {

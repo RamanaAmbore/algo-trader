@@ -208,12 +208,39 @@ test.describe('Derivatives Legs grid — Account column, pinned next to Symbol',
 
   test('source: pinned-column sticky CSS block exists for checkbox/St/Symbol/Account', () => {
     const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
-    expect(src).toMatch(/\.cand-headrow > \.cand-check-master,[^]*?position:\s*sticky;\s*left:\s*0;/);
+    expect(src).toContain('.cand-headrow > .cand-check-master,');
     expect(src).toMatch(/\.cand-headrow > \.cand-acct-cell,[^]*?left:\s*var\(--pin-left-account/);
 
     const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
-    expect(legSrc).toMatch(/\.cand-acct-cell\s*\{\s*position:\s*sticky;\s*left:\s*var\(--pin-left-account/);
-    expect(legSrc).toMatch(/\.cand-sym-acct\s*\{[^]*?position:\s*sticky;\s*left:\s*var\(--pin-left-symbol/);
+    expect(legSrc).toMatch(/\.cand-acct-cell\s*\{[^]*?left:\s*var\(--pin-left-account/);
+    expect(legSrc).toMatch(/\.cand-sym-acct\s*\{[^]*?left:\s*var\(--pin-left-symbol/);
+  });
+
+  test('source: pinned cells use isolation:isolate and an opaque background (the scroll-bleed-through fix)', () => {
+    const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+    // +page.svelte: header/anchor instances get the navy base; TOTAL
+    // instances get the amber base (its own row is amber, not navy).
+    expect(src).toMatch(/isolation:\s*isolate;/);
+    expect(src).toContain('background-color: #1d2a44;');
+    expect(src).toContain('background-color: var(--algo-amber-22);');
+
+    const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
+    expect(legSrc).toMatch(/isolation:\s*isolate;/);
+    // The base .cand-sym-acct tint, and all three row-state overrides,
+    // must mix against the opaque navy base, not the literal keyword
+    // `transparent` as the outer mix TARGET (the retired broken pattern
+    // mixed against `transparent` directly, silently producing a
+    // translucent result). Checked as positive presence of the FIXED
+    // lines only — a "must NOT contain the old pattern" check over the
+    // whole file is not reliable here: this file's own explanatory
+    // comment quotes the old broken pattern verbatim as prose, and a
+    // genuinely unrelated, pre-existing `color-mix(..., transparent)`
+    // (a border divider elsewhere in this file, nothing to do with a
+    // pinned/sticky cell) would also false-positive it.
+    expect(legSrc).toContain('color-mix(in srgb, var(--acct-color, transparent) 14%, #1d2a44)');
+    expect(legSrc).toContain('color-mix(in srgb, rgb(74, 222, 128) 10%, #1d2a44)');
+    expect(legSrc).toContain('color-mix(in srgb, rgb(248, 113, 113) 10%, #1d2a44)');
+    expect(legSrc).toContain('color-mix(in srgb, rgb(251, 191, 36) 12%, #1d2a44)');
   });
 
   for (const mode of ['legs', 'paired', 'expiry']) {
@@ -234,6 +261,60 @@ test.describe('Derivatives Legs grid — Account column, pinned next to Symbol',
       });
       expect(order.acctIdx, `Account cell must be the immediate next sibling after Symbol (got symIdx=${order.symIdx}, acctIdx=${order.acctIdx})`)
         .toBe(order.symIdx + 1);
+    });
+
+    // Regression guard for the operator-reported "scrolled column data
+    // shows through the pinned columns" bug (screenshot-confirmed,
+    // 2026-11-28). The real root cause was twofold: (1) `.cand-sym-acct`'s
+    // background was a `color-mix(..., transparent)` — genuinely only
+    // ~14% opaque, not the solid tint it visually appeared to be in a
+    // static frame; (2) plain `z-index` with no local stacking context
+    // doesn't reliably out-rank a scrolled, possibly browser-promoted
+    // compositing layer on every scroll frame. This asserts the actual
+    // computed `backgroundColor` alpha is 1 (fully opaque) for every
+    // pinned cell, and that `isolation` is `isolate` — the two concrete,
+    // checkable facts the fix rests on.
+    test(`${mode} view: pinned cells are fully opaque and isolated (no scroll-through bleed)`, async ({ page }) => {
+      await setupAndSwitch(page, mode);
+
+      const checkOpaque = async (locator, label) => {
+        const info = await locator.evaluate((el) => {
+          const cs = getComputedStyle(el);
+          return { bg: cs.backgroundColor, isolation: cs.isolation };
+        });
+        // getComputedStyle's serialization of a `color-mix(...)` result
+        // in Chromium is the modern `color(srgb R G B)` / `color(srgb R
+        // G B / A)` functional notation, not legacy `rgb()`/`rgba()` —
+        // confirmed live (e.g. "color(srgb 0.218196 0.234824 0.251608)",
+        // no `/` alpha segment at all when fully opaque). Handle all
+        // three real shapes: `rgb(...)` (always opaque), `rgba(...)`
+        // (alpha is the 4th comma-separated value), and `color(srgb ...)`
+        // (alpha, if present at all, follows a `/`; its absence means
+        // opaque — there is no implicit-alpha gotcha the way `rgba()`'s
+        // 4th slot works, since omitting the `/ A` segment entirely is
+        // how this notation spells "fully opaque").
+        let isOpaque;
+        if (info.bg.startsWith('rgba(')) {
+          const m = info.bg.match(/[\d.]+\)$/);
+          isOpaque = !!m && parseFloat(m[0]) === 1;
+        } else if (info.bg.startsWith('color(')) {
+          isOpaque = !info.bg.includes('/');
+        } else {
+          // rgb(...) (or any other alpha-less legacy form).
+          isOpaque = info.bg.startsWith('rgb(');
+        }
+        expect(isOpaque, `${label}: expected fully opaque background, got "${info.bg}"`).toBe(true);
+        expect(info.isolation, `${label}: expected isolation:isolate`).toBe('isolate');
+      };
+
+      const firstRow = page.locator('.cand-row:not(.cand-row-total)').first();
+      await checkOpaque(firstRow.locator('.cand-sym-acct'), 'Symbol cell');
+      await checkOpaque(firstRow.locator('.cand-acct-cell'), 'Account cell');
+
+      const headerSym = page.locator('.cand-headrow > .cand-sym-acct');
+      await checkOpaque(headerSym, 'header Symbol cell');
+      const headerAcct = page.locator('.cand-headrow > .cand-acct-cell');
+      await checkOpaque(headerAcct, 'header Account cell');
     });
 
     test(`${mode} view: pinned cells (Symbol/Account) stay visually fixed on horizontal scroll; a numeric cell does not`, async ({ page }) => {

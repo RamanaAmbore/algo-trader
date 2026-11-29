@@ -649,23 +649,45 @@
      `--pin-left-symbol`/`--pin-left-account` are CSS custom properties
      set on the ANCESTOR `.cand-scroll` element in +page.svelte — custom
      properties cascade through the real DOM regardless of which
-     component rendered which element, so no prop is needed here. */
+     component rendered which element, so no prop is needed here.
+     CORRECTION (2026-11-28, operator bug report, screenshot-confirmed):
+     scrolled numeric-cell text was visibly showing OVER these pinned
+     cells during active horizontal scrolling — a paint-order/stacking
+     issue (browsers can promote scrolled content to its own compositing
+     layer, which plain `z-index` on a non-isolated element doesn't
+     always reliably out-rank mid-scroll), not merely a transparent-
+     background one. `isolation: isolate` forces each cell to establish
+     its OWN stacking context so its `z-index` is compared explicitly;
+     `background-color: #1d2a44` (this app's own card-navy literal — see
+     +page.svelte's identical fix and its own longer rationale) gives
+     every one of these cells a genuinely opaque base, no longer relying
+     on paint-order fallthrough to an ancestor at all. */
   .cand-pin-cb {
     position: sticky;
     left: 0;
-    z-index: 1;
+    z-index: 2;
+    isolation: isolate;
+    background-color: #1d2a44;
   }
   .cand-acct-cell {
     position: sticky;
     left: var(--pin-left-account, 56px);
-    z-index: 1;
+    z-index: 2;
+    isolation: isolate;
+    background-color: #1d2a44;
     box-shadow: inset -1px 0 0 0 var(--grid-pin-divider, rgba(255,255,255,0.08));
   }
   /* ── Position state indicator — first column (38px) ─────────────── */
   .cand-state-cell {
     position: sticky;
     left: 28px;
-    z-index: 1;
+    z-index: 2;
+    isolation: isolate;
+    /* Opaque fallback base (2026-11-28 pinned-column fix) — only applies
+       when no badge state sets its own `style:background` inline (the
+       inline style always wins when present, so a real badge's own
+       colour is unaffected). */
+    background-color: #1d2a44;
     font-size: var(--fs-xs);
     font-weight: 700;
     text-align: center;
@@ -944,12 +966,31 @@
        to — sticky satisfies that requirement identically to relative. */
     position: sticky;
     left: var(--pin-left-symbol, 28px);
-    z-index: 1;
-    background-color: color-mix(in srgb, var(--acct-color, transparent) 14%, transparent);
+    z-index: 2;
+    isolation: isolate;
+    /* CORRECTION (2026-11-28, operator bug report) — `color-mix(in srgb,
+       X 14%, transparent)` does NOT produce an opaque tint at 14% of X's
+       hue; mixing with the literal keyword `transparent` interpolates
+       the ALPHA channel too, so the result itself was only ~14% opaque
+       (alpha = 0.14×X_alpha + 0.86×0). That was invisible before this
+       cell was sticky — nothing ever scrolled underneath it — but once
+       pinned, the ~86% "missing" opacity let scrolled numeric-cell text
+       show through during active horizontal scroll. Mixing against the
+       app's own opaque card-navy (`#1d2a44`, matching +page.svelte's
+       identical fix) instead of `transparent` keeps the EXACT same
+       visual tint (alpha now composites to ~1.0 either way) while
+       actually being opaque. */
+    background-color: color-mix(in srgb, var(--acct-color, transparent) 14%, #1d2a44);
   }
-  .cand-row.cand-row-long  .cand-sym-acct { background-color: rgba(74,  222, 128, 0.10) !important; }
-  .cand-row.cand-row-short .cand-sym-acct { background-color: rgba(248, 113, 113, 0.10) !important; }
-  .cand-row.expiry-band-close .cand-sym-acct { background-color: rgba(251, 191,  36, 0.12) !important; }
+  /* Same fix, same reasoning, for the three !important row-state
+     overrides below — each previously a flat low-alpha rgba() (10-12%),
+     genuinely translucent on its own; now mixed against the same opaque
+     navy base so the pinned cell is never translucent regardless of
+     row state, with an UNCHANGED visual result (these already visually
+     blended against this exact navy backdrop before pinning existed). */
+  .cand-row.cand-row-long  .cand-sym-acct { background-color: color-mix(in srgb, rgb(74, 222, 128) 10%, #1d2a44) !important; }
+  .cand-row.cand-row-short .cand-sym-acct { background-color: color-mix(in srgb, rgb(248, 113, 113) 10%, #1d2a44) !important; }
+  .cand-row.expiry-band-close .cand-sym-acct { background-color: color-mix(in srgb, rgb(251, 191, 36) 12%, #1d2a44) !important; }
   /* CE / PE text tint on the symbol main (Sensibull / Streak convention). */
   :global(.cand-sym .sym-main)        { color: var(--algo-slate); font-weight: 500; }
   :global(.cand-sym .sym-main.sym-ce) { color: var(--c-long); }

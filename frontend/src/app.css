@@ -1946,17 +1946,43 @@
    pinned column (e.g. a checkbox or state badge, this grid's own
    `.cand-check-master`/`.cand-state-cell`) needs `.grid-pin-sticky`
    alone (no divider; it isn't the last pinned column), while the
-   genuinely LAST pinned column needs both. `z-index: 1` lets a pinned
-   cell paint over whatever scrolls underneath it; this is safe only
-   when the pinned cell's own background is either self-opaque or the
-   row's own background is a uniform flat fill with no per-cell
-   variation elsewhere in that row (true for every current consumer —
-   verify this holds before applying to a new grid; see `.cand-grid`'s
-   own CSS comment for the reasoning in full). */
+   genuinely LAST pinned column needs both.
+
+   CORRECTION (2026-11-28, operator bug report, screenshot-confirmed on
+   the Legs grid — same mechanism applies to every consumer of this
+   class, including the Snapshot grid): scrolled numeric-cell text was
+   visibly showing OVER a pinned cell during ACTIVE horizontal
+   scrolling. This is a paint-order/stacking issue, not merely a
+   transparent-background one — browsers commonly promote scrolled
+   content to its own compositing layer during an active scroll
+   gesture, and plain `z-index` on an element with no LOCAL stacking
+   context does not always reliably out-rank that layer on every scroll
+   frame. `isolation: isolate` (added here) forces every pinned cell to
+   establish its own stacking context, so its `z-index` is compared
+   explicitly rather than left to the browser's own compositing
+   heuristics. `z-index` bumped 1 → 2 for headroom above ordinary
+   content.
+   This utility STILL does not supply a `background-color` — each
+   grid's own cells must have one (see the "own background is either
+   self-opaque..." note immediately below) for the two fixes to work
+   together; `isolation: isolate` alone does not substitute for a
+   missing opaque background, and a translucent background alone does
+   not substitute for `isolation: isolate` (both consumers of this
+   class — the Legs grid and the Snapshot grid — needed BOTH fixes
+   applied to their own per-cell CSS, not just this shared one).
+   `z-index: 2` lets a pinned cell paint over whatever scrolls
+   underneath it; this is safe only when the pinned cell's own
+   background is either self-opaque or the row's own background is a
+   uniform flat fill with no per-cell variation elsewhere in that row
+   (true for every current consumer — verify this holds before applying
+   to a new grid; see `.cand-grid`'s own CSS comment for the reasoning
+   in full, including the `color-mix(..., transparent)` pitfall a
+   translucent-looking background can silently carry). */
 .grid-pin-sticky {
   position: sticky;
   left: var(--pin-left, 0px);
-  z-index: 1;
+  z-index: 2;
+  isolation: isolate;
 }
 .grid-pin-divider {
   box-shadow: inset -1px 0 0 0 var(--grid-pin-divider);
