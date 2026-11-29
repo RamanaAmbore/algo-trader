@@ -6552,7 +6552,17 @@
     <div class="byund-scroll algo-grid-chrome">
       <div class="byund-grid">
         <div class="byund-headrow">
-          <span>Underlying</span>
+          <!-- Underlying — pinned identity column (2026-11-28, operator:
+               "pin the Snapshot grid's Underlying column too, same
+               approach as Legs"). Reuses the shared `.grid-pin-sticky`/
+               `.grid-pin-divider` primitives (app.css) instead of a
+               bespoke sticky rule — `.grid-pin-sticky`'s own default
+               `--pin-left: 0px` is exactly right here: Underlying is
+               both the first AND only pinned column in this grid (no
+               checkbox/St equivalent), so no per-cell `--pin-left`
+               override is needed, unlike the Legs grid's Account
+               column. -->
+          <span class="byund-und grid-pin-sticky grid-pin-divider">Underlying</span>
           <span class="num" title="Live underlying LTP. Indices use the spot price; MCX commodities use the nearest-future LTP (no tradeable spot).">LTP</span>
           <span class="num" title="Underlying day-change %, signed (+/-). Computed from broker `change_percent`, else (LTP - prev_close) / prev_close.">Chg %</span>
           <span class="num" title="Underlying previous-session close — daily_book.ltp settlement basis when the underlying itself is held (position/holding), else broker ohlc.close.">P.Close</span>
@@ -6631,7 +6641,7 @@
                than a real (but uncomputed) EV. -->
           {@const _rowEv = _rowEvFor(g.underlying)}
           <div class="byund-row {(g.qty_fno ?? 0) > 0 ? 'byund-dir-long' : (g.qty_fno ?? 0) < 0 ? 'byund-dir-short' : ''}">
-            <span class="byund-und">{g.underlying}</span>
+            <span class="byund-und grid-pin-sticky grid-pin-divider">{g.underlying}</span>
             <span class="num {ltpDayClass(_pct)} {flash.classOf(`${g.underlying}:ltp`)}">{_ltp != null && _ltp > 0 ? priceFmt(_ltp) : '—'}</span>
             <span class="num byund-chg-sep {ltpDayClass(_pct)} {flash.classOf(`${g.underlying}:ltp`)}">{_pct != null ? `${_pct.toFixed(2)}%` : '—'}</span>
             <span class="num">{_close != null && _close > 0 ? priceFmt(_close) : '—'}</span>
@@ -6648,7 +6658,13 @@
         {/each}
         {#if _byUnderlyingTotals.length > 0}
           <div class="byund-row byund-row-total">
-            <span class="byund-und byund-und-total" title="F&O positions total">TOTAL</span>
+            <!-- No `grid-pin-divider` here — `.byund-und-total` already
+                 sets `box-shadow: none` deliberately (the TOTAL row's own
+                 amber stratum is the boundary, a hairline would compete
+                 rather than recede, same convention as the Legs grid's
+                 TOTAL row). Still needs `grid-pin-sticky` so "TOTAL"
+                 doesn't scroll away with the numeric columns. -->
+            <span class="byund-und byund-und-total grid-pin-sticky" title="F&O positions total">TOTAL</span>
             <span class="num"></span>
             <span class="num"></span>
             <span class="num"></span>
@@ -8451,7 +8467,13 @@
     letter-spacing: 0.02em;
     font-variant-numeric: tabular-nums;
     background: rgba(126,151,184,0.10);
-    box-shadow: inset -1px 0 0 0 rgba(126,151,184,0.40);
+    /* Right-edge divider now comes from the shared `.grid-pin-divider`
+       utility class (app.css, `--grid-pin-divider`) applied in markup —
+       2026-11-28, pinned-identity-column fix — replacing this cell's
+       previous bespoke 0.40-alpha slate box-shadow so the Snapshot
+       grid's pinned-column boundary matches the Legs grid's and
+       MarketPulse's ag-Grid pinned-column divider exactly, instead of
+       three independently-chosen values for the same visual concept. */
   }
   .byund-row > .cell-pos { color: var(--c-long); }
   .byund-row > .cell-neg { color: var(--c-short); }
