@@ -526,7 +526,7 @@ A SAVED agent's preamble runs in `run_cycle` via `_cycle_run_preamble()` ([agent
 - Activation is a real inactive/paused → active transition in `_age_set_status` ([routes/agents.py:1209-1216](backend/api/routes/agents.py#L1209)), which NULLs both preamble markers. Editing an active agent's preamble does not re-arm it.
 - A preamble-only statement's `conditions` are an always-true sentinel; `_cycle_agent_is_preamble_only()` ([agent_engine.py:3321](backend/api/algo/agent_engine.py#L3321)) returns before matches are buffered.
 - Sim/bypass runs track these on `alert_state`, never the DB columns. Replay skips the whole preamble.
-- Known gaps: `_age_validate_action_entries` ([routes/agents.py:1005](backend/api/routes/agents.py#L1005), [:1163](backend/api/routes/agents.py#L1163)) never validates `preamble`; MCP's `_res_flip_agent_status_db` ([routes/lab.py:1141](backend/api/routes/lab.py#L1141)) does not re-arm the one-shot.
+- Known gaps: `_age_validate_action_entries` ([routes/agents.py:1005](backend/api/routes/agents.py#L1005), [:1163](backend/api/routes/agents.py#L1163)) never validates `preamble`; MCP's `_res_flip_agent_status_db` ([routes/lab.py:1141](backend/api/routes/lab.py#L1141)) does not re-arm the one-shot; a preamble-only fire does not update `trigger_count`/`last_triggered_at`, so `/agents` shows "never fired" after its one-shot order went out.
 - Invariant: a side-effecting preamble call never fires on a poll cycle. Only a real activation re-arms
 it. Notification-shaped preamble entries are rate-limited by the agent's own cooldown. `help` and
 `debug(x)` are never rate-limited.
@@ -617,6 +617,8 @@ list, and `ALERT_EVENT_DISPATCH` is read, never hand-retyped, from the retired s
 functions this module's other alert text already uses — never a second, independent lookup. A
 collapsed alert type's 3 generic channel agents always agree on the SAME alert-agent label for one
 record, via `source_slug`, never 3 different ones.
+- `_relabel_agent_label_to_alert()` ([alert_utils.py:739](backend/shared/helpers/alert_utils.py#L739)) is a kept no-op (a single place to change the label back), with live callers at [:514](backend/shared/helpers/alert_utils.py#L514), [:517](backend/shared/helpers/alert_utils.py#L517) and [:984](backend/shared/helpers/alert_utils.py#L984).
+- Re-deriving any of this entry's text costs real test-suite time: ~35 tests across `test_alert_golden.py` (incl. 2 SHA-pinned email-body hashes), `test_event_agents.py`, `test_alert_agent_dsl_examples.py` and `test_alert_channel_collapse.py` assert exact rendered text/hashes that must be regenerated from the real dispatch output, never hand-computed, whenever this wording changes.
   Full history: CLAUDE_HISTORY.md.
 
 **Alert header layout — two lines on Telegram and ntfy, `Agent:`/`Source:` labels only (2026-11-03)** — Do not re-apply the one-line `Alert: {name} (#{id})` form without a fresh operator decision.
@@ -1153,7 +1155,7 @@ disabled until the active strike's own depth has loaded: `OrderTicket.svelte` re
 Invariant: margin, RMS, risk and permission rejections are never recoverable, even when the message also mentions price; `_CH_NON_RECOVERABLE_REJECTION_HINTS` is checked first.
 Full history: CLAUDE_HISTORY.md.
 
-**Frontend SWR extension — Orders grid, LogPanel tabs and Derivatives strategy/spot survive reload (2026-11-19)** — Stale-while-revalidate for surfaces that blanked on reload, chosen by fetch shape. `ordersStore` ([marketDataStores.svelte.js:639](frontend/src/lib/data/marketDataStores.svelte.js#L639)) is a `createDataStore` singleton whose fetcher throws on a broker-leg failure; its "no data yet" gate is `value == null && !error && !meta.fetchFailed` ([OrderBook.svelte:122](frontend/src/lib/OrderBook.svelte#L122)), not `loading`. LogPanel tabs use `cachedRead`/`cachedWrite` ([persistentCache.js](frontend/src/lib/data/persistentCache.js)) per mode or scope. The derivatives strategy cache and `underlyingSpotStore` Tier-2 persist per root; hydration runs in `loadUnderlyingSpots()` ([underlyingSpotStore.svelte.js:108](frontend/src/lib/data/underlyingSpotStore.svelte.js#L108)).
+**Frontend SWR extension — Orders grid, LogPanel tabs and Derivatives strategy/spot survive reload (2026-11-19)** — Stale-while-revalidate for surfaces that blanked on reload, chosen by fetch shape. `ordersStore` ([marketDataStores.svelte.js:639](frontend/src/lib/data/marketDataStores.svelte.js#L639)) is a `createDataStore` singleton whose fetcher throws on a broker-leg failure; its "no data yet" gate is `value == null && !error && !meta.fetchFailed` ([OrderBook.svelte:122](frontend/src/lib/OrderBook.svelte#L122)), not `loading`. LogPanel tabs use `cachedRead`/`cachedWrite` ([persistentCache.js](frontend/src/lib/data/persistentCache.js)) per mode or scope; the mode-switch wipe effect needed a `_hydratedForMode` one-shot guard ([LogPanel.svelte:394](frontend/src/lib/LogPanel.svelte#L394)) so the hydrated mode's first run skips only the stale-rows clear, not its routing branches. The derivatives strategy cache and `underlyingSpotStore` Tier-2 persist per root; hydration runs in `loadUnderlyingSpots()` ([underlyingSpotStore.svelte.js:108](frontend/src/lib/data/underlyingSpotStore.svelte.js#L108)).
 Invariant: a store read from inside a `$derived` stays a pure read. Tier-2 hydration, or any other `$state` write, belongs in the effect or onMount that calls it, never inside the read function.
 Full history: CLAUDE_HISTORY.md.
 
@@ -1224,6 +1226,7 @@ Full history: CLAUDE_HISTORY.md.
 is narrower. Greeks headers take the `--grid-header-*` decoration, scoped to `.opt-kv-greeks`. Risk & EV is a 4-track grid
 below 1180px and a 6-track grid above it, with a six-cell header row; the `.kv-pair` markup is unchanged.
 Invariant: the Risk & EV header's visible cell count and the grid's actual track count are driven by the identical `@media (min-width: 1180px)` query, so they can never disagree.
+Tests: `frontend/e2e/derivatives_greeks_risk_restructure.spec.js`, `frontend/e2e/alignment_overflow_audit.spec.js`.
 Full history: CLAUDE_HISTORY.md.
 
 ---
@@ -1862,10 +1865,11 @@ Account-level rollup:
   session per the per-row-display reversal above. The field is available for a future UI if
   wanted.
 
-**Historical per-position formulas (pre-2026-09)**: See "Day P&L reference price by row type" 
-and "Day P&L formulas by position type" sections above (marked SUPERSEDED). The three-case 
-branchy logic is now replaced by single atomic formula. Incidents 8474a17e (close==ltp guard 
-removed — formula correct even at session open) and 1769cffc (short position oq check fixed 
+**Historical per-position formulas (pre-2026-09)**: see CLAUDE_HISTORY.md for the two
+superseded tables ("Day P&L reference price by row type", "Day P&L formulas by position
+type") — both are history-only now, not a section above in this file. The three-case
+branchy logic is now replaced by single atomic formula. Incidents 8474a17e (close==ltp guard
+removed — formula correct even at session open) and 1769cffc (short position oq check fixed
 to `oq !== 0`) informed the current design's simplicity.
 
 **NavStrip Expiry P&L (PE) pill is `—` before first load, not `0` (2026-11-18, commit `6d193ecf`).** `_EMPTY_POSITIONS.total.exp_pnl` ([portfolioStore.svelte.js:572](frontend/src/lib/data/portfolioStore.svelte.js#L572)) is `null`, so a cold-start placeholder never reads as a confirmed-flat book. Guard: `portfolioAggregatesTriggers.test.js`.
