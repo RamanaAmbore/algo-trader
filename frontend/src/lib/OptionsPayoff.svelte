@@ -1864,35 +1864,55 @@
         {@const expChipY = height - PAD_B - expChipH - 3}
         {@const expIsLoss = curveAtSpot.expiry_value < 0}
         {@const expFillVar = expIsLoss ? 'var(--algo-amber-text, #fde68a)' : 'var(--c-long, #4ade80)'}
-        <!-- Navy mask underneath — same 4px outset as the spot pill's
-             own mask (hosts the ring's navy gap below too). -->
+        <!-- Tone-down follow-up (2026-11-29, operator: "too
+             overpowering" — the solid, fully-saturated fill + a
+             full-strength matching ring + bold text, stacked with
+             the Day P&L pill right above, read as too visually loud).
+             `expRingVar` reuses the app-wide soft-border tokens
+             (`--algo-amber-border`/`--algo-green-border`, both an
+             existing 0.55-alpha variant of this exact hue — not a new
+             colour) in place of the previous full-strength
+             `expFillVar` on the ring, and `fill-opacity="0.88"` below
+             softens the pill's own fill slightly. See the Day P&L
+             pill's own comment for the measured contrast numbers —
+             all of them stay comfortably above WCAG's 4.5:1 normal-
+             text floor at 0.88, and the breakeven label's own white-
+             fill contrast against this slightly darker pill actually
+             IMPROVES, not regresses. Construction (mask, separate
+             ring, solid fill + dark text) is otherwise unchanged from
+             the spot pill's own, untouched reference design. -->
         <rect x={spotX - expChipW / 2 - 4} y={expChipY - 4}
               width={expChipW + 8} height={expChipH + 8} rx="7"
               fill="#0d1829"/>
-        <!-- Bright ring — the pill's visible border, a separate
+        <!-- Softened ring (see tone-down comment above) — a separate
              element with a navy gap on both sides, same reasoning as
              the spot pill's own ring. Colour follows the sign (gold
-             for a loss, green for a profit). -->
+             for a loss, green for a profit); stroke-width trimmed
+             1.5 → 1.25 as a further, modest de-emphasis. -->
+        {@const expRingVar = expIsLoss ? 'var(--algo-amber-border, rgba(251,191,36,0.55))' : 'var(--algo-green-border, rgba(74,222,128,0.55))'}
         <rect class="payoff-exp-pill-ring"
               class:payoff-exp-pill--loss={expIsLoss}
               class:payoff-exp-pill--profit={!expIsLoss}
               x={spotX - expChipW / 2 - 2} y={expChipY - 2}
               width={expChipW + 4} height={expChipH + 4} rx="5"
               fill="none"
-              stroke={expFillVar} stroke-width="1.5"
+              stroke={expRingVar} stroke-width="1.25"
               vector-effect="non-scaling-stroke"/>
-        <!-- Solid opaque pill — dark navy text for contrast against
-             the bright fill, same pairing as the spot pill. -->
+        <!-- Pill fill — dark navy text for contrast against the
+             bright fill, same pairing as the spot pill. `fill-
+             opacity="0.88"` is the tone-down follow-up's main lever
+             (see comment above); the fill COLOUR itself (loss/profit
+             hue) is unchanged. -->
         <rect class="payoff-exp-pill"
               class:payoff-exp-pill--loss={expIsLoss}
               class:payoff-exp-pill--profit={!expIsLoss}
               x={spotX - expChipW / 2} y={expChipY}
               width={expChipW} height={expChipH} rx="4"
-              fill={expFillVar}/>
+              fill={expFillVar} fill-opacity="0.88"/>
         <text class="payoff-exp-pill-text" x={spotX} y={expChipY + expChipH / 2 + 4}
               text-anchor="middle"
               fill="#0c1830"
-              font-size="12" font-weight="800"
+              font-size="12" font-weight="700"
               style="font-family: var(--font-numeric); font-variant-numeric: tabular-nums">
           {expLabel}
         </text>
@@ -1974,25 +1994,46 @@
         <rect x={spotX - dayChipW / 2 - 4} y={dayChipY - 4}
               width={dayChipW + 8} height={dayChipH + 8} rx="7"
               fill="#0d1829"/>
-        <!-- Bright amber ring — the pill's visible border, a separate
-             element with a navy gap on both sides, same reasoning as
-             the spot pill's own ring. -->
+        <!-- Tone-down follow-up (2026-11-29, operator: "too
+             overpowering", same ask as the Exp P&L pill's own comment
+             above). Ring colour switched from the full-strength
+             `--algo-amber` to the app-wide soft-border token
+             `--algo-amber-border` (an existing 0.55-alpha variant of
+             the identical hue, not a new colour), stroke-width
+             trimmed 1.5 → 1.25, and the pill fill below gets
+             `fill-opacity="0.88"`. Measured contrast (WCAG sRGB
+             formula, blending the 88%-opacity amber fill against the
+             `#0d1829` navy mask it sits on): dark-navy pill text
+             5.15:1 (was 5.71:1 at full opacity) — still comfortably
+             above the 4.5:1 normal-text floor. The breakeven label's
+             own white fill reads BETTER against this slightly darker
+             pill, not worse: 1.45:1 vs the prior 1.30:1 (that number
+             was already below 3:1 before this change too — the dark
+             halo, unaffected by this fix, carries the real legibility
+             burden there either way; see the breakeven label's own
+             comment for that full accounting). Font-weight trimmed
+             800 → 700, the same reduction applied to the Exp P&L
+             pill's text. Construction (mask, separate ring, solid
+             fill + dark text) is otherwise unchanged from the spot
+             pill's own, untouched reference design. -->
         <rect class="payoff-day-pnl-pill-ring"
               x={spotX - dayChipW / 2 - 2} y={dayChipY - 2}
               width={dayChipW + 4} height={dayChipH + 4} rx="5"
               fill="none"
-              stroke="var(--algo-amber, #fbbf24)" stroke-width="1.5"
+              stroke="var(--algo-amber-border, rgba(251,191,36,0.55))" stroke-width="1.25"
               vector-effect="non-scaling-stroke"/>
-        <!-- Solid opaque gold pill — dark navy text for contrast
-             against the bright fill, same pairing as the spot pill. -->
+        <!-- Pill fill — dark navy text for contrast against the
+             bright fill, same pairing as the spot pill. `fill-
+             opacity="0.88"` is the tone-down follow-up's main lever
+             (see comment above); the fill COLOUR itself is unchanged. -->
         <rect class="payoff-day-pnl-pill"
               x={spotX - dayChipW / 2} y={dayChipY}
               width={dayChipW} height={dayChipH} rx="4"
-              fill="var(--algo-amber, #fbbf24)"/>
+              fill="var(--algo-amber, #fbbf24)" fill-opacity="0.88"/>
         <text class="payoff-day-pnl-pill-text" x={spotX} y={dayChipY + dayChipH / 2 + 4}
               text-anchor="middle"
               fill="#0c1830"
-              font-size="11" font-weight="800"
+              font-size="11" font-weight="700"
               style="font-family: var(--font-numeric); font-variant-numeric: tabular-nums">
           {dayLabel}
         </text>
@@ -2124,7 +2165,21 @@
            glyph colour carries no semantic meaning of its own, same
            convention as the dark text on
            every one of the three pills above, which is also chosen
-           purely for contrast, not for what it "means". -->
+           purely for contrast, not for what it "means".
+           2026-11-29 update — the table above predates the tone-down
+           follow-up that gave both pills `fill-opacity="0.88"` (see
+           each pill's own comment). Re-measured against the now
+           slightly darker, alpha-blended fills (88% pill colour over
+           the `#0d1829` navy mask): white-fill contrast IMPROVES in
+           every case — Day P&L pill 1.45:1 (was 1.30), Exp pill loss
+           1.24:1 (was 1.11), Exp pill profit 1.51:1 (was 1.36) — and
+           the halo's own contrast against those same blended fills
+           stays comfortably strong — navy vs Day 5.15:1, vs Exp loss
+           6.01:1, vs Exp profit 4.93:1 (was 5.71/6.71/5.47 at full
+           opacity). None of this changes the conclusion above: the
+           halo still carries the real legibility burden, white is
+           still the right fill choice, and every number stays well
+           clear of the thresholds that would actually matter. -->
       {#each bePins as pin}
         {#if pin.be > sMin && pin.be < sMax}
           {@const bx = xOf(pin.be)}

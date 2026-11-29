@@ -219,12 +219,13 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const src = readFileSync(PAYOFF_PATH, 'utf8');
     const pillIdx = src.indexOf('Exp P&L pill — bottom of chart');
     expect(pillIdx, 'bottom Exp P&L pill comment not found').toBeGreaterThan(-1);
-    // Widened from 4400 → 6400 → 7000 → 8200 (2026-11-28, through the
-    // loss/profit colour fix, the orange-vs-amber-tint follow-up, and
-    // the both-pills-show-a-% follow-up): the pill's own comment grew
-    // again each time, pushing the actual <rect>/<text> markup further
-    // from the comment's start index.
-    const block = src.slice(pillIdx, pillIdx + 8200);
+    // Widened from 4400 → 6400 → 7000 → 8200 → 9500 (2026-11-28/29,
+    // through the loss/profit colour fix, the orange-vs-amber-tint
+    // follow-up, the both-pills-show-a-% follow-up, and the tone-down
+    // follow-up): the pill's own comment grew again each time,
+    // pushing the actual <rect>/<text> markup further from the
+    // comment's start index.
+    const block = src.slice(pillIdx, pillIdx + 9500);
 
     // Same guard shape as the spot pill (spot >= sMin && spot <= sMax),
     // plus the curve must actually be resolved.
@@ -294,14 +295,22 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     expect(expRingIdx, 'bottom Exp P&L pill ring (.payoff-exp-pill-ring) not found').toBeGreaterThan(-1);
     const expRingBlock = src.slice(expRingIdx, expRingIdx + 420);
     expect(expRingBlock).toMatch(/fill="none"/);
-    expect(expRingBlock).toMatch(/stroke=\{expFillVar\}/);
-    expect(expRingBlock).toMatch(/stroke-width="1\.5"/);
+    // 2026-11-29 tone-down follow-up (operator: "too overpowering") —
+    // the ring now uses its OWN softened colour (`expRingVar`, the
+    // app-wide 0.55-alpha border tokens), not the pill's full-
+    // strength fill colour (`expFillVar`) any more.
+    expect(expRingBlock).toMatch(/stroke=\{expRingVar\}/);
+    expect(expRingBlock).not.toMatch(/stroke=\{expFillVar\}/);
+    expect(expRingBlock).toMatch(/stroke-width="1\.25"/);
     expect(expRingBlock).toMatch(/vector-effect="non-scaling-stroke"/);
 
     const expIdx = src.indexOf('class="payoff-exp-pill"', expRingIdx + 1);
     expect(expIdx, 'bottom Exp P&L pill (.payoff-exp-pill) not found').toBeGreaterThan(-1);
     const expBlock = src.slice(expIdx, expIdx + 400);
     expect(expBlock).toMatch(/fill=\{expFillVar\}/);
+    // Same tone-down follow-up — the fill colour token is unchanged,
+    // only softened via fill-opacity.
+    expect(expBlock).toMatch(/fill-opacity="0\.88"/);
     expect(expBlock).not.toMatch(/fill="var\(--algo-sky-bg-strong/);
     expect(expBlock).not.toMatch(/fill="#7dd3fc"/);
     expect(expBlock).not.toMatch(/stroke="#7dd3fc"/);
@@ -399,11 +408,17 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
       return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
     };
 
-    // Both pills are now the SAME construction: solid, opaque fill
+    // Both pills are now the SAME construction: a near-opaque fill
     // (the badge itself), not a translucent wash — the real regression
-    // guard for "match the spot pill's shape/style" (2026-11-28).
+    // guard for "match the spot pill's shape/style" (2026-11-28). The
+    // spot pill stays fully opaque (untouched reference design). The
+    // Exp pill's own threshold was lowered from >0.9 to >0.8 for the
+    // 2026-11-29 tone-down follow-up (operator: "too overpowering"),
+    // which gave it `fill-opacity="0.88"` — still comfortably "near-
+    // opaque, not a wash" (a wash token like `--algo-sky-bg-strong`
+    // sits around 0.20-0.22 alpha, an order of magnitude lower).
     expect(alphaOf(spotPillStyle.fill), 'top pill fill must be solid/opaque').toBeGreaterThan(0.9);
-    expect(alphaOf(expPillStyle.fill), 'bottom pill fill must now ALSO be solid/opaque, not a wash').toBeGreaterThan(0.9);
+    expect(alphaOf(expPillStyle.fill), 'bottom pill fill must still be near-opaque (tone-down to 0.88, not a wash)').toBeGreaterThan(0.8);
 
     // Both pills' text is dark navy, reading against their own bright
     // solid fill — no more bright-on-dark wash text on the bottom pill.
@@ -416,7 +431,14 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     expect(parseFloat(expRingStyle.strokeWidth), 'bottom pill ring border width').toBeGreaterThan(0);
     expect(spotRingStyle.stroke, 'top pill ring must have a stroke colour').not.toBe('none');
     expect(expRingStyle.stroke, 'bottom pill ring must have a stroke colour').not.toBe('none');
-    expect(parseFloat(spotRingStyle.strokeWidth)).toBeCloseTo(parseFloat(expRingStyle.strokeWidth), 1);
+    // Border weight is DELIBERATELY no longer identical as of the
+    // 2026-11-29 tone-down follow-up — the spot pill's ring stays at
+    // its original 1.5 (untouched reference design), while the Exp
+    // pill's own ring was trimmed to 1.25 as part of softening it.
+    // The real invariant left to check is just that both still have a
+    // real, visible, non-zero border.
+    expect(parseFloat(expRingStyle.strokeWidth), 'bottom pill ring must still have a real visible width').toBeGreaterThan(1);
+    expect(parseFloat(expRingStyle.strokeWidth), 'bottom pill ring width should be trimmed below the spot pill\'s own 1.5').toBeLessThan(parseFloat(spotRingStyle.strokeWidth));
 
     // Neither pill's own rect carries a stroke of its own.
     expect(spotPillStyle.strokeWidth === '0px' || spotPillStyle.stroke === 'none',

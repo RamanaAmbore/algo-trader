@@ -169,9 +169,14 @@ test.describe('Payoff chart — gold Day P&L bottom-of-spot-line decoration (202
     const pillIdx = src.indexOf('class="payoff-day-pnl-pill"');
     expect(pillIdx, '.payoff-day-pnl-pill not found').toBeGreaterThan(-1);
     const pillBlock = src.slice(pillIdx, pillIdx + 250);
-    // Solid opaque amber fill — same token the rest of this chart already
+    // Solid amber fill — same token the rest of this chart already
     // uses for amber (today curve, breakeven markers, net-cost line).
+    // 2026-11-29 tone-down follow-up: fill-opacity="0.88" softens it
+    // slightly (operator: "too overpowering") — still the SAME fill
+    // colour token, not a wash, and still well above WCAG's contrast
+    // floor (see this pill's own in-file comment for the numbers).
     expect(pillBlock).toMatch(/fill="var\(--algo-amber, #fbbf24\)"/);
+    expect(pillBlock).toMatch(/fill-opacity="0\.88"/);
     // No translucent wash token, and no stroke on the pill's own edge
     // (the border is the separate ring element, asserted below).
     expect(pillBlock).not.toMatch(/--algo-amber-bg/);
@@ -179,10 +184,16 @@ test.describe('Payoff chart — gold Day P&L bottom-of-spot-line decoration (202
 
     const ringIdx = src.indexOf('class="payoff-day-pnl-pill-ring"');
     expect(ringIdx, '.payoff-day-pnl-pill-ring not found').toBeGreaterThan(-1);
-    const ringBlock = src.slice(ringIdx, ringIdx + 300);
+    // Widened 300 → 1700 (2026-11-29 tone-down follow-up): a long
+    // explanatory comment now sits between this ring's class hook and
+    // its own stroke/stroke-width attributes.
+    const ringBlock = src.slice(ringIdx, ringIdx + 1700);
     expect(ringBlock).toMatch(/fill="none"/);
-    expect(ringBlock).toMatch(/stroke="var\(--algo-amber, #fbbf24\)"/);
-    expect(ringBlock).toMatch(/stroke-width="1\.5"/);
+    // Ring colour softened to the app-wide 0.55-alpha border token
+    // (same hue, not a new colour) — see this pill's own comment.
+    expect(ringBlock).toMatch(/stroke="var\(--algo-amber-border, rgba\(251,191,36,0\.55\)\)"/);
+    expect(ringBlock).not.toMatch(/stroke="var\(--algo-amber, #fbbf24\)"/);
+    expect(ringBlock).toMatch(/stroke-width="1\.25"/);
     expect(ringBlock).toMatch(/vector-effect="non-scaling-stroke"/);
 
     const textIdx = src.indexOf('class="payoff-day-pnl-pill-text"');
@@ -292,9 +303,13 @@ test.describe('Payoff chart — gold Day P&L bottom-of-spot-line decoration (202
       return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
     };
 
-    // Solid, opaque fill (same alpha-based check the spot-pill test
-    // uses — never a bare-hex string comparison).
-    expect(alphaOf(pillStyle.fill), 'gold pill fill must be solid/opaque').toBeGreaterThan(0.9);
+    // Near-opaque fill (same alpha-based check the spot-pill test
+    // uses — never a bare-hex string comparison). Threshold lowered
+    // from >0.9 to >0.8 for the 2026-11-29 tone-down follow-up
+    // (operator: "too overpowering"), which gave this pill `fill-
+    // opacity="0.88"` — still well clear of a wash token's own alpha
+    // (~0.20-0.22), just no longer fully opaque.
+    expect(alphaOf(pillStyle.fill), 'gold pill fill must still be near-opaque (tone-down to 0.88, not a wash)').toBeGreaterThan(0.8);
     // Dark text against the bright fill (same as the spot pill).
     expect(luminanceOf(textStyle.fill), 'gold pill text must be dark').toBeLessThan(0.3);
     // Real, visible border on the separate ring, not the pill itself.
