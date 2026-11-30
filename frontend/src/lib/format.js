@@ -173,6 +173,73 @@ export function aggFmtGrid({ value }) { return value == null ? '' : aggCompact(v
 export function pctFmtGrid({ value }) { return value == null ? '' : `${pctFmt(value)}%`; }
 
 /**
+ * Generalized direction→CSS-class mapper (2026-11-29 audit addition) —
+ * parameterized sibling of `dirCls()` (`$lib/data/pulseColumns.js`) for a
+ * caller that needs its OWN class-name triple instead of being locked to
+ * `dirCls`'s hardcoded `cell-pos`/`cell-neg`/`cell-flat` pair.
+ *
+ * Convention (matches `dirCls` and `ltpDayClass` above): 0 AND
+ * null/undefined/non-finite BOTH render as `flat` — a confirmed-zero
+ * value and an absent value are both "no direction to show", never
+ * silently treated as positive. `dirCls` itself is left unchanged; this
+ * is a new, separate export.
+ *
+ * @param {number | null | undefined} value
+ * @param {{ pos: string, neg: string, flat: string }} classes
+ * @returns {string}
+ */
+export function signCls(value, { pos, neg, flat }) {
+  if (value == null || !isFinite(value) || Number(value) === 0) return flat;
+  return Number(value) > 0 ? pos : neg;
+}
+
+/**
+ * Compact ₹ aggregate (2026-11-29 audit addition) — wraps `aggCompact()`
+ * with the rupee symbol, for a surface that wants the K/L/C compact
+ * convention WITH the currency symbol shown (unlike `aggCompact`'s own
+ * bare-number convention, used where a column header/chip context
+ * already conveys "this is money").
+ *
+ * This is a NEW canonical shape, not a byte-match of any ONE of the 6
+ * duplicate `_fmtInr`-style helpers the audit found (strategies pages,
+ * admin/history, investor portal, NavTab) — those each diverge from
+ * `aggCompact` in a documented, deliberate way (different suffix casing,
+ * a 'Cr' tier, different sub-1000 grouping) and are NOT migrated onto
+ * this by this change.
+ *
+ * Sign placement: `-₹1.23L`, NOT `₹-1.23L` — the minus sign goes BEFORE
+ * the rupee symbol (matches every one of the 6 duplicate helpers'
+ * negative-number convention, and plain accounting convention). This is
+ * why `inrCompact` does NOT just concatenate `'₹' + aggCompact(v)`
+ * verbatim — `aggCompact`'s own K/L/C branches embed the sign inside the
+ * number (`-45K`), which would land the minus AFTER the ₹ if prefixed
+ * naively; the sign is pulled out here and `aggCompact` is called on the
+ * magnitude instead.
+ * `signed` prepends '+' for a positive value (matches `fmtPctScaled`'s
+ * `signed` convention above) — off by default, since colour coding
+ * usually carries direction. Zero is NOT signed (`n > 0`, not `n >= 0`)
+ * — matches `aggCompact`'s own "zero is neutral" treatment, not
+ * `fmtPctScaled`'s "+0.0%" column-rigidity exception.
+ * `spaced` inserts a space between '₹' and the number — only meaningful
+ * above the K/L/C compacting threshold (a sub-1000 value has no
+ * suffix to separate from); below it, `spaced` has no visible effect.
+ * Off by default, matching the tighter no-space convention most of the
+ * 6 duplicate helpers use (only the investor-portal one spaces it).
+ *
+ * @param {number|null|undefined} v
+ * @param {{ signed?: boolean, spaced?: boolean }} [opts]
+ * @returns {string} '—' for null/undefined/NaN/±Infinity
+ */
+export function inrCompact(v, { signed = false, spaced = false } = {}) {
+  if (v == null || !isFinite(v)) return '—';
+  const n = Number(v);
+  const sign = n < 0 ? '-' : (signed && n > 0 ? '+' : '');
+  const abs = Math.abs(n);
+  const sep = spaced && abs >= 1_000 ? ' ' : '';
+  return `${sign}₹${sep}${aggCompact(abs)}`;
+}
+
+/**
  * Persistent LTP text color class based on day % change.
  * Three classes: pos / neg / flat.
  * Pair with tf-up / tf-down background flash for tick-direction pulse.

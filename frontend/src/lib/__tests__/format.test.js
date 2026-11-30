@@ -7,6 +7,8 @@ import {
   fmtPctScaled,
   fmtPctFraction,
   ltpDayClass,
+  signCls,
+  inrCompact,
 } from '$lib/format.js';
 
 // ── priceFmt ────────────────────────────────────────────────────────────────
@@ -320,5 +322,78 @@ describe('ltpDayClass', () => {
 
   it('extreme negative -50.0% → ltp-day-neg', () => {
     expect(ltpDayClass(-50.0)).toBe('ltp-day-neg');
+  });
+});
+
+// ── signCls (2026-11-29 audit addition) ─────────────────────────────────────
+
+describe('signCls', () => {
+  const classes = { pos: 'cell-pos', neg: 'cell-neg', flat: 'cell-flat' };
+
+  it('positive → pos', () => {
+    expect(signCls(5, classes)).toBe('cell-pos');
+  });
+  it('negative → neg', () => {
+    expect(signCls(-5, classes)).toBe('cell-neg');
+  });
+  it('zero → flat (not pos)', () => {
+    expect(signCls(0, classes)).toBe('cell-flat');
+  });
+  it('null/undefined → flat', () => {
+    expect(signCls(null, classes)).toBe('cell-flat');
+    expect(signCls(undefined, classes)).toBe('cell-flat');
+  });
+  it('NaN/Infinity → flat', () => {
+    expect(signCls(NaN, classes)).toBe('cell-flat');
+    expect(signCls(Infinity, classes)).toBe('cell-flat');
+    expect(signCls(-Infinity, classes)).toBe('cell-flat');
+  });
+  it('matches dirCls behaviour exactly when given dirCls\'s own class triple', () => {
+    const dirClasses = { pos: 'cell-pos', neg: 'cell-neg', flat: 'cell-flat' };
+    for (const v of [5, -5, 0, null, undefined]) {
+      expect(signCls(v, dirClasses)).toBe(
+        v == null ? 'cell-flat' : v > 0 ? 'cell-pos' : v < 0 ? 'cell-neg' : 'cell-flat',
+      );
+    }
+  });
+  it('honours a caller-supplied custom class triple (the whole point of this helper over dirCls)', () => {
+    const custom = { pos: 'dir-gain', neg: 'dir-loss-red', flat: 'dir-flat' };
+    expect(signCls(10, custom)).toBe('dir-gain');
+    expect(signCls(-10, custom)).toBe('dir-loss-red');
+    expect(signCls(0, custom)).toBe('dir-flat');
+  });
+});
+
+// ── inrCompact (2026-11-29 audit addition) ──────────────────────────────────
+
+describe('inrCompact', () => {
+  it('null/undefined/NaN/±Infinity → "—"', () => {
+    expect(inrCompact(null)).toBe('—');
+    expect(inrCompact(undefined)).toBe('—');
+    expect(inrCompact(NaN)).toBe('—');
+    expect(inrCompact(Infinity)).toBe('—');
+  });
+  it('sub-1000 value uses the decimal rule (|v|<100 -> 2dp, 100<=|v|<1000 -> 0dp), ₹-prefixed', () => {
+    expect(inrCompact(42)).toBe('₹42.00');
+    expect(inrCompact(42.5)).toBe('₹42.50');
+    expect(inrCompact(500)).toBe('₹500');
+  });
+  it('wraps aggCompact\'s K/L/C suffixes with a ₹ prefix', () => {
+    expect(inrCompact(45_000)).toBe('₹45K');
+    expect(inrCompact(150_000)).toBe('₹1.50L');
+    expect(inrCompact(20_000_000)).toBe('₹2.00C');
+  });
+  it('negative — minus sign goes BEFORE the ₹, not between ₹ and the number', () => {
+    expect(inrCompact(-150_000)).toBe('-₹1.50L');
+    expect(inrCompact(-42)).toBe('-₹42.00');
+  });
+  it('signed: true prepends + for a positive value, never for zero or negative', () => {
+    expect(inrCompact(150_000, { signed: true })).toBe('+₹1.50L');
+    expect(inrCompact(-150_000, { signed: true })).toBe('-₹1.50L');
+    expect(inrCompact(0, { signed: true })).toBe('₹0.00');
+  });
+  it('spaced: true inserts a space before a K/L/C suffix but not below the compacting threshold', () => {
+    expect(inrCompact(150_000, { spaced: true })).toBe('₹ 1.50L');
+    expect(inrCompact(42, { spaced: true })).toBe('₹42.00');
   });
 });
