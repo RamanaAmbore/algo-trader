@@ -24,7 +24,7 @@
   routes.
 -->
 <script>
-  import { onMount, tick } from 'svelte';
+  import { onMount } from 'svelte';
   import { formatDateIST } from '$lib/dateFormat.js';
   import AlgoTimestamp from '$lib/AlgoTimestamp.svelte';
   import { userRole, userCaps, userCapsReady, hasCap } from '$lib/rbac';
