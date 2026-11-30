@@ -662,3 +662,126 @@ async def test_ds_startup_snapshot_fires_when_sentinels_not_set():
     finally:
         _snapshot_fired_today["NON-MCX"] = None
         _snapshot_fired_today["MCX"] = None
+
+
+# ---------------------------------------------------------------------------
+# P1-A (2026-11-29 audit) — `has_mcx` must require a genuine close-or-later
+# write (ltp > 0 AND captured_at >= the session's real MCX close boundary),
+# never ANY `kind='positions' AND exchange='MCX'` row in the session window
+# — an ordinary mid-session intraday write must not seed the MCX sentinel.
+# ---------------------------------------------------------------------------
+
+def test_mcx_eod_close_boundary_resolves_via_db_row():
+    """When `exchange_clock`'s cache has a governing MCX row with a real
+    `close_time`, the boundary is that date combined with the row's
+    close_time, in IST — the session-date-aware DB path, never bare
+    `today`-anchored."""
+    from backend.api.background import _mcx_eod_close_boundary_ist
+    from backend.api.helpers import exchange_clock
+    from datetime import date, time as dtime
+
+    sess_date = date(2026, 11, 20)
+    fake_row = MagicMock(close_time=dtime(23, 30))
+    with patch.object(
+        exchange_clock, "_effective_gate_rows_for_date", return_value=[fake_row]
+    ):
+        boundary = _mcx_eod_close_boundary_ist(sess_date)
+    assert boundary is not None
+    assert boundary.date() == sess_date
+    assert boundary.time() == dtime(23, 30)
+    assert boundary.tzinfo is not None
+
+
+def test_mcx_eod_close_boundary_falls_back_to_dst_zoneinfo_computation():
+    """When the DB cache has no governing row for `sess_date` (cold
+    cache), falls back to `mcx_non_agri_close_time(sess_date)` — never
+    raises, never silently returns a wrong hardcoded time."""
+    from backend.api.background import _mcx_eod_close_boundary_ist
+    from backend.api.helpers import exchange_clock
+    from backend.api.algo.derivatives import mcx_non_agri_close_time
+    from datetime import date
+
+    sess_date = date(2026, 1, 15)  # winter — DST-aware close differs from summer
+    with patch.object(exchange_clock, "_effective_gate_rows_for_date", return_value=[]):
+        boundary = _mcx_eod_close_boundary_ist(sess_date)
+    expected_t = mcx_non_agri_close_time(sess_date)
+    assert boundary is not None
+    assert boundary.time() == expected_t
+
+
+def test_mcx_eod_close_boundary_returns_none_when_both_paths_fail():
+    """A total resolution failure (both the DB lookup and the zoneinfo
+    fallback raise) returns None rather than propagating — callers must
+    fail back to the broad pre-existing condition, never crash the
+    non-fatal startup preload."""
+    from backend.api.background import _mcx_eod_close_boundary_ist
+    from backend.api.helpers import exchange_clock
+    from datetime import date
+
+    with patch.object(
+        exchange_clock, "_effective_gate_rows_for_date", side_effect=RuntimeError("cold")
+    ), patch(
+        "backend.api.algo.derivatives.mcx_non_agri_close_time",
+        side_effect=RuntimeError("zoneinfo unavailable"),
+    ):
+        boundary = _mcx_eod_close_boundary_ist(date(2026, 1, 15))
+    assert boundary is None
+
+
+@pytest.mark.asyncio
+async def test_preload_mcx_sql_narrowed_to_close_or_later_when_boundary_resolves():
+    """THE P1-A regression. When the MCX close boundary resolves, the
+    compiled `has_mcx` SQL must require `ltp > 0` and
+    `captured_at >= :mcx_close_boundary` — never the bare
+    `kind = 'positions' AND exchange = 'MCX'` existence check an
+    ordinary mid-session intraday write would already satisfy."""
+    from backend.api.background import _preload_snapshot_sentinels
+
+    mock_result = MagicMock()
+    mock_result.one_or_none.return_value = MagicMock(has_non_mcx=False, has_mcx=False)
+    mock_execute = AsyncMock(return_value=mock_result)
+    mock_session = AsyncMock()
+    mock_session.execute = mock_execute
+    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session.__aexit__ = AsyncMock(return_value=None)
+
+    with patch("backend.api.database.async_session") as mock_async_session, \
+         patch("backend.api.background._mcx_eod_close_boundary_ist") as mock_boundary:
+        mock_async_session.return_value = mock_session
+        mock_boundary.return_value = datetime(2026, 11, 20, 23, 30, tzinfo=timezone.utc)
+
+        await _preload_snapshot_sentinels()
+
+    sql_text = mock_execute.call_args[0][0].text
+    assert "ltp > 0" in sql_text
+    assert "captured_at >= :mcx_close_boundary" in sql_text
+    bound_params = mock_execute.call_args[0][0]._bindparams
+    assert "mcx_close_boundary" in bound_params
+
+
+@pytest.mark.asyncio
+async def test_preload_mcx_sql_falls_back_to_broad_condition_when_boundary_unresolved():
+    """When the boundary resolver itself returns None (cold DST-resolver
+    dependency), the query falls back to the PRIOR broad condition —
+    coverage must not regress just because a dependency isn't warm yet."""
+    from backend.api.background import _preload_snapshot_sentinels
+
+    mock_result = MagicMock()
+    mock_result.one_or_none.return_value = MagicMock(has_non_mcx=False, has_mcx=False)
+    mock_execute = AsyncMock(return_value=mock_result)
+    mock_session = AsyncMock()
+    mock_session.execute = mock_execute
+    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session.__aexit__ = AsyncMock(return_value=None)
+
+    with patch("backend.api.database.async_session") as mock_async_session, \
+         patch("backend.api.background._mcx_eod_close_boundary_ist") as mock_boundary:
+        mock_async_session.return_value = mock_session
+        mock_boundary.return_value = None
+
+        await _preload_snapshot_sentinels()
+
+    sql_text = mock_execute.call_args[0][0].text
+    assert "ltp > 0" not in sql_text
+    assert "mcx_close_boundary" not in sql_text
+    assert "kind = 'positions' AND exchange = 'MCX'" in sql_text

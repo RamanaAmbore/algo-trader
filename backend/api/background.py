@@ -4142,6 +4142,40 @@ async def _session_guard() -> None:
     logger.info("SessionGuard: trading day confirmed — future timed events handled by main loop")
 
 
+def _mcx_eod_close_boundary_ist(sess_date: date) -> "datetime | None":
+    """Resolve the absolute IST instant of MCX's real close for the
+    trading SESSION dated *sess_date* (never bare today-anchored, unlike
+    `_ticker_window_end`'s DB branch — a restart recovering a PRIOR
+    session, e.g. at 03:00 IST, must resolve THAT session's own close,
+    not today's).
+
+    Prefers the session-date-aware DB resolver
+    (`exchange_clock._effective_gate_rows_for_date("MCX", sess_date)`,
+    the same mechanism line 4512's `_ds_tick_expiry_devolve_backfill`
+    already uses for a session-anchored lookup), falling back to the
+    DST-aware `mcx_non_agri_close_time(sess_date)` zoneinfo computation
+    (no DB round-trip) when no row governs that date yet. Returns `None`
+    only when BOTH paths fail — callers must treat `None` as "boundary
+    unknown", never as "boundary is now", and must fail back to their
+    own pre-existing (broader) condition rather than silently losing
+    sentinel coverage.
+    """
+    from backend.shared.helpers.date_time_utils import INDIAN_TIMEZONE
+    try:
+        rows = exchange_clock._effective_gate_rows_for_date("MCX", sess_date)
+        for row in rows:
+            if row.close_time is not None:
+                return datetime.combine(sess_date, row.close_time, tzinfo=INDIAN_TIMEZONE)
+    except Exception:
+        pass
+    try:
+        from backend.api.algo.derivatives import mcx_non_agri_close_time
+        close_t = mcx_non_agri_close_time(sess_date)
+        return datetime.combine(sess_date, close_t, tzinfo=INDIAN_TIMEZONE)
+    except Exception:
+        return None
+
+
 async def _preload_snapshot_sentinels() -> None:
     """Restore _snapshot_fired_today from daily_book on startup.
 
@@ -4177,6 +4211,30 @@ async def _preload_snapshot_sentinels() -> None:
     window) re-fired this exact fallback, momentarily serving a
     live-fetched batch instead of the snapshot. Holdings are never MCX,
     so this added signal cannot ever contaminate `has_mcx`.
+
+    P1-A fix (2026-11-29 audit): `has_mcx` used to be satisfied by ANY
+    `kind='positions' AND exchange='MCX'` row in the session window —
+    including an ordinary mid-session intraday write, not just a real
+    EOD close write. A restart landing anywhere between MCX close and
+    next-session 08:00 IST would then wrongly seed the MCX sentinel from
+    that earlier intraday row, causing every downstream recovery path
+    that trusts this sentinel (the probe dedup guard, SessionGuard's
+    `_sg_recover_mcx_snapshot`, and `_ds_startup_snapshot`'s own `and`
+    gate) to believe the real EOD write already happened — even when the
+    actual `<exch>:close`/`close_settled` lifecycle write never
+    completed (e.g. the process was killed mid-close-handler, or the
+    close transition was never observed across the restart at all).
+    `has_mcx` now additionally requires `ltp > 0 AND captured_at >=`
+    that SESSION's own resolved MCX close instant (`_mcx_eod_close_boundary_ist`,
+    DST-aware via the same `exchange_schedule`/`mcx_non_agri_close_time`
+    chain the ticker-stop/idle-badge resolvers already use — never a
+    hardcoded time) — a row satisfying that can only be a close-or-later
+    write, never an ordinary intraday one. When the boundary itself can't
+    be resolved (cold cache, no DB row yet), this fails back to the PRIOR
+    (broad) `has_mcx` condition rather than skipping the sentinel
+    outright — a non-fatal startup preload must never regress existing
+    MCX-sentinel coverage just because a DST-resolver dependency isn't
+    warm yet.
     """
     from backend.api.algo.expiry_freeze import session_date_of
     from backend.api.database import async_session
@@ -4191,19 +4249,34 @@ async def _preload_snapshot_sentinels() -> None:
         hour=8, minute=0, second=0, microsecond=0,
     )
     session_end = session_start + timedelta(days=1)
+    mcx_close_boundary = _mcx_eod_close_boundary_ist(sess_date)
     try:
         async with async_session() as session:
-            result = await session.execute(_sql("""
+            if mcx_close_boundary is not None:
+                mcx_condition = (
+                    "kind = 'positions' AND exchange = 'MCX' "
+                    "AND ltp > 0 AND captured_at >= :mcx_close_boundary"
+                )
+                params = {
+                    "session_start": session_start, "session_end": session_end,
+                    "mcx_close_boundary": mcx_close_boundary,
+                }
+            else:
+                # Cold DST-resolver dependency — fall back to the prior
+                # (broad) condition rather than regressing coverage.
+                mcx_condition = "kind = 'positions' AND exchange = 'MCX'"
+                params = {"session_start": session_start, "session_end": session_end}
+            result = await session.execute(_sql(f"""
                 SELECT
                   bool_or(
                     kind = 'holdings'
                     OR (kind = 'positions' AND exchange != 'MCX')
                   ) AS has_non_mcx,
-                  bool_or(kind = 'positions' AND exchange = 'MCX') AS has_mcx
+                  bool_or({mcx_condition}) AS has_mcx
                 FROM daily_book
                 WHERE captured_at >= :session_start
                   AND captured_at <  :session_end
-            """).bindparams(session_start=session_start, session_end=session_end))
+            """).bindparams(**params))
             row = result.one_or_none()
         if row:
             if row.has_non_mcx:
