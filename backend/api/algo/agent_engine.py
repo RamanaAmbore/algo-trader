@@ -1799,7 +1799,20 @@ async def _v2_expiry_preclose_alert_section(context: dict | None, exchange: str)
     scheduled (cooldown-gated) check, at the same cadence as before
     this change — only the "nothing to close" MESSAGE is suppressed,
     the underlying fire/cooldown bookkeeping in `_ae_dispatch_survivor_
-    entry` is untouched."""
+    entry` is untouched.
+
+    Same-day follow-up: `_v2_reminder_line_with_expiry_breakdown()` now
+    also routes `expiry-day-{mcx,nse}-itm-auto-close` through this exact
+    function (see `_V2_PRECLOSE_EXCHANGE_BY_SLUG`) — that pair asks the
+    identical "does anything need closing for this exchange right now"
+    question, and previously sent its own bare, no-position-detail
+    critical-tier line unconditionally every 15 minutes regardless of
+    whether anything needed closing. The `expiry_auto_close` ACTION on
+    those agents is untouched by this — it keeps running on every
+    condition match via its own, separate `_action_live_expiry_auto_
+    close()` call (and its own `scan_positions()` re-run), dispatched
+    from `_ae_dispatch_survivor_entry` outside the alert-suppression
+    block, so an empty alert-side scan never skips a real close."""
     result, _ = await _v2_expiry_scan_and_render(exchange)
     return result
 
@@ -2453,6 +2466,25 @@ def _v2_expiry_risk_alert_enrichment(agent, matches: list, context: dict | None)
     return "\n\n".join(sections)
 
 
+# 2026-11-30 follow-up — the itm-auto-close agents share the EXACT same
+# "nothing needs closing right now for this exchange" question the
+# pre-close-alert agents already answer via `_v2_expiry_preclose_alert_
+# section()`; they previously fell through to the bare-`reminder_line`
+# `else: breakdown = None` branch below and so sent their own critical-
+# tier, no-position-detail line UNCONDITIONALLY every 15 minutes in the
+# pre-close window, independent of whether anything actually needed
+# closing (the "Known residuals, not in scope" note left by the
+# preclose-alert fix, commit 7b1365410). Mapping, not two more copied
+# `elif` blocks, so the four slugs that share this one "MCX"/"NFO"
+# resolution stay a single branch for the CC gate.
+_V2_PRECLOSE_EXCHANGE_BY_SLUG = {
+    'expiry-day-mcx-preclose-alert': 'MCX',
+    'expiry-day-mcx-itm-auto-close': 'MCX',
+    'expiry-day-nse-preclose-alert': 'NFO',
+    'expiry-day-nse-itm-auto-close': 'NFO',
+}
+
+
 async def _v2_reminder_line_with_expiry_breakdown(
     agent, reminder_line: str, context: dict | None,
 ) -> tuple[str, str] | None:
@@ -2461,26 +2493,27 @@ async def _v2_reminder_line_with_expiry_breakdown(
     this alert ENTIRELY. Extracted from `_v2_send_rich_alert` to keep
     it under the CC gate.
 
-    Expiry pre-close alert / morning preview only — the two reminder
-    agents with real per-position data to add. Never for the plain
+    Expiry pre-close alert / itm-auto-close / morning preview only —
+    the three reminder-agent PAIRS (six agents total, one per exchange
+    each) with real per-position data to add. Never for the plain
     pre-close reminders (market-preclose-mcx-v2/market-preclose-nonmcx),
     which carry no position breakdown.
 
-    Only the two pre-close-alert slugs can return `None` here, and only
+    Only the four pre-close-alert and itm-auto-close slugs (keys of
+    `_V2_PRECLOSE_EXCHANGE_BY_SLUG`) can return `None` here, and only
     when `_v2_expiry_preclose_alert_section()` itself returns `None`
     (nothing needs closing right now for that exchange — see its own
-    docstring, 2026-11-30 operator redesign). The morning-preview
-    siblings never return `None`: `_v2_expiry_morning_preview()` always
-    renders real text (including an explicit "nothing to close" line),
-    because that agent's whole purpose is the once-a-day "today is an
-    expiry day" mention regardless of whether anything needs closing."""
+    docstring, 2026-11-30 operator redesign, extended the same day to
+    cover the itm-auto-close pair). The morning-preview siblings never
+    return `None`: `_v2_expiry_morning_preview()` always renders real
+    text (including an explicit "nothing to close" line), because that
+    agent's whole purpose is the once-a-day "today is an expiry day"
+    mention regardless of whether anything needs closing."""
     slug = getattr(agent, 'slug', None)
-    if slug == 'expiry-day-mcx-preclose-alert':
-        breakdown = await _v2_expiry_preclose_alert_section(context, "MCX")
-        if breakdown is None:
-            return None
-    elif slug == 'expiry-day-nse-preclose-alert':
-        breakdown = await _v2_expiry_preclose_alert_section(context, "NFO")
+    if slug in _V2_PRECLOSE_EXCHANGE_BY_SLUG:
+        breakdown = await _v2_expiry_preclose_alert_section(
+            context, _V2_PRECLOSE_EXCHANGE_BY_SLUG[slug],
+        )
         if breakdown is None:
             return None
     elif slug == 'expiry-day-mcx-morning-preview':
@@ -2506,7 +2539,8 @@ both `True` (a real rich alert was sent) and `False` (nothing was
 sent, but the caller's own generic `dispatch()` fallback is the real
 delivery path, e.g. the explicit-alert agent shape). Means: there was
 genuinely nothing to report this cycle (the expiry pre-close alert's
-own empty-scan case, 2026-11-30) — the caller
+own empty-scan case, 2026-11-30, extended the same day to the
+itm-auto-close pair — see `_V2_PRECLOSE_EXCHANGE_BY_SLUG`) — the caller
 (`_ae_dispatch_survivor_entry`) must skip EVERYTHING alert-shaped for
 this fire: the generic `dispatch()` call (which would otherwise still
 emit a log-channel `alert_event="breach"` record via
