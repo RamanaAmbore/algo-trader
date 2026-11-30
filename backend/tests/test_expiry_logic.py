@@ -298,8 +298,10 @@ def test_fetch_underlying_ltps_uses_correct_nifty_key():
     mock_broker = MagicMock()
     mock_broker.ltp.return_value = {"NSE:NIFTY 50": {"last_price": 24900.0}}
 
-    # all_brokers is imported inside the function body, so patch at registry level
-    with patch("backend.brokers.registry.all_brokers", return_value=[mock_broker]):
+    # get_market_data_broker is imported inside the function body, so
+    # patch at registry level (2026-11-29, R1: routes through the
+    # project's market-data-broker SSOT instead of all_brokers()[0]).
+    with patch("backend.brokers.registry.get_market_data_broker", return_value=mock_broker):
         result = engine._fetch_underlying_ltps([pos])
 
     args = mock_broker.ltp.call_args[0][0]
@@ -627,8 +629,8 @@ def test_scan_positions_handles_string_expiry_from_conn_service_json_roundtrip()
     engine = ExpiryEngine()
     with patch("backend.api.algo.expiry.broker_apis.fetch_positions",
                return_value=[positions_df]), \
-         patch("backend.brokers.registry.all_brokers",
-               return_value=[mock_broker]), \
+         patch("backend.brokers.registry.get_market_data_broker",
+               return_value=mock_broker), \
          patch("backend.api.algo.expiry.timestamp_indian") as mock_ts:
         mock_ts.return_value.date.return_value = today
         to_close = engine.scan_positions()
@@ -705,8 +707,8 @@ def test_string_expiry_bug_reproduces_without_the_fix():
     engine = ExpiryEngine()
     with patch("backend.api.algo.expiry.broker_apis.fetch_positions",
                return_value=[positions_df]), \
-         patch("backend.brokers.registry.all_brokers",
-               return_value=[mock_broker]), \
+         patch("backend.brokers.registry.get_market_data_broker",
+               return_value=mock_broker), \
          patch("backend.api.algo.expiry._coerce_expiry_date",
                new=lambda value: value), \
          patch("backend.api.algo.expiry.timestamp_indian") as mock_ts:
@@ -1271,3 +1273,93 @@ async def test_expiry_auto_close_action_warns_when_prewarm_returns_empty():
         f"{mock_logger.warning.call_args_list}"
     )
     assert any(agent.slug in c for c in warning_calls)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# R1 (2026-11-29 audit fix) — `_load_instruments`/`_fetch_underlying_ltps`
+# route through `get_market_data_broker()` instead of blindly indexing
+# `all_brokers()[0]`, so a Dhan-shaped (stripped-schema) account or a
+# cooling-off Kite login sorting first no longer silently breaks the scan.
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_load_instruments_fails_over_past_a_dhan_shaped_broker():
+    """A real `PriceBroker` wrapping [dhan_shaped, kite_shaped] — with the
+    stripped-schema Dhan account listed FIRST — must still hand
+    `_load_instruments` the real Kite-shaped rows. This drives the actual
+    `PriceBroker._try()`/`_instruments_has_kite_shape` failover (not
+    mocked away), proving the fix's chokepoint swap actually activates
+    that existing failover rather than just moving the single-broker bug
+    one level down."""
+    from datetime import date
+    from unittest.mock import MagicMock, patch
+    from backend.api.algo.expiry import ExpiryEngine
+    from backend.brokers.registry import PriceBroker
+
+    dhan_shaped = MagicMock()
+    dhan_shaped.broker_id = "dhan"
+    dhan_shaped.account = "DHAN1"
+    # Dhan instrument rows carry no instrument_type/expiry/strike.
+    dhan_shaped.instruments.return_value = [
+        {"tradingsymbol": "CRUDEOIL26NOV5500CE"},
+    ]
+
+    kite_shaped = MagicMock()
+    kite_shaped.broker_id = "kite"
+    kite_shaped.account = "ZG0790"
+    kite_shaped.instruments.return_value = [
+        {"tradingsymbol": "CRUDEOIL26NOV5500CE", "instrument_type": "CE",
+         "name": "CRUDEOIL", "strike": 5500.0, "expiry": date(2026, 11, 26)},
+    ]
+
+    price_broker = PriceBroker([dhan_shaped, kite_shaped])
+
+    engine = ExpiryEngine()
+    with patch("backend.brokers.registry.get_market_data_broker",
+               return_value=price_broker):
+        result = engine._load_instruments("MCX")
+
+    dhan_shaped.instruments.assert_called_once()
+    kite_shaped.instruments.assert_called_once()
+    assert result and result[0].get("instrument_type") == "CE", (
+        f"expected the real Kite-shaped rows after failover past the "
+        f"Dhan-shaped account, got {result}"
+    )
+
+
+def test_load_instruments_returns_empty_and_does_not_cache_on_no_broker():
+    """No accounts configured — `get_market_data_broker()` raises
+    `KeyError` (its own documented contract). Must fail open to `[]`,
+    exactly like the old `if not brokers: return []` guard, and must
+    NOT poison the per-exchange cache with the empty result (so the
+    NEXT call in the same scan can retry once a broker is available)."""
+    from unittest.mock import patch
+    from backend.api.algo.expiry import ExpiryEngine
+
+    engine = ExpiryEngine()
+    with patch("backend.brokers.registry.get_market_data_broker",
+               side_effect=KeyError("No broker accounts configured.")):
+        result = engine._load_instruments("MCX")
+
+    assert result == []
+    assert "MCX" not in engine._instruments_cache
+
+
+def test_fetch_underlying_ltps_returns_empty_dict_on_no_broker():
+    """Mirrors `_load_instruments`'s own no-broker fail-open — must
+    return `{}`, not raise, when `get_market_data_broker()` has nothing
+    to return."""
+    from datetime import date
+    from unittest.mock import patch
+    from backend.api.algo.expiry import ExpiryEngine, OptionPosition
+
+    engine = ExpiryEngine()
+    pos = OptionPosition(
+        account="acc1", tradingsymbol="NIFTY24JUL25000CE", exchange="NFO",
+        instrument_type="CE", underlying="NIFTY", strike=25000.0,
+        expiry=date.today(), quantity=50, product="NRML",
+    )
+    with patch("backend.brokers.registry.get_market_data_broker",
+               side_effect=KeyError("No broker accounts configured.")):
+        result = engine._fetch_underlying_ltps([pos])
+
+    assert result == {}

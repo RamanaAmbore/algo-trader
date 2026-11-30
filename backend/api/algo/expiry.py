@@ -483,16 +483,46 @@ class ExpiryEngine:
 
         Routes through the Broker ABC so the call hops to conn_service
         when RAMBOQ_USE_CONN_SERVICE=1 — the main API holds no Kite
-        session in that mode."""
+        session in that mode.
+
+        2026-11-29 fix (audit finding R1): used to pick `all_brokers()[0]`
+        unconditionally — the FIRST loaded account regardless of health or
+        shape. A Kite account mid-login-cooloff sorting first raised here;
+        a Dhan account sorting first returned instrument rows with no
+        `instrument_type`/`expiry`/`strike` (`dhan.py` never sets them),
+        silently dropping every option from this scan. Routes through
+        `get_market_data_broker()` instead — the project's documented SSOT
+        for exactly this selection problem (operator pin > priority sort,
+        with automatic per-call failover via `PriceBroker`). Its own
+        `instruments()` method already falls through to the next broker
+        on a Dhan/Groww-shaped (non-Kite-shaped) response
+        (`_instruments_has_kite_shape`), and on a cooling-off Kite login
+        (`PriceBroker._try()`'s own cooloff skip) — this fix is a pure
+        chokepoint swap, no new logic needed here.
+        """
         if exchange in self._instruments_cache:
             return self._instruments_cache[exchange]
 
-        from backend.brokers.registry import all_brokers
-        # Pick any loaded account — instruments are the same broker-side.
-        brokers = all_brokers()
-        if not brokers:
+        from backend.brokers.registry import get_market_data_broker
+        try:
+            broker = get_market_data_broker()
+        except Exception as e:
+            logger.error(
+                f"Expiry: no market-data broker available to load {exchange} "
+                f"instruments: {e}"
+            )
             return []
-        instruments = brokers[0].instruments(exchange)
+        try:
+            instruments = broker.instruments(exchange)
+        except Exception as e:
+            logger.error(f"Expiry: failed to load {exchange} instruments: {e}")
+            return []
+        if not instruments:
+            logger.warning(
+                f"Expiry: every broker returned 0 usable {exchange} "
+                f"instruments — not caching; retrying next call"
+            )
+            return []
         self._instruments_cache[exchange] = instruments
         logger.info(f"Expiry: loaded {len(instruments)} instruments for {exchange}")
         return instruments
@@ -745,12 +775,23 @@ class ExpiryEngine:
         """Fetch LTPs for all unique underlyings.
 
         Routes through the Broker ABC so the call hops to conn_service
-        when RAMBOQ_USE_CONN_SERVICE=1."""
-        from backend.brokers.registry import all_brokers
-        brokers = all_brokers()
-        if not brokers:
+        when RAMBOQ_USE_CONN_SERVICE=1.
+
+        2026-11-29 fix (audit finding R1): see `_load_instruments`'s own
+        docstring — same fix, same reasoning. `get_market_data_broker()`
+        replaces the old `all_brokers()[0]` pick, so a cooling-off Kite
+        login or a Dhan/Groww account sorting first no longer silently
+        returns `{}`/a stripped-shape LTP response for every underlying
+        in this scan; `PriceBroker.ltp()`'s own `_ltp_has_data` guard
+        already falls through to the next broker on an empty/no-data
+        response per symbol.
+        """
+        from backend.brokers.registry import get_market_data_broker
+        try:
+            broker = get_market_data_broker()
+        except Exception as e:
+            logger.error(f"Expiry: no market-data broker available for underlying LTPs: {e}")
             return {}
-        broker = brokers[0]
 
         # Map underlying name to its index/futures symbol for LTP.
         # For equity indices: use Kite's canonical key (NSE:NIFTY 50,
