@@ -155,6 +155,13 @@
     const full = orderRows.find(o => String(resolveOrderId(o)) === String(id)) || orderOrId;
     _timelineContext = buildOrderContextEntry(full, id);
     _timelineLinked  = buildLinkedOrders(full);
+    // Clear the PREVIOUS order's events before opening, so the drawer
+    // never flashes stale content from whichever order it last showed —
+    // the fetch below is async, and without this reset the old array
+    // stays visible until it resolves, then (if this order genuinely has
+    // no events yet) collapses to "No open chase orders", reading as a
+    // flicker-then-vanish bug rather than the simple empty state it is.
+    _timelineOrders  = [];
     _timelineOpen    = true;
     try {
       _timelineOrders = await fetchOrderEventsById(id);

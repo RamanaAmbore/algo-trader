@@ -228,6 +228,102 @@ test.describe('OrderBook — per-order timeline drawer', () => {
     await expect(drawer).toContainText('Order #300');
   });
 
+  test('opening a second order\'s drawer never flashes the first order\'s stale events', async ({ page }) => {
+    // Regression for the operator-reported "shows chase info briefly then
+    // disappears" bug: `_openOrderTimeline()` used to set `_timelineOpen =
+    // true` and await the new order's fetch WITHOUT first clearing
+    // `_timelineOrders`, so the drawer briefly rendered whichever order it
+    // last showed until the fetch resolved. Order 202's response is
+    // delayed here specifically to create an observable window where the
+    // stale row would appear if the reset were missing.
+    const rowA = brokerRow({ order_id: '201', tradingsymbol: 'NIFTY26JUN25000CE' });
+    const rowB = brokerRow({ order_id: '202', tradingsymbol: 'BANKNIFTY26JUN50000PE', transaction_type: 'SELL' });
+    await loginAsAdmin(page);
+    await page.route('**/api/orders/**', async (route) => {
+      const url = route.request().url();
+      const method = route.request().method();
+      if (method !== 'GET') { await route.continue(); return; }
+      const perOrderMatch = url.match(/\/orders\/(\d+)\/events(?:\?|$)/);
+      if (perOrderMatch) {
+        const id = perOrderMatch[1];
+        if (id === '202') {
+          // Deliberately long relative to a single click+DOM-read round
+          // trip, so the "snapshot right after click" check below has a
+          // wide, reliable margin — a short delay would let Playwright's
+          // own per-action overhead eat into it and let the real (empty)
+          // response land before the snapshot is taken, masking the bug.
+          await new Promise((r) => setTimeout(r, 2_000));
+          await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+        } else {
+          await route.fulfill({
+            status: 200, contentType: 'application/json',
+            body: JSON.stringify([
+              { id: 1, order_id: 201, ts: '2026-01-01T09:00:00Z', kind: 'placed', message: 'x', payload_json: null },
+              { id: 2, order_id: 201, ts: '2026-01-01T09:05:00Z', kind: 'chase_modify', message: 'x', payload_json: JSON.stringify({ price: 111 }) },
+            ]),
+          });
+        }
+        return;
+      }
+      if (url.includes('/orders/events/recent')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+        return;
+      }
+      if (url.includes('/orders/algo/recent')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+        return;
+      }
+      if (url.includes('/orders/gtts')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ gtts: [], count: 0 }) });
+        return;
+      }
+      if (/\/api\/orders\/?(\?.*)?$/.test(url)) {
+        await route.fulfill({
+          status: 200, contentType: 'application/json',
+          body: JSON.stringify({ rows: [rowA, rowB], refreshed_at: new Date().toISOString() }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto('/orders');
+    await page.waitForLoadState('domcontentloaded');
+
+    const cardA = page.locator('.order-card').filter({ hasText: /NIFTY.*25000.*CE/ });
+    await expect(cardA).toBeVisible({ timeout: 15_000 });
+    await cardA.click();
+
+    const drawer = page.locator('.otd-drawer');
+    await expect(drawer).toBeVisible();
+    await expect(drawer.locator('.otd-ev-price', { hasText: '₹111.00' })).toBeVisible();
+
+    await page.locator('.otd-close').click();
+    await expect(drawer).not.toBeVisible();
+
+    const cardB = page.locator('.order-card').filter({ hasText: /BANKNIFTY.*50000.*PE/ });
+    await expect(cardB).toBeVisible();
+    await cardB.click();
+
+    // A single, non-retrying snapshot read taken immediately after the
+    // click — deliberately NOT an auto-retrying `expect(...).not.toContainText()`,
+    // because that style of assertion only needs to become true at SOME
+    // point within its polling window, which the 2s response delay above
+    // would satisfy regardless of whether the bug is present (it would
+    // "pass" by waiting out the delay rather than by proving no flash
+    // ever happened). A plain `textContent()` read right after the click
+    // captures the DOM exactly as it stood before order 202's response
+    // could possibly have arrived, so it can only pass if the reset
+    // actually ran synchronously on open.
+    const snapshot = await drawer.textContent();
+    expect(snapshot).not.toContain('₹111.00');
+    expect(snapshot).not.toMatch(/NIFTY.*25000.*CE/);
+
+    // Once order 202's own (empty) response resolves, it settles to the
+    // genuine empty state.
+    await expect(page.locator('.otd-empty')).toHaveText('No open chase orders', { timeout: 3_000 });
+  });
+
   test('a row with no parent/child/basket fields renders no linked-orders chip strip', async ({ page }) => {
     const row = brokerRow();
     await loginAsAdmin(page);
