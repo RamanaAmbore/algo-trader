@@ -56,7 +56,7 @@ function brokerRow(overrides = {}) {
  *  a harmless response so the "doesn't open the drawer" assertion
  *  isn't flaky on whatever a real backend would do with a fixture-only
  *  order id. */
-async function mockOrderBookPage(page, { rows, aggregateEvents = [], eventsById = {} }) {
+async function mockOrderBookPage(page, { rows, aggregateEvents = [], eventsById = {}, algoRows = [] }) {
   await page.route('**/api/orders/**', async (route) => {
     const req = route.request();
     const url = req.url();
@@ -77,7 +77,7 @@ async function mockOrderBookPage(page, { rows, aggregateEvents = [], eventsById 
         return;
       }
       if (url.includes('/orders/algo/recent')) {
-        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(algoRows) });
         return;
       }
       if (url.includes('/orders/gtts')) {
@@ -322,6 +322,63 @@ test.describe('OrderBook — per-order timeline drawer', () => {
     // Once order 202's own (empty) response resolves, it settles to the
     // genuine empty state.
     await expect(page.locator('.otd-empty')).toHaveText('No open chase orders', { timeout: 3_000 });
+  });
+
+  test('an actively-chasing order (broker row WITH algo backing) fetches events by the internal AlgoOrder id, not the broker order id', async ({ page }) => {
+    // Regression for the operator report (2026-11-30): "Chase is active
+    // for the order... the issue is chase info not getting displayed."
+    //
+    // A real actively-chasing order shows up in OrderBook as a
+    // broker-origin row merged with its AlgoOrder counterpart
+    // (marketDataStores.svelte.js:_fetchOrdersMerged), which stamps the
+    // internal AlgoOrder id onto the merged row as `_algoId` — a
+    // completely different id space from the broker's own big numeric
+    // `order_id`. The backend's /orders/{id}/events route only ever
+    // matches against the internal AlgoOrder.id, so before this fix the
+    // drawer always queried the WRONG id (the broker's) and came back
+    // empty for every genuinely chasing order.
+    const row = brokerRow({
+      order_id: '5230522000999999', // broker's own big numeric id — deliberately NOT equal to the algo id below
+      tradingsymbol: 'NIFTY26JUN25000CE',
+    });
+    const algoRow = {
+      id: 42, // the correct internal AlgoOrder id — events below are keyed on this
+      broker_order_id: '5230522000999999', // what the merge matches the broker row against
+      account: 'T1', symbol: 'NIFTY26JUN25000CE', exchange: 'NFO',
+      transaction_type: 'BUY', quantity: 50, initial_price: 100,
+      attempts: 2, status: 'OPEN', engine: 'chase', mode: 'live',
+      detail: '', created_at: '2026-01-01T09:00:00Z',
+    };
+    await loginAsAdmin(page);
+    await mockOrderBookPage(page, {
+      rows: [row],
+      algoRows: [algoRow],
+      eventsById: {
+        // Keyed on the CORRECT internal id (42) — never on the broker's
+        // order_id. If the drawer ever reverts to querying by order_id,
+        // this fixture would never be reached and the test would see
+        // "No open chase orders" instead.
+        42: [
+          { id: 1, order_id: 42, ts: '2026-01-01T09:00:00Z', kind: 'placed', message: 'x', payload_json: null },
+          { id: 2, order_id: 42, ts: '2026-01-01T09:05:00Z', kind: 'chase_modify', message: 'x', payload_json: JSON.stringify({ price: 181 }) },
+        ],
+      },
+    });
+
+    await page.goto('/orders');
+    await page.waitForLoadState('domcontentloaded');
+
+    const card = page.locator('.order-card').filter({ hasText: /NIFTY.*25000.*CE/ });
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.click();
+
+    const drawer = page.locator('.otd-drawer');
+    await expect(drawer).toBeVisible();
+    // The real chase event must actually render — proving the drawer
+    // fetched order 42's events, not order 5230522000999999's (which
+    // this fixture never seeds, so it would show the empty state).
+    await expect(drawer.locator('.otd-ev-price', { hasText: '₹181.00' })).toBeVisible();
+    await expect(page.locator('.otd-empty')).toHaveCount(0);
   });
 
   test('a row with no parent/child/basket fields renders no linked-orders chip strip', async ({ page }) => {

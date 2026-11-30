@@ -237,15 +237,27 @@ describe('groupOrderEvents', () => {
 // ── Per-order timeline view (OrderBook.svelte's click-to-open drawer) ──
 
 describe('resolveOrderId', () => {
-  it('prefers order_id (broker OrderRow shape)', () => {
-    expect(resolveOrderId({ order_id: 'ORD1', id: 99 })).toBe('ORD1');
+  // 2026-11-30 fix: `_algoId` (set by marketDataStores.svelte.js's
+  // _fetchOrdersMerged on every broker-origin row that has algo backing)
+  // must win over the broker's own `order_id` — the backend's
+  // /orders/{id}/events route matches against the internal AlgoOrder.id,
+  // never the broker's id, so picking order_id here made an actively
+  // chasing order's own timeline come back empty every time (operator
+  // report: "chase is active for the order... the issue is chase info
+  // not getting displayed").
+  it('prefers _algoId over both order_id and id (broker-origin row WITH algo backing — the actively-chasing case)', () => {
+    expect(resolveOrderId({ order_id: 'ORD1', _algoId: 42 })).toBe(42);
   });
 
-  it('falls back to id (AlgoOrderInfo shape)', () => {
+  it('falls back to id when _algoId is absent (AlgoOrderInfo shape — algo-only row, no order_id field at all)', () => {
     expect(resolveOrderId({ id: 42 })).toBe(42);
   });
 
-  it('returns null when neither is present', () => {
+  it('falls back to order_id only when neither _algoId nor id is present (a pure broker row with no AlgoOrder backing — genuinely nothing to show)', () => {
+    expect(resolveOrderId({ order_id: 'ORD1' })).toBe('ORD1');
+  });
+
+  it('returns null when none are present', () => {
     expect(resolveOrderId({})).toBeNull();
     expect(resolveOrderId(null)).toBeNull();
   });

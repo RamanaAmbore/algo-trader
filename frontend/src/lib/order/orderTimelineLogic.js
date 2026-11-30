@@ -101,14 +101,34 @@ export function latestEventTs(events) {
  * rendering a PAPER pill).
  */
 /**
- * Resolves the canonical order id from either row shape OrderBook.svelte
- * merges — broker `OrderRow` carries `order_id`, `AlgoOrderInfo` carries
- * `id` — matching the `o.order_id ?? o.id` pattern already used inline
- * for the `{#each}` key in OrderBook.svelte. Returns null when neither
- * is present (defensive — should not happen for a real row).
+ * Resolves the id to use for the PER-ORDER CHASE TIMELINE fetch
+ * (`GET /orders/{id}/events`) — which the backend answers by matching
+ * `AlgoOrderEvent.order_id`, a foreign key to the internal `AlgoOrder.id`
+ * primary key, NEVER the broker's own order id.
+ *
+ * Operator report (2026-11-30): "Chase is active for the order... the
+ * chase info shows briefly in the popup window and disappears" / "the
+ * issue is chase info not getting displayed." Root cause: a broker-
+ * origin merged row (`marketDataStores.svelte.js:_fetchOrdersMerged`)
+ * carries BOTH the broker's own `order_id` AND, when an AlgoOrder also
+ * tracks it (which an actively-chasing order always does), the correct
+ * internal id under `_algoId` — never under a plain `id` field. The
+ * previous `order_id ?? id` precedence always picked the broker's id
+ * first, which the backend can essentially never match (it's comparing
+ * against a completely different id space), so a genuinely active
+ * chase's own timeline came back empty every time.
+ *
+ * Precedence: `_algoId` (broker-origin row with algo backing) → `id`
+ * (algo-only row — `AlgoOrderInfo` carries no `order_id` field at all,
+ * see orders_helpers.py's own schema) → `order_id` (a pure broker row
+ * with no AlgoOrder backing at all — there are genuinely no
+ * `algo_order_events` for it, so this last-resort fallback simply
+ * yields the correct "no open chase orders" empty state rather than a
+ * crash). Returns null when none are present (defensive — should not
+ * happen for a real row).
  */
 export function resolveOrderId(order) {
-  return order?.order_id ?? order?.id ?? null;
+  return order?._algoId ?? order?.id ?? order?.order_id ?? null;
 }
 
 /**
