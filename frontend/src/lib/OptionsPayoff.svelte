@@ -1924,6 +1924,18 @@
              the spot pill's own ring. Colour follows the sign (gold
              for a loss, green for a profit); stroke-width trimmed
              1.5 → 1.25 as a further, modest de-emphasis. -->
+        <!-- Low-light legibility follow-up (2026-11-30, operator: the
+             pills "are visible in light properly. In no light
+             condition, they are hard to read"). The 2026-11-29
+             tone-down went to 0.88 opacity / a 0.55-alpha ring
+             specifically to fix "too overpowering" in normal/bright
+             viewing — but that same softening reads as too low-
+             contrast in a dark room. This is a moderate middle ground,
+             not a full revert: opacity 0.88 → 0.96 and ring stroke-
+             width 1.25 → 1.4, while KEEPING the softer 0.55-alpha ring
+             hue (not the spot pill's full-strength cyan-equivalent) —
+             the colour itself stays toned down, only the
+             opacity/weight move back up. -->
         {@const expRingVar = expIsLoss ? 'var(--algo-amber-border, rgba(251,191,36,0.55))' : 'var(--algo-green-border, rgba(74,222,128,0.55))'}
         <rect class="payoff-exp-pill-ring"
               class:payoff-exp-pill--loss={expIsLoss}
@@ -1931,19 +1943,19 @@
               x={spotX - expChipW / 2 - 2} y={expChipY - 2}
               width={expChipW + 4} height={expChipH + 4} rx="5"
               fill="none"
-              stroke={expRingVar} stroke-width="1.25"
+              stroke={expRingVar} stroke-width="1.4"
               vector-effect="non-scaling-stroke"/>
         <!-- Pill fill — dark navy text for contrast against the
              bright fill, same pairing as the spot pill. `fill-
-             opacity="0.88"` is the tone-down follow-up's main lever
-             (see comment above); the fill COLOUR itself (loss/profit
-             hue) is unchanged. -->
+             opacity="0.96"` (raised from 0.88, see low-light comment
+             above); the fill COLOUR itself (loss/profit hue) is
+             unchanged. -->
         <rect class="payoff-exp-pill"
               class:payoff-exp-pill--loss={expIsLoss}
               class:payoff-exp-pill--profit={!expIsLoss}
               x={spotX - expChipW / 2} y={expChipY}
               width={expChipW} height={expChipH} rx="4"
-              fill={expFillVar} fill-opacity="0.88"/>
+              fill={expFillVar} fill-opacity="0.96"/>
         <text class="payoff-exp-pill-text" x={spotX} y={expChipY + expChipH / 2 + 4}
               text-anchor="middle"
               fill="#0c1830"
@@ -2051,20 +2063,25 @@
              pill's text. Construction (mask, separate ring, solid
              fill + dark text) is otherwise unchanged from the spot
              pill's own, untouched reference design. -->
+        <!-- Low-light legibility follow-up (2026-11-30) — same
+             moderate middle-ground bump as the Exp P&L pill above:
+             opacity 0.88 → 0.96, ring stroke-width 1.25 → 1.4, ring
+             hue left at the softer 0.55-alpha token. See that pill's
+             own comment for the full reasoning. -->
         <rect class="payoff-day-pnl-pill-ring"
               x={spotX - dayChipW / 2 - 2} y={dayChipY - 2}
               width={dayChipW + 4} height={dayChipH + 4} rx="5"
               fill="none"
-              stroke="var(--algo-amber-border, rgba(251,191,36,0.55))" stroke-width="1.25"
+              stroke="var(--algo-amber-border, rgba(251,191,36,0.55))" stroke-width="1.4"
               vector-effect="non-scaling-stroke"/>
         <!-- Pill fill — dark navy text for contrast against the
              bright fill, same pairing as the spot pill. `fill-
-             opacity="0.88"` is the tone-down follow-up's main lever
-             (see comment above); the fill COLOUR itself is unchanged. -->
+             opacity="0.96"` (raised from 0.88, see low-light comment
+             above); the fill COLOUR itself is unchanged. -->
         <rect class="payoff-day-pnl-pill"
               x={spotX - dayChipW / 2} y={dayChipY}
               width={dayChipW} height={dayChipH} rx="4"
-              fill="var(--algo-amber, #fbbf24)" fill-opacity="0.88"/>
+              fill="var(--algo-amber, #fbbf24)" fill-opacity="0.96"/>
         <text class="payoff-day-pnl-pill-text" x={spotX} y={dayChipY + dayChipH / 2 + 4}
               text-anchor="middle"
               fill="#0c1830"

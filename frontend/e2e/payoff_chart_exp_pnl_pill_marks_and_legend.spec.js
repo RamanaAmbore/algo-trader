@@ -164,6 +164,17 @@ function flatCurve(expiryValue, todayValue, spotCenter) {
 async function gotoNiftyStrategy(page, { expPnl, todayPnl, spot = 20000 }) {
   await loginAsAdmin(page);
   await blockLiveTicks(page);
+  // Pin the browser clock to the day BEFORE the mocked expiry below
+  // (2026-11-27) — matches the fixture's own `dte: 1`. Without this, a
+  // real "now" that has drifted past the mocked expiry (as it eventually
+  // always will) makes the frontend's own expiry-freeze filter exclude
+  // this leg before the mocked /api/options/strategy-analytics response
+  // is ever consumed, leaving the client-side stub curve active
+  // (LEGS stays "0" forever, every LIVE test in this file times out
+  // waiting for it). `setFixedTime` only freezes Date.now()/new Date() —
+  // all real timers/polling keep running normally, unlike clock.install's
+  // default paused mode.
+  await page.clock.setFixedTime(new Date('2026-11-26T10:00:00+05:30'));
 
   const SYM = 'NIFTY26NOV20000CE';
   await mockCommonEndpoints(page, {
@@ -219,13 +230,13 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const src = readFileSync(PAYOFF_PATH, 'utf8');
     const pillIdx = src.indexOf('Exp P&L pill — bottom of chart');
     expect(pillIdx, 'bottom Exp P&L pill comment not found').toBeGreaterThan(-1);
-    // Widened from 4400 → 6400 → 7000 → 8200 → 9500 (2026-11-28/29,
-    // through the loss/profit colour fix, the orange-vs-amber-tint
-    // follow-up, the both-pills-show-a-% follow-up, and the tone-down
-    // follow-up): the pill's own comment grew again each time,
-    // pushing the actual <rect>/<text> markup further from the
-    // comment's start index.
-    const block = src.slice(pillIdx, pillIdx + 9500);
+    // Widened from 4400 → 6400 → 7000 → 8200 → 9500 → 10200
+    // (2026-11-28/29/30, through the loss/profit colour fix, the
+    // orange-vs-amber-tint follow-up, the both-pills-show-a-%
+    // follow-up, the tone-down follow-up, and the low-light follow-up):
+    // the pill's own comment grew again each time, pushing the actual
+    // <rect>/<text> markup further from the comment's start index.
+    const block = src.slice(pillIdx, pillIdx + 10200);
 
     // Same guard shape as the spot pill (spot >= sMin && spot <= sMax),
     // plus the curve must actually be resolved.
@@ -298,10 +309,12 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     // 2026-11-29 tone-down follow-up (operator: "too overpowering") —
     // the ring now uses its OWN softened colour (`expRingVar`, the
     // app-wide 0.55-alpha border tokens), not the pill's full-
-    // strength fill colour (`expFillVar`) any more.
+    // strength fill colour (`expFillVar`) any more. Stroke-width
+    // 1.25 → 1.4 (2026-11-30 low-light follow-up, same moderate bump
+    // as the Day P&L pill's own ring).
     expect(expRingBlock).toMatch(/stroke=\{expRingVar\}/);
     expect(expRingBlock).not.toMatch(/stroke=\{expFillVar\}/);
-    expect(expRingBlock).toMatch(/stroke-width="1\.25"/);
+    expect(expRingBlock).toMatch(/stroke-width="1\.4"/);
     expect(expRingBlock).toMatch(/vector-effect="non-scaling-stroke"/);
 
     const expIdx = src.indexOf('class="payoff-exp-pill"', expRingIdx + 1);
@@ -309,8 +322,10 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     const expBlock = src.slice(expIdx, expIdx + 400);
     expect(expBlock).toMatch(/fill=\{expFillVar\}/);
     // Same tone-down follow-up — the fill colour token is unchanged,
-    // only softened via fill-opacity.
-    expect(expBlock).toMatch(/fill-opacity="0\.88"/);
+    // only softened via fill-opacity. Raised 0.88 → 0.96 by the
+    // 2026-11-30 low-light follow-up (operator: hard to read "in no
+    // light condition").
+    expect(expBlock).toMatch(/fill-opacity="0\.96"/);
     expect(expBlock).not.toMatch(/fill="var\(--algo-sky-bg-strong/);
     expect(expBlock).not.toMatch(/fill="#7dd3fc"/);
     expect(expBlock).not.toMatch(/stroke="#7dd3fc"/);
@@ -414,11 +429,13 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     // spot pill stays fully opaque (untouched reference design). The
     // Exp pill's own threshold was lowered from >0.9 to >0.8 for the
     // 2026-11-29 tone-down follow-up (operator: "too overpowering"),
-    // which gave it `fill-opacity="0.88"` — still comfortably "near-
-    // opaque, not a wash" (a wash token like `--algo-sky-bg-strong`
-    // sits around 0.20-0.22 alpha, an order of magnitude lower).
+    // which gave it `fill-opacity="0.88"`; raised again to 0.96 by the
+    // 2026-11-30 low-light follow-up. Either way, still comfortably
+    // "near-opaque, not a wash" (a wash token like
+    // `--algo-sky-bg-strong` sits around 0.20-0.22 alpha, an order of
+    // magnitude lower).
     expect(alphaOf(spotPillStyle.fill), 'top pill fill must be solid/opaque').toBeGreaterThan(0.9);
-    expect(alphaOf(expPillStyle.fill), 'bottom pill fill must still be near-opaque (tone-down to 0.88, not a wash)').toBeGreaterThan(0.8);
+    expect(alphaOf(expPillStyle.fill), 'bottom pill fill must still be near-opaque, not a wash').toBeGreaterThan(0.8);
 
     // Both pills' text is dark navy, reading against their own bright
     // solid fill — no more bright-on-dark wash text on the bottom pill.
@@ -434,9 +451,10 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     // Border weight is DELIBERATELY no longer identical as of the
     // 2026-11-29 tone-down follow-up — the spot pill's ring stays at
     // its original 1.5 (untouched reference design), while the Exp
-    // pill's own ring was trimmed to 1.25 as part of softening it.
-    // The real invariant left to check is just that both still have a
-    // real, visible, non-zero border.
+    // pill's own ring was trimmed to 1.25, then raised slightly to 1.4
+    // by the 2026-11-30 low-light follow-up — still below the spot
+    // pill's own 1.5. The real invariant left to check is just that
+    // both still have a real, visible, non-zero border.
     expect(parseFloat(expRingStyle.strokeWidth), 'bottom pill ring must still have a real visible width').toBeGreaterThan(1);
     expect(parseFloat(expRingStyle.strokeWidth), 'bottom pill ring width should be trimmed below the spot pill\'s own 1.5').toBeLessThan(parseFloat(spotRingStyle.strokeWidth));
 

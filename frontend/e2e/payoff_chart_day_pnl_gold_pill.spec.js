@@ -116,6 +116,17 @@ function flatCurve(expiryValue, todayValue, spotCenter) {
 async function gotoNiftyStrategy(page, { expPnl, todayPnl, spot = 20000 }) {
   await loginAsAdmin(page);
   await blockLiveTicks(page);
+  // Pin the browser clock to the day BEFORE the mocked expiry below
+  // (2026-11-27) — matches the fixture's own `dte: 1`. Without this, a
+  // real "now" that has drifted past the mocked expiry (as it eventually
+  // always will) makes the frontend's own expiry-freeze filter exclude
+  // this leg before the mocked /api/options/strategy-analytics response
+  // is ever consumed, leaving the client-side stub curve active
+  // (LEGS stays "0" forever, every LIVE test in this file times out
+  // waiting for it). `setFixedTime` only freezes Date.now()/new Date() —
+  // all real timers/polling keep running normally, unlike clock.install's
+  // default paused mode.
+  await page.clock.setFixedTime(new Date('2026-11-26T10:00:00+05:30'));
 
   const SYM = 'NIFTY26NOV20000CE';
   await mockCommonEndpoints(page, {
@@ -171,12 +182,14 @@ test.describe('Payoff chart — gold Day P&L bottom-of-spot-line decoration (202
     const pillBlock = src.slice(pillIdx, pillIdx + 250);
     // Solid amber fill — same token the rest of this chart already
     // uses for amber (today curve, breakeven markers, net-cost line).
-    // 2026-11-29 tone-down follow-up: fill-opacity="0.88" softens it
-    // slightly (operator: "too overpowering") — still the SAME fill
-    // colour token, not a wash, and still well above WCAG's contrast
-    // floor (see this pill's own in-file comment for the numbers).
+    // 2026-11-29 tone-down follow-up: fill-opacity softened to 0.88
+    // (operator: "too overpowering"); 2026-11-30 low-light follow-up:
+    // raised to 0.96 (operator: hard to read "in no light condition") —
+    // still the SAME fill colour token either way, not a wash, and
+    // still well above WCAG's contrast floor (see this pill's own
+    // in-file comment for the numbers).
     expect(pillBlock).toMatch(/fill="var\(--algo-amber, #fbbf24\)"/);
-    expect(pillBlock).toMatch(/fill-opacity="0\.88"/);
+    expect(pillBlock).toMatch(/fill-opacity="0\.96"/);
     // No translucent wash token, and no stroke on the pill's own edge
     // (the border is the separate ring element, asserted below).
     expect(pillBlock).not.toMatch(/--algo-amber-bg/);
@@ -191,9 +204,11 @@ test.describe('Payoff chart — gold Day P&L bottom-of-spot-line decoration (202
     expect(ringBlock).toMatch(/fill="none"/);
     // Ring colour softened to the app-wide 0.55-alpha border token
     // (same hue, not a new colour) — see this pill's own comment.
+    // Stroke-width 1.25 → 1.4 (2026-11-30 low-light follow-up, same
+    // moderate bump as the fill-opacity above).
     expect(ringBlock).toMatch(/stroke="var\(--algo-amber-border, rgba\(251,191,36,0\.55\)\)"/);
     expect(ringBlock).not.toMatch(/stroke="var\(--algo-amber, #fbbf24\)"/);
-    expect(ringBlock).toMatch(/stroke-width="1\.25"/);
+    expect(ringBlock).toMatch(/stroke-width="1\.4"/);
     expect(ringBlock).toMatch(/vector-effect="non-scaling-stroke"/);
 
     const textIdx = src.indexOf('class="payoff-day-pnl-pill-text"');
@@ -307,9 +322,10 @@ test.describe('Payoff chart — gold Day P&L bottom-of-spot-line decoration (202
     // uses — never a bare-hex string comparison). Threshold lowered
     // from >0.9 to >0.8 for the 2026-11-29 tone-down follow-up
     // (operator: "too overpowering"), which gave this pill `fill-
-    // opacity="0.88"` — still well clear of a wash token's own alpha
-    // (~0.20-0.22), just no longer fully opaque.
-    expect(alphaOf(pillStyle.fill), 'gold pill fill must still be near-opaque (tone-down to 0.88, not a wash)').toBeGreaterThan(0.8);
+    // opacity="0.88"` — raised again to 0.96 by the 2026-11-30
+    // low-light follow-up. Either way, still well clear of a wash
+    // token's own alpha (~0.20-0.22).
+    expect(alphaOf(pillStyle.fill), 'gold pill fill must still be near-opaque').toBeGreaterThan(0.8);
     // Dark text against the bright fill (same as the spot pill).
     expect(luminanceOf(textStyle.fill), 'gold pill text must be dark').toBeLessThan(0.3);
     // Real, visible border on the separate ring, not the pill itself.
