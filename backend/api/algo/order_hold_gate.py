@@ -72,17 +72,29 @@ async def record_held_order(category: HoldCategory, *, account: str, symbol: str
     SAME leg — the legacy prod-only `bg-expiry` background task, its own
     30-min re-scan loop, and the agent-engine's `expiry-day-itm-auto-
     close`. Without a check here each one wrote its own HELD row for the
-    same (account, symbol, exchange, side); `release_held_order` only
-    verifies the live position still matches the HELD qty before
+    same (account, symbol, exchange, side, product); `release_held_order`
+    only verifies the live position still matches the HELD qty before
     chasing, which a SECOND duplicate row also still passes (the
     position hasn't moved yet, since the first chase hasn't filled) —
     releasing both placed two real closes, the second of which flips the
     position. Before inserting, this now locks and returns the id of an
     existing not-yet-resolved HELD row for the same (account, symbol,
-    exchange, side) instead of creating a second one. Category is
-    deliberately NOT part of the match — two different categories
-    holding the exact same leg+side is the same real-world hazard this
-    guard exists to prevent, not a legitimate distinct case.
+    exchange, side, product) instead of creating a second one. Category
+    is deliberately NOT part of the match — two different categories
+    holding the exact same leg+side+product is the same real-world
+    hazard this guard exists to prevent, not a legitimate distinct case.
+
+    `product` IS part of the match (2026-11-29 fix, audit finding R5) —
+    unlike category, two DIFFERENT products on the same leg+side are
+    genuinely separate positions on the broker's own books (e.g. a
+    symbol held under both NRML and MIS produces two independent
+    `OptionPosition` rows in `expiry.py`). Without this, the second
+    product's call here found the first product's existing HELD row and
+    returned ITS id instead of creating a genuinely separate hold — the
+    second product's close was silently absorbed into the first's row
+    and never itself staged, even once the companion
+    `_exp_leg_in_flight_this_session()` in-flight guard (above this
+    call, in `close_positions()`'s loop) was ALSO made product-aware.
     """
     from sqlalchemy import select
     from backend.api.database import async_session
@@ -98,6 +110,7 @@ async def record_held_order(category: HoldCategory, *, account: str, symbol: str
                     AlgoOrder.symbol == symbol,
                     AlgoOrder.exchange == exchange,
                     AlgoOrder.transaction_type == side,
+                    AlgoOrder.product == product,
                     AlgoOrder.status == "HELD",
                 )
                 .with_for_update()

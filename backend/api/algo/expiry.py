@@ -1269,7 +1269,8 @@ class ExpiryEngine:
                 txn = "SELL" if effective > 0 else "BUY"
                 qty = abs(effective)
                 if await _exp_leg_in_flight_this_session(pos.account, pos.tradingsymbol,
-                                                          pos.exchange, txn):
+                                                          pos.exchange, txn,
+                                                          product=pos.product):
                     logger.info(
                         f"Expiry: {pos.tradingsymbol} ({pos.account}) already has an "
                         f"unresolved order this session (HELD/OPEN/CANCEL_FAILED) — "

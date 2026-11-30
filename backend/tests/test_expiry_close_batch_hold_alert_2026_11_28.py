@@ -64,7 +64,7 @@ def _patches(held_ids=None):
         _next_id[0] += 1
         return _next_id[0]
 
-    async def _not_in_flight(account, symbol, exchange, side):
+    async def _not_in_flight(account, symbol, exchange, side, product=None):
         return False
 
     return (
@@ -300,7 +300,7 @@ class TestClosePositionsBatchesOneAlertPerCall:
                 return 401
             raise RuntimeError("simulated DB failure on second leg")
 
-        async def _not_in_flight(account, symbol, exchange, side):
+        async def _not_in_flight(account, symbol, exchange, side, product=None):
             return False
 
         with patch("backend.api.algo.expiry._exp_leg_in_flight_this_session", new=_not_in_flight), \

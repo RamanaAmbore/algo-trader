@@ -23,13 +23,29 @@ _EXP_IN_FLIGHT_STATUSES = ("HELD", "OPEN", "CANCEL_FAILED")
 
 async def _exp_leg_in_flight_this_session(
     account: str, symbol: str, exchange: str, side: str,
+    product: "str | None" = None,
 ) -> bool:
-    """True when this exact (account, symbol, exchange, side) already
-    has an unresolved `AlgoOrder` from the CURRENT trading session (see
-    `expiry_freeze.session_date_of`) — status `HELD` (staged, awaiting
-    operator release), `OPEN` (released and actively chasing, or a
-    live chase placed directly when hold is off), or `CANCEL_FAILED`
-    (a cancel attempt that may still leave the broker order resting).
+    """True when this exact (account, symbol, exchange, side[, product])
+    already has an unresolved `AlgoOrder` from the CURRENT trading
+    session (see `expiry_freeze.session_date_of`) — status `HELD`
+    (staged, awaiting operator release), `OPEN` (released and actively
+    chasing, or a live chase placed directly when hold is off), or
+    `CANCEL_FAILED` (a cancel attempt that may still leave the broker
+    order resting).
+
+    `product` (2026-11-29 fix, audit finding R5) — optional; `None`
+    (the default) means "match on identity alone, regardless of
+    product", the exact pre-existing behaviour every caller/test that
+    doesn't pass it keeps unchanged. A symbol legitimately held under
+    TWO products at once (e.g. NRML and MIS) produces two independent
+    `OptionPosition` rows in `expiry.py:scan_positions()`'s own book —
+    without a product dimension here, the first product's leg being
+    staged/chasing made this check return True for the SECOND product's
+    leg too (same account/symbol/exchange/side), silently skipping it
+    at the `continue` in `close_positions()`'s loop. Passing `product`
+    narrows the match so both product legs are tracked and staged/
+    closed independently, matching `record_held_order()`'s own,
+    identically-motivated `product` dedup fix.
 
     2026-11-22 fix (see `expiry.py:close_positions()`'s own docstring
     for the full incident this closes): `record_held_order()`'s own
@@ -88,15 +104,18 @@ async def _exp_leg_in_flight_this_session(
     from backend.api.models import AlgoOrder
     from backend.api.algo.expiry_freeze import session_date_of
     try:
+        _filters = [
+            AlgoOrder.account == account,
+            AlgoOrder.symbol == symbol,
+            AlgoOrder.exchange == exchange,
+            AlgoOrder.transaction_type == side,
+            AlgoOrder.status.in_(_EXP_IN_FLIGHT_STATUSES),
+        ]
+        if product is not None:
+            _filters.append(AlgoOrder.product == product)
         async with async_session() as s:
             rows = (await s.execute(
-                select(AlgoOrder).where(
-                    AlgoOrder.account == account,
-                    AlgoOrder.symbol == symbol,
-                    AlgoOrder.exchange == exchange,
-                    AlgoOrder.transaction_type == side,
-                    AlgoOrder.status.in_(_EXP_IN_FLIGHT_STATUSES),
-                )
+                select(AlgoOrder).where(*_filters)
             )).scalars().all()
         if not rows:
             return False

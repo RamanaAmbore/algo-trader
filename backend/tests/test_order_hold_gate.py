@@ -307,3 +307,118 @@ def test_record_held_order_same_category_dedup_is_unaffected(monkeypatch):
     mock_session.commit.assert_not_called()
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# R5 (2026-11-29 audit fix) — `product` IS part of the dedup match, unlike
+# category. Two different products on the same (account, symbol, exchange,
+# side) are genuinely separate positions and must get independent HELD
+# rows, never one absorbed into the other's.
+# ─────────────────────────────────────────────────────────────────────────
+
+def _extract_eq_where_params(stmt) -> dict:
+    """Walk a `select(...).where(col == val, ...)` statement's WHERE
+    clause and return {column_key: bound_value} — used so the fake
+    session below can filter on the SAME predicate `record_held_order`
+    actually issues, rather than ignoring it like `_dedup_session`
+    above (which returns one canned row regardless of WHERE content —
+    fine for the pre-existing tests, but would make a product-dimension
+    test vacuously true)."""
+    out: dict = {}
+
+    def _walk(clause):
+        if hasattr(clause, "clauses"):
+            for sub in clause.clauses:
+                _walk(sub)
+            return
+        try:
+            out[clause.left.key] = clause.right.value
+        except AttributeError:
+            pass
+
+    _walk(stmt.whereclause)
+    return out
+
+
+def _product_aware_dedup_session(existing_rows: list):
+    """Fake session whose `execute()` filters `existing_rows` (plain
+    dicts) by the REAL WHERE-clause params of the SELECT
+    `record_held_order` issues, returning the first match as a
+    MagicMock row — or None when nothing matches."""
+    mock_session = AsyncMock()
+    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session.__aexit__ = AsyncMock(return_value=False)
+    mock_session.add = MagicMock()
+    mock_session.commit = AsyncMock()
+
+    async def _execute(stmt):
+        params = _extract_eq_where_params(stmt)
+        match = None
+        for row in existing_rows:
+            if all(row.get(k) == v for k, v in params.items()):
+                match = row
+                break
+        result = MagicMock()
+        scalars = MagicMock()
+        scalars.first.return_value = (
+            MagicMock(id=match["id"], detail=match.get("detail", ""),
+                      hold_json=match.get("hold_json"))
+            if match is not None else None
+        )
+        result.scalars.return_value = scalars
+        return result
+
+    mock_session.execute = AsyncMock(side_effect=_execute)
+    return mock_session
+
+
+def test_record_held_order_dedup_is_product_aware_two_products_get_two_rows(monkeypatch):
+    """A symbol held under BOTH NRML and MIS must get TWO independent
+    HELD rows — the NRML leg's existing row must never absorb the MIS
+    leg's close (and vice versa)."""
+    existing_nrml_row = {
+        "id": 501, "account": "ZG0790", "symbol": "CRUDEOIL26OCT8600CE",
+        "exchange": "MCX", "transaction_type": "SELL", "product": "NRML",
+        "status": "HELD", "detail": "HELD: NRML leg", "hold_json": None,
+    }
+    mock_session = _product_aware_dedup_session([existing_nrml_row])
+    monkeypatch.setattr("backend.api.database.async_session", lambda: mock_session)
+
+    with patch("backend.api.algo.order_events.write_event", new_callable=AsyncMock) as mock_write:
+        # The MIS leg (DIFFERENT product, same everything else) must NOT
+        # find the NRML row — add() must be called, a genuinely new row
+        # inserted (its id comes from the ORM-assigned row.id after
+        # commit, which this fake session doesn't model — asserting
+        # `add` was called, and that NO existing row was absorbed, is
+        # the correct-level assertion here).
+        mock_session.add.side_effect = lambda row: setattr(row, "id", 999)
+        row_id = asyncio.run(gate.record_held_order(
+            HoldCategory.EXPIRY_CLOSE, account="ZG0790", symbol="CRUDEOIL26OCT8600CE",
+            exchange="MCX", side="SELL", qty=5, product="MIS", reason="expiry close"))
+
+    assert row_id == 999, "MIS leg must insert a genuinely new row, not absorb the NRML one"
+    mock_session.add.assert_called_once()
+    mock_write.assert_called_once()  # "held" timeline event for the new row
+
+
+def test_record_held_order_dedup_still_absorbs_same_product_re_fire(monkeypatch):
+    """Regression guard: the ORIGINAL 2026-10-29 same-product re-fire
+    case (three sources legitimately trying to hold the identical leg)
+    must still dedup to the existing row — this fix narrows the match
+    by product, it does not remove the dedup itself."""
+    existing_nrml_row = {
+        "id": 501, "account": "ZG0790", "symbol": "CRUDEOIL26OCT8600CE",
+        "exchange": "MCX", "transaction_type": "SELL", "product": "NRML",
+        "status": "HELD", "detail": "HELD: NRML leg", "hold_json": None,
+    }
+    mock_session = _product_aware_dedup_session([existing_nrml_row])
+    monkeypatch.setattr("backend.api.database.async_session", lambda: mock_session)
+
+    with patch("backend.api.algo.order_events.write_event", new_callable=AsyncMock) as mock_write:
+        row_id = asyncio.run(gate.record_held_order(
+            HoldCategory.EXPIRY_CLOSE, account="ZG0790", symbol="CRUDEOIL26OCT8600CE",
+            exchange="MCX", side="SELL", qty=5, product="NRML", reason="expiry close"))
+
+    assert row_id == 501
+    mock_session.add.assert_not_called()
+    mock_write.assert_not_called()
+
+

@@ -411,7 +411,7 @@ async def test_close_positions_records_held_order_with_expiry_close_category():
 
     mock_record = AsyncMock(return_value=123)
 
-    async def _not_in_flight(account, symbol, exchange, side):
+    async def _not_in_flight(account, symbol, exchange, side, product=None):
         return False
 
     with patch("backend.api.algo.expiry._exp_leg_in_flight_this_session", new=_not_in_flight), \
@@ -807,7 +807,7 @@ async def test_expiry_auto_close_holds_not_chases_real_path_at_60min_window():
     agent.slug = "expiry-day-itm-auto-close"
     agent.id = 42
 
-    async def _not_in_flight(account, symbol, exchange, side):
+    async def _not_in_flight(account, symbol, exchange, side, product=None):
         return False
 
     with patch("backend.api.algo.expiry.timestamp_indian", return_value=frozen_now), \
@@ -879,7 +879,7 @@ async def test_expiry_auto_close_chases_when_operator_releases_the_hold():
         transaction_type="SELL", quantity=1, status=ChaseStatus.FILLED,
     )
 
-    async def _not_in_flight(account, symbol, exchange, side):
+    async def _not_in_flight(account, symbol, exchange, side, product=None):
         return False
 
     with patch("backend.api.algo.expiry.timestamp_indian", return_value=frozen_now), \
@@ -1091,6 +1091,93 @@ class TestExpLegInFlightThisSession:
         ))
         assert result is False
 
+    def _mock_db_session_filtering_by_product(self, rows_by_product: dict):
+        """Fake session whose `execute()` actually honours an
+        `AlgoOrder.product == <value>` predicate (when present in the
+        WHERE clause), unlike `_mock_db_session_with_rows`'s canned
+        list — needed to meaningfully test the `product` dimension
+        itself rather than a vacuous pass."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        def _execute(stmt):
+            wc = stmt.whereclause
+            product_filter = None
+
+            def _walk(clause):
+                nonlocal product_filter
+                if hasattr(clause, "clauses"):
+                    for sub in clause.clauses:
+                        _walk(sub)
+                    return
+                try:
+                    if clause.left.key == "product":
+                        product_filter = clause.right.value
+                except AttributeError:
+                    pass
+            _walk(wc)
+
+            rows = rows_by_product.get(product_filter, []) if product_filter is not None \
+                else [r for rs in rows_by_product.values() for r in rs]
+            scalars = MagicMock()
+            scalars.all.return_value = rows
+            result = MagicMock()
+            result.scalars.return_value = scalars
+            return result
+
+        mock_session = MagicMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=False)
+        mock_session.execute = AsyncMock(side_effect=_execute)
+        return mock_session
+
+    def test_product_none_preserves_old_unfiltered_behaviour(self, monkeypatch):
+        """The default (no `product` passed) must keep matching ANY
+        product for this identity — every pre-existing caller/test that
+        omits it keeps behaving exactly as before this fix."""
+        from types import SimpleNamespace
+        from datetime import datetime, timezone
+        from backend.api.algo.expiry import _exp_leg_in_flight_this_session
+
+        row = SimpleNamespace(status="HELD", created_at=datetime.now(timezone.utc))
+        mock_session = self._mock_db_session_filtering_by_product({"MIS": [row]})
+        monkeypatch.setattr("backend.api.database.async_session", lambda: mock_session)
+
+        result = asyncio.run(_exp_leg_in_flight_this_session(
+            "ZG0790", "CRUDEOIL26NOV5500CE", "MCX", "SELL",
+        ))
+        assert result is True
+
+    def test_product_aware_does_not_block_a_different_products_leg(self, monkeypatch):
+        """R5 fix: an in-flight NRML leg must never block a check for
+        the SAME symbol/side's MIS leg — they are genuinely separate
+        positions."""
+        from types import SimpleNamespace
+        from datetime import datetime, timezone
+        from backend.api.algo.expiry import _exp_leg_in_flight_this_session
+
+        row = SimpleNamespace(status="HELD", created_at=datetime.now(timezone.utc))
+        mock_session = self._mock_db_session_filtering_by_product({"NRML": [row]})
+        monkeypatch.setattr("backend.api.database.async_session", lambda: mock_session)
+
+        result = asyncio.run(_exp_leg_in_flight_this_session(
+            "ZG0790", "CRUDEOIL26NOV5500CE", "MCX", "SELL", product="MIS",
+        ))
+        assert result is False, "a different product's in-flight row must never block this leg"
+
+    def test_product_aware_still_blocks_the_matching_products_leg(self, monkeypatch):
+        from types import SimpleNamespace
+        from datetime import datetime, timezone
+        from backend.api.algo.expiry import _exp_leg_in_flight_this_session
+
+        row = SimpleNamespace(status="HELD", created_at=datetime.now(timezone.utc))
+        mock_session = self._mock_db_session_filtering_by_product({"NRML": [row]})
+        monkeypatch.setattr("backend.api.database.async_session", lambda: mock_session)
+
+        result = asyncio.run(_exp_leg_in_flight_this_session(
+            "ZG0790", "CRUDEOIL26NOV5500CE", "MCX", "SELL", product="NRML",
+        ))
+        assert result is True
+
     def test_db_error_fails_toward_skipping_true(self, monkeypatch):
         """Opposite failure direction from the sibling cancel-suppression
         check in actions_live.py (which fails open/False, since it only
@@ -1132,7 +1219,7 @@ class TestClosePositionsSkipsInFlightLegs:
             ltp=80.0, residual_qty=1,
         )
 
-        async def _fake_in_flight(account, symbol, exchange, side):
+        async def _fake_in_flight(account, symbol, exchange, side, product=None):
             return symbol == "CRUDEOIL26NOV5500CE"
 
         # 2026-11-23 fix (Part C): a real agent_id is required so
@@ -1175,7 +1262,7 @@ class TestClosePositionsSkipsInFlightLegs:
             ltp=120.0, residual_qty=1,
         )
 
-        async def _always_in_flight(account, symbol, exchange, side):
+        async def _always_in_flight(account, symbol, exchange, side, product=None):
             return True
 
         engine = ExpiryEngine()

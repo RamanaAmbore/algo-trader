@@ -922,7 +922,7 @@ class TestClosePositionsReleasePolicyWiring:
             expiry=date.today(), quantity=1, product="NRML", residual_qty=1,
         )
 
-        async def _not_in_flight(account, symbol, exchange, side):
+        async def _not_in_flight(account, symbol, exchange, side, product=None):
             return False
 
         with patch("backend.api.algo.expiry._exp_leg_in_flight_this_session", new=_not_in_flight), \
@@ -945,7 +945,7 @@ class TestClosePositionsReleasePolicyWiring:
             expiry=date.today(), quantity=1, product="NRML", residual_qty=1,
         )
 
-        async def _not_in_flight(account, symbol, exchange, side):
+        async def _not_in_flight(account, symbol, exchange, side, product=None):
             return False
 
         with patch("backend.api.algo.expiry._exp_leg_in_flight_this_session", new=_not_in_flight), \
@@ -977,7 +977,7 @@ class TestClosePositionsReleasePolicyWiring:
             expiry=date.today(), quantity=1, product="NRML", residual_qty=1,
         )
 
-        async def _not_in_flight(account, symbol, exchange, side):
+        async def _not_in_flight(account, symbol, exchange, side, product=None):
             return False
 
         with patch("backend.api.algo.expiry._exp_leg_in_flight_this_session", new=_not_in_flight), \
@@ -1003,7 +1003,7 @@ class TestClosePositionsReleasePolicyWiring:
             expiry=date.today(), quantity=1, product="NRML", residual_qty=1,
         )
 
-        async def _not_in_flight(account, symbol, exchange, side):
+        async def _not_in_flight(account, symbol, exchange, side, product=None):
             return False
 
         with patch("backend.api.algo.expiry._exp_leg_in_flight_this_session", new=_not_in_flight), \
@@ -1034,7 +1034,7 @@ class TestExpiryCloseCancelSuppression:
             expiry=date.today(), quantity=1, product="NRML", residual_qty=1,
         )
 
-        async def _not_in_flight(account, symbol, exchange, side):
+        async def _not_in_flight(account, symbol, exchange, side, product=None):
             return False
 
         cancel_check = AsyncMock(return_value=True)
@@ -1069,7 +1069,7 @@ class TestExpiryCloseCancelSuppression:
             expiry=date.today(), quantity=1, product="NRML", residual_qty=1,
         )
 
-        async def _not_in_flight(account, symbol, exchange, side):
+        async def _not_in_flight(account, symbol, exchange, side, product=None):
             return False
 
         async def _boom(*a, **kw):
@@ -1113,7 +1113,7 @@ class TestExpiryCloseHoldStagingAlert:
             expiry=date.today(), quantity=1, product="NRML", residual_qty=1,
         )
 
-        async def _not_in_flight(account, symbol, exchange, side):
+        async def _not_in_flight(account, symbol, exchange, side, product=None):
             return False
 
         alert_mock = AsyncMock()
@@ -1150,7 +1150,7 @@ class TestExpiryCloseHoldStagingAlert:
             expiry=date.today(), quantity=1, product="NRML", residual_qty=1,
         )
 
-        async def _not_in_flight(account, symbol, exchange, side):
+        async def _not_in_flight(account, symbol, exchange, side, product=None):
             return False
 
         alert_mock = AsyncMock()
