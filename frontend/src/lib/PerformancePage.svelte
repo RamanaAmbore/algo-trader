@@ -1780,14 +1780,24 @@
   // `pinned` field's string literal to `string` when inferring the
   // resulting union type) — the helper's own return type already
   // carries the correct `'left'` literal, so the caller needs no cast.
+  // 2026-11-29 (operator: "for historical performance make sure account and
+  // month are pinned have similar background. reduce the two columns by
+  // 40%.") — both pinned via `pinColumnsThrough(..., 'month')` (pins every
+  // column up to and including Month); Month gets the same opaque
+  // `ag-col-fill` base class Account already carries (not the full
+  // `acctFill`/`ag-col-acct` combo — that class also drives the per-account
+  // colour-stripe renderer, which has no meaning for a Month cell), so the
+  // two pinned columns show the identical background fill with no
+  // bleed-through. Widths are 60% of the prior 84/72 and 92 values.
   const _histColDefs = $derived.by(() => pinColumnsThrough([
     {
-      field: 'account', headerName: 'Account', width: 84, minWidth: 72,
+      field: 'account', headerName: 'Account', width: 50, minWidth: 43,
       cellClass: acctFill, headerClass: acctFill,
       cellRenderer: acctCellRenderer, cellStyle: acctCellStyle,
     },
     {
-      field: 'month', headerName: 'Month', flex: 1, minWidth: 92,
+      field: 'month', headerName: 'Month', width: 55, minWidth: 55,
+      cellClass: 'ag-col-fill', headerClass: 'ag-col-fill',
       valueFormatter: ({ value }) => formatMonthLabel(value),
     },
     ...HIST_PNL_SEGMENTS.flatMap((seg) => [
@@ -1795,7 +1805,7 @@
       _histLeafCol(`${seg}_net`,   _HIST_SEG_HEADER[seg].net),
     ]),
     _histLeafCol('total', 'Total'),
-  ], 'account'));
+  ], 'month'));
 
   /** One pinned grand-Total row — see `buildTotalsRow()`'s own
    *  docstring (historicalPnlByMonth.js) for the Gross "include what's
