@@ -2107,13 +2107,14 @@
      _canViewHistoricalPnl above — matching the Breakdown grids' own
      "always in the DOM" convention, same as every other grid on this
      page. Not tied to the Positions/Holdings tab toggle above —
-     always its own standalone section once visible. showControls is
-     explicitly TRUE here (not showGridControls, which the public
-     /performance mount sets false for the book-view grids) — kept from
-     before this fix; Search/Fullscreen/Download now show for every
-     viewer of this card, including anonymous ones, which is an open
-     question worth revisiting for consistency with the other grids,
-     not addressed here. The shared page-level AccountMultiSelect
+     always its own standalone section once visible. showControls now
+     reads `showGridControls` (audit fix, 2026-11-29) — it used to be
+     hardcoded `true`, the only card on this page whose Search/
+     Fullscreen/Download showed for every viewer including anonymous
+     ones (every sibling card already reads `showGridControls`, which
+     the public /performance mount sets false). That mismatch also
+     meant an anonymous visitor could CSV-export this card when no
+     other card allowed it. The shared page-level AccountMultiSelect
      (above) still drives this container's `accounts=` filter — see
      `selectedAccounts` in `_loadHistoricalPnl`. -->
 {#if _canViewHistoricalPnl}
@@ -2124,7 +2125,7 @@
       bind:isFullscreen={_fsHistPnl}
       bind:filter={_histSearch}
       label="Historical Performance"
-      showControls={true}
+      showControls={showGridControls}
       loading={_histLoading}
       onDownload={() => histPnlGrid?.exportDataAsCsv({
         fileName: 'historical-performance.csv',

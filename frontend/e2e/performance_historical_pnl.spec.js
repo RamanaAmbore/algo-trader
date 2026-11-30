@@ -625,12 +625,13 @@ test.describe('PerformancePage — Historical Performance container', () => {
 //
 // `showGridControls={false}` on the ONLY mount point
 // (src/routes/(public)/performance/+page.svelte) means a live
-// UI-driven filter test for the two Summary grids — and, after the
-// companion "Historical card controls now match siblings" fix lands,
-// for the Historical grid too — would always skip vacuously (same
-// constraint documented in day_pnl_market_pulse_pinned_rows.spec.js).
-// This is a static source-code guard instead, following that exact
-// precedent, extended to all three grids this fix touches.
+// UI-driven filter test for all three grids would skip vacuously —
+// the Historical card's own Search box is ALSO now gated on
+// `showGridControls` (see the "control visibility matches siblings"
+// fix below), not hardcoded visible any more (same constraint
+// documented in day_pnl_market_pulse_pinned_rows.spec.js). This is a
+// static source-code guard instead, following that exact precedent,
+// extended to all three grids this fix touches.
 test.describe('PerformancePage — Summary + Historical pinned TOTAL row wiring (static SSOT guard)', () => {
   const PERF_SRC = fs.readFileSync(
     path.resolve(process.cwd(), 'src/lib/PerformancePage.svelte'),
@@ -665,5 +666,53 @@ test.describe('PerformancePage — Summary + Historical pinned TOTAL row wiring 
   test('the Historical data-refresh effect routes through _applyPinnedTotal, never a direct setGridOption bypass', () => {
     expect(PERF_SRC).toMatch(/_applyPinnedTotal\(histPnlGrid,\s*_histPinnedRows\)/);
     expect(PERF_SRC).not.toMatch(/histPnlGrid\.setGridOption\('pinnedBottomRowData'/);
+  });
+});
+
+// ── Audit fix (2026-11-29, P2) — Historical card control visibility now
+// matches every sibling card ────────────────────────────────────────────
+//
+// The Historical card hardcoded `showControls={true}` on its CardHeader
+// while every other card on this page (both Summary cards, both
+// Breakdown cards) reads `showControls={showGridControls}` — `false` on
+// the public /performance mount. That made Historical the only card an
+// anonymous visitor could Search, Fullscreen, or CSV-export. Fixed by
+// reading `showGridControls` like its siblings.
+test.describe('PerformancePage — Historical card control visibility matches siblings', () => {
+  test.beforeEach(async ({ page }) => {
+    await mockEverything(page);
+    await loginAsAdmin(page);
+  });
+
+  test('on the public page, Historical has no Search/Fullscreen/Download controls, same as Summary and Breakdown', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    await expect(page.getByText('Historical Performance', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
+
+    // Historical's own controls — must be absent now, like every sibling.
+    await expect(page.getByLabel('Toggle Historical Performance symbol filter')).toHaveCount(0);
+    await expect(page.getByLabel('Download Historical Performance as CSV')).toHaveCount(0);
+    await expect(page.getByLabel('Expand Historical Performance to fullscreen')).toHaveCount(0);
+
+    // Siblings already hide theirs — confirms "matches siblings", not a
+    // coincidence of this one card's own markup.
+    await expect(page.getByLabel('Toggle Positions symbol filter')).toHaveCount(0);
+    await expect(page.getByLabel('Download Positions as CSV')).toHaveCount(0);
+    await expect(page.getByLabel('Toggle Positions Summary symbol filter')).toHaveCount(0);
+    await expect(page.getByLabel('Download Positions Summary as CSV')).toHaveCount(0);
+  });
+
+  test('static guard: the Historical CardHeader reads showGridControls, not a hardcoded true', () => {
+    const PERF_SRC = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/lib/PerformancePage.svelte'),
+      'utf-8'
+    );
+    // Scoped to the Historical Performance CardHeader block specifically
+    // (title="Historical Performance" ... showControls=...), not just
+    // "showControls appears somewhere in the file".
+    expect(PERF_SRC).toMatch(
+      /title="Historical Performance"[\s\S]{0,300}?showControls=\{showGridControls\}/
+    );
+    expect(PERF_SRC).not.toMatch(/showControls=\{true\}/);
   });
 });
