@@ -101,7 +101,7 @@ test.describe('automation agent rows — card chrome matches agent-templates .fr
 // the rest of the app's row-text convention (Activity/LogPanel/Config
 // tables use --fs-xs/--fs-sm, not --fs-lg).
 import { loginAsAdmin } from './fixtures/auth.js';
-import { agentKindTrigger, pickAgentKind } from './fixtures/agentKind.js';
+import { agentKindTrigger, pickAgentKind, pickAgentStatus } from './fixtures/agentKind.js';
 
 test.describe('automation agent rows — status-keyed border color + row text size (live render)', () => {
   test.use({ projects: ['chromium-desktop'] });
@@ -162,6 +162,10 @@ test.describe('automation agent rows — status-keyed border color + row text si
     await expect(agentKindTrigger(page)).toBeVisible({ timeout: TIMEOUT });
 
     await pickAgentKind(page, 'agents');
+    // 2026-11-30 — the new "Agent status" dropdown defaults to Active,
+    // which would hide the inactive fixture row below by default; this
+    // test needs BOTH visible at once to compare their border colors.
+    await pickAgentStatus(page, 'all');
     // Playwright's `hasText` string filter is a case-insensitive substring
     // match, so filtering by 'Active Agent...' also matches the row whose
     // name is 'Inactive Agent...' (contains "active" as a substring).

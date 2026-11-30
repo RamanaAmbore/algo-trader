@@ -21,7 +21,7 @@
   import ConsoleTab from '$lib/automation/ConsoleTab.svelte';
   import {
     KIND_CARDS, classifyAgentCardId, groupRowsByGroup, kindCounts,
-    filterAgentRowsByCard,
+    filterAgentRowsByCard, STATUS_FILTERS, filterRowsByStatus,
   } from '$lib/data/automationKinds.js';
   import {
     fetchAgentCatalog, decompileAgent,
@@ -236,11 +236,32 @@
     if (cardId === 'alerts' && !renderers.length) loadRenderers();
   }
 
-  const _cardCounts = $derived(kindCounts(agents));
+  // 2026-11-30 (operator: "one more dropdown for active and inactive...
+  // Active as default... it should have active, inactive, all as
+  // options. the options should apply to action agents or alert agents
+  // based on what is selected") — a SECOND, independent dropdown next to
+  // the kind-card one. `_activeCardRows` below already applies both
+  // filters in sequence (kind first, then status), so switching either
+  // dropdown re-filters the same combined row list — never a separate
+  // code path per kind.
+  let _statusFilter = $state('active');
 
-  /** Every row belonging to the currently-selected card, in its own
-   *  kind's own shape (`AgentInfo` for agents/alerts/templates). */
-  const _activeCardRows = $derived.by(() => filterAgentRowsByCard(agents, _activeCard));
+  function selectStatusFilter(/** @type {string} */ statusId) {
+    _statusFilter = statusId;
+    _expandedRowKey = null;
+  }
+
+  // 2026-11-30 — counts reflect the current status filter too, so
+  // "Action agent (N)" never shows a bigger N than the rows actually
+  // visible under the default Active filter.
+  const _cardCounts = $derived(kindCounts(filterRowsByStatus(agents, _statusFilter)));
+
+  /** Every row belonging to the currently-selected card AND matching
+   *  the currently-selected status filter, in its own kind's own shape
+   *  (`AgentInfo` for agents/alerts/templates). */
+  const _activeCardRows = $derived.by(() =>
+    filterRowsByStatus(filterAgentRowsByCard(agents, _activeCard), _statusFilter)
+  );
 
   /** Rows sorted by `group` (reuses `groupRowsByGroup`'s existing
    *  alphabetical-named-groups-first, ungrouped-bucket-last convention —
@@ -855,6 +876,27 @@
             onValueChange={selectCard}
           />
         </span>
+        <!-- 2026-11-30 (operator: "one more dropdown for active and
+             inactive... make active as default") — filters the SAME
+             row list the kind-select above already narrowed to one
+             card, so it always applies to whichever of Action agent /
+             Alert agent is currently selected, never a fixed kind.
+             `.aw-status-select` narrows the shared `.aw-kind-select`
+             min-width — its longest label ("Inactive") is much shorter
+             than the kind-select's own ("Action agent (NN)"), and on a
+             narrow mobile viewport this header row already relies on
+             `.ch-left`'s `scroll-x` overflow handling (CLAUDE.md: "header
+             overflow is absorbed by a shrinking child, never by wrapping
+             the row") — a tighter floor here means less of the row needs
+             a scroll gesture to read at a glance. -->
+        <span class="aw-kind-select aw-status-select">
+          <Select
+            value={_statusFilter}
+            options={STATUS_FILTERS.map((s) => ({ value: s.id, label: s.label }))}
+            ariaLabel="Agent status"
+            onValueChange={selectStatusFilter}
+          />
+        </span>
       {/if}
     {/snippet}
     {#snippet right()}
@@ -1268,6 +1310,13 @@
     min-width: 5.4rem;
     margin: 1px 0.5rem 1px 0;
     border-radius: 4px;
+  }
+  /* 2026-11-30 — status-select's own labels (Active/Inactive/All) never
+     need the kind-select's wider floor (tuned for "Action agent (NN)");
+     all styling below this still targets `.aw-kind-select` and applies
+     here too, since this span carries both classes. */
+  .aw-status-select {
+    min-width: 3.6rem;
   }
   .aw-kind-select :global(.rbq-select-trigger) {
     /* `height` (not `min-height`) — hard-caps the trigger at the same

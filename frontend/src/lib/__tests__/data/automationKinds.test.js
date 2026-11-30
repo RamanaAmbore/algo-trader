@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   KIND_CARDS, classifyAgentCardId,
   groupRowsByGroup, kindCounts, filterAgentRowsByCard, UNGROUPED_TAB_LABEL,
+  STATUS_FILTERS, filterRowsByStatus,
 } from '$lib/data/automationKinds.js';
 
 // `classifyBracketCardId`, `bracketAgentToTemplateOut`, `bracketRowsFromAgents`
@@ -148,5 +149,53 @@ describe('filterAgentRowsByCard', () => {
       { slug: 'a', kind: 'cycle' },
       { slug: 'c', kind: 'template' },
     ]);
+  });
+});
+
+// 2026-11-30 (operator: "one more dropdown for active and inactive...
+// Active as default... active, inactive, all as options. the options
+// should apply to action agents or alert agents based on what is
+// selected") — the status-filter dropdown sitting alongside the
+// existing kind-card dropdown on the Automation page.
+
+describe('STATUS_FILTERS', () => {
+  it('has exactly active/inactive/all, "active" first (the default)', () => {
+    expect(STATUS_FILTERS.map((s) => s.id)).toEqual(['active', 'inactive', 'all']);
+  });
+});
+
+describe('filterRowsByStatus', () => {
+  const rows = [
+    { slug: 'a', status: 'active' },
+    { slug: 'b', status: 'inactive' },
+    // 'cooldown' is an enabled agent that recently fired and is briefly
+    // quiet — same ON/OFF convention this page's own row toggle label
+    // already uses (`row.status !== 'inactive'`), so it counts as
+    // active, not inactive.
+    { slug: 'c', status: 'cooldown' },
+  ];
+
+  it('"active" keeps every row whose status is NOT "inactive" (active + cooldown)', () => {
+    expect(filterRowsByStatus(rows, 'active').map((r) => r.slug)).toEqual(['a', 'c']);
+  });
+
+  it('"inactive" keeps only status === "inactive"', () => {
+    expect(filterRowsByStatus(rows, 'inactive').map((r) => r.slug)).toEqual(['b']);
+  });
+
+  it('"all" is a no-op — returns the exact same array reference, every row kept', () => {
+    const result = filterRowsByStatus(rows, 'all');
+    expect(result).toBe(rows);
+  });
+
+  it('applies independently of which kind-card already narrowed the rows — this is just the second filter stage, never kind-aware itself', () => {
+    const alertRows = [{ slug: 'x', kind: 'event', status: 'inactive' }];
+    expect(filterRowsByStatus(alertRows, 'active')).toEqual([]);
+    expect(filterRowsByStatus(alertRows, 'inactive')).toEqual(alertRows);
+  });
+
+  it('handles an empty/undefined row list without throwing', () => {
+    expect(filterRowsByStatus([], 'active')).toEqual([]);
+    expect(filterRowsByStatus(undefined, 'active')).toEqual([]);
   });
 });

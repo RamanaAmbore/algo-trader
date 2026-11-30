@@ -113,6 +113,35 @@ export function kindCounts(agentRows) {
   return counts;
 }
 
+/** 2026-11-30 (operator: "one more dropdown for active and inactive...
+ *  Active as default... active, inactive, all as options") — the
+ *  status-filter dropdown sitting alongside the existing kind-card
+ *  (Action agent / Alert agent) dropdown. `'active'` is the default. */
+export const STATUS_FILTERS = [
+  { id: 'active',   label: 'Active' },
+  { id: 'inactive', label: 'Inactive' },
+  { id: 'all',      label: 'All' },
+];
+
+/** Does one Agent row count as "active" for this filter? Reuses the
+ *  EXACT same convention this page's own row-level ON/OFF toggle label
+ *  already uses (`row.status !== 'inactive'`) — a `'cooldown'` row is an
+ *  enabled agent that recently fired and is briefly quiet, not a
+ *  disabled one, so it counts as active here too. */
+function _isAgentRowActive(agent) {
+  return agent?.status !== 'inactive';
+}
+
+/** Filters an already kind-filtered row list by the status dropdown's
+ *  current value. `'all'` is a no-op (returns `rows` unchanged, same
+ *  reference — callers relying on referential stability for `$derived`
+ *  memoization get that for free in the common "All" case). */
+export function filterRowsByStatus(rows, statusFilter) {
+  if (statusFilter === 'all') return rows;
+  const wantActive = statusFilter === 'active';
+  return (rows || []).filter((a) => _isAgentRowActive(a) === wantActive);
+}
+
 /** Convenience: every Agent row belonging to one kind-card, `manual`
  *  already excluded. `cardId` is one of 'agents'|'alerts'.
  *  `cardId: 'agents'` includes both ordinary cycle agents AND
