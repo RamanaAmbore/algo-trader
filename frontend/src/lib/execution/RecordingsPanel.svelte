@@ -21,6 +21,7 @@
   import ConfirmModal from '$lib/ConfirmModal.svelte';
   import CardHeader from '$lib/CardHeader.svelte';
   import { visibleInterval } from '$lib/stores';
+  import { fmtTsIST } from '$lib/dateFormat.js';
   import {
     fetchSimRecordings, deleteSimRecording,
     fetchSimReplayStatus, startSimReplay, stopSimReplay,
@@ -133,12 +134,11 @@
     if (v < 60) return `${v.toFixed(1)}s`;
     return `${Math.floor(v/60)}m ${Math.round(v%60)}s`;
   }
+  // 2026-11-29 audit fix: was `d.toLocaleString('en-IN', {...})` with no
+  // `timeZone` — showed the browser's LOCAL time, not IST. `fmtTsIST`'s
+  // 'shortDateTime' preset reproduces this exact display shape, IST-pinned.
   function _fmtDate(iso) {
-    if (!iso) return '—';
-    try {
-      const d = new Date(iso);
-      return d.toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' });
-    } catch (_) { return iso.slice(0, 19); }
+    return fmtTsIST(iso, 'shortDateTime');
   }
 
   const replayActive = $derived(!!replayStatus?.active);

@@ -16,7 +16,7 @@
   // MCP pipeline — Claude Code (subscription) is the only LLM in the loop.
 
   import { onMount, onDestroy } from 'svelte';
-  import { formatDateShort } from '$lib/dateFormat.js';
+  import { fmtTsIST } from '$lib/dateFormat.js';
   import { authStore, branchLabel, visibleInterval } from '$lib/stores';
   import AlgoTimestamp from '$lib/AlgoTimestamp.svelte';
   import { userRole, userCaps, userCapsReady, hasCap } from '$lib/rbac';
@@ -312,13 +312,13 @@
     if (c === 'neutral') return 'pill-neutral';
     return 'pill-unsure';
   }
+  // 2026-11-29 audit fix: the date part (`formatDateShort`) was already
+  // IST-pinned, but the time part (`d.toLocaleTimeString(...)`) had no
+  // `timeZone` — showed the browser's LOCAL clock. `fmtTsIST`'s
+  // 'dateSpaceTime24' preset reproduces this exact "22 Jul 14:30" shape
+  // (space-joined, no comma, 24-hour), IST-pinned throughout.
   function _fmtDate(/** @type {string} */ iso) {
-    if (!iso) return '—';
-    try {
-      const d = new Date(iso);
-      return formatDateShort(d)
-        + ' ' + d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false });
-    } catch (_) { return iso; }
+    return fmtTsIST(iso, 'dateSpaceTime24');
   }
   function _roleLabel(/** @type {string} */ role) {
     if (role === 'user')       return 'You';

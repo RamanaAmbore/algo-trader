@@ -12,7 +12,7 @@
 -->
 <script>
   import { onMount } from 'svelte';
-  import { formatDateIST } from '$lib/dateFormat.js';
+  import { formatDateIST, fmtTsIST } from '$lib/dateFormat.js';
   import AlgoTimestamp from '$lib/AlgoTimestamp.svelte';
   import { userRole, userCaps, hasCap } from '$lib/rbac';
   import {
@@ -177,13 +177,12 @@
     if (b < 1024) return `${b} B`;
     return `${(b / 1024).toFixed(1)} KB`;
   }
+  // 2026-11-29 audit fix: was `new Date(iso).toLocaleString('en-IN', {...})`
+  // with no `timeZone` — showed the browser's LOCAL time, not IST, unlike
+  // every sibling timestamp formatter on this page. `fmtTsIST`'s 'dmhm'
+  // preset reproduces this exact display shape, IST-pinned.
   function _fmtTs(/** @type {string|null} */ iso) {
-    if (!iso) return '—';
-    try {
-      return new Date(iso).toLocaleString('en-IN', {
-        day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
-      });
-    } catch { return iso; }
+    return fmtTsIST(iso, 'dmhm');
   }
 </script>
 

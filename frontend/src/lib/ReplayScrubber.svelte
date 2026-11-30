@@ -1,4 +1,6 @@
 <script>
+  import { fmtTsIST } from '$lib/dateFormat.js';
+
   // ReplayScrubber — horizontal range slider that scrubs through the
   // captured tick history. Industry pattern: TradingView Strategy
   // Tester / QuantConnect Lean Live Log both let you drag a playhead
@@ -48,14 +50,12 @@
     else onChange(timestamps[next]);
   }
 
+  // 2026-11-29 audit fix: was a manual build from the Date object's own
+  // hour/minute/second accessors — read the browser's LOCAL clock, not
+  // IST. `fmtTsIST`'s 'hms24' preset reproduces this exact zero-padded
+  // 24-hour display shape, IST-pinned.
   function _fmtTs(/** @type {string} */ ts) {
-    try {
-      const d = new Date(ts);
-      const hh = String(d.getHours()).padStart(2, '0');
-      const mm = String(d.getMinutes()).padStart(2, '0');
-      const ss = String(d.getSeconds()).padStart(2, '0');
-      return `${hh}:${mm}:${ss}`;
-    } catch { return ts; }
+    return fmtTsIST(ts, 'hms24');
   }
 </script>
 

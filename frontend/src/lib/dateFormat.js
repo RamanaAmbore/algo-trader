@@ -229,3 +229,67 @@ export function formatDateShort(d) {
 export function formatDateIST(d, opts = {}) {
   return new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', ...opts }).format(new Date(d));
 }
+
+// ─── fmtTsIST — IST-pinned timestamp formatter (2026-11-29 audit fix) ──────
+//
+// Four call sites (admin/statements, RecordingsPanel, ReplayScrubber,
+// admin/mcp) each rolled their own "format this ISO timestamp" helper
+// using the BROWSER'S local timezone (bare `new Date(iso).toLocaleString()`
+// / `d.getHours()` with no `timeZone` option) instead of pinning to IST
+// like every sibling timestamp formatter in this app does. An operator
+// viewing from outside IST (or a CI/test run whose host TZ isn't IST) saw
+// a wrong clock time. Each preset below reproduces that SAME call site's
+// pre-existing DISPLAY SHAPE exactly — only the timezone is corrected, not
+// the format — so this is a pure bugfix, not a redesign.
+//
+// `hourCycle: 'h23'` (not `hour12: false`) for the 24-hour presets —
+// `hour12: false` can render midnight as "24:xx" on some ICU versions;
+// `hourCycle: 'h23'` is the explicit, correct way to ask for 00-23.
+const _TS_PRESETS = /** @type {Record<string, Intl.DateTimeFormatOptions>} */ ({
+  // admin/statements `_fmtTs` — single combined call, en-IN 12-hour
+  // (am/pm), comma-separated date+time — byte-identical to the original
+  // `new Date(iso).toLocaleString('en-IN', {...})` shape, just IST-pinned.
+  dmhm: { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' },
+  // RecordingsPanel `_fmtDate` — `dateStyle`/`timeStyle` combined call,
+  // e.g. "22/07/26, 12:30 am" — same shape as the original
+  // `d.toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' })`.
+  shortDateTime: { dateStyle: 'short', timeStyle: 'short' },
+  // ReplayScrubber `_fmtTs` — zero-padded 24-hour HH:MM:SS, no date part —
+  // same shape as the original manual `d.getHours()/getMinutes()/getSeconds()`
+  // string-building.
+  hms24: { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' },
+});
+
+/**
+ * IST-pinned timestamp formatter — presets mirror each call site's
+ * PRE-EXISTING display shape exactly, only correcting the timezone to
+ * Asia/Kolkata (see the block comment above). Built on `formatDateIST()`.
+ *
+ * `'dateSpaceTime24'` is NOT a single combined Intl call — it composes two
+ * separate `formatDateIST()` calls (date-only, then time-only) joined by a
+ * single space with no comma, because admin/mcp's original `_fmtDate`
+ * built its string that way (`formatDateShort(d) + ' ' + <24h time>`); a
+ * single combined Intl call would insert a locale comma between the date
+ * and time parts, changing the display.
+ *
+ * @param {string|number|Date|null|undefined} iso
+ * @param {'dmhm'|'shortDateTime'|'hms24'|'dateSpaceTime24'} preset
+ * @returns {string} '—' for null/undefined/empty/invalid input or an
+ *   unrecognised preset.
+ */
+export function fmtTsIST(iso, preset) {
+  if (iso == null || iso === '') return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  try {
+    if (preset === 'dateSpaceTime24') {
+      return formatDateIST(d, { day: '2-digit', month: 'short' })
+        + ' ' + formatDateIST(d, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    }
+    const opts = _TS_PRESETS[preset];
+    if (!opts) return '—';
+    return formatDateIST(d, opts);
+  } catch {
+    return '—';
+  }
+}
