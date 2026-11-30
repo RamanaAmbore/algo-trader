@@ -797,3 +797,127 @@ test.describe('PerformancePage — CSV export shape consistency (static SSOT gua
     }
   });
 });
+
+// ── Cross-grid Account/Symbol column-width consistency (2026-11-29) ───────
+// Operator: "make symbol, account, underlying column widths across all
+// grids in public pages... same column or similar columns across multiple
+// grids should have similar widths." Scope: public-page grids only — this
+// page (PerformancePage.svelte) is the ONLY public-route surface that
+// mounts an ag-Grid (verified via a repo-wide grep of (public)/ + the
+// app.css note at ~L870 confirming no (algo) route ever mounts
+// PerformancePage). There is no "Underlying" column anywhere on this
+// page's 7 grids.
+//
+// Canonical values chosen: Account = width 65 / minWidth 56 (propagates
+// the Historical Performance grid's own just-set, deliberate, twice-named
+// operator width — the most recently and explicitly chosen value on this
+// page — to the other 6 grids' Account columns, rather than reverting it
+// back to the older, more common 76). Symbol = width 186 (the Positions
+// Breakdown grid's own public-page value, since enableOptionsLink is
+// always false here; widened the Holdings Breakdown grid's Symbol column
+// UP to match it, never narrowed Positions — F&O tickers need the room).
+//
+// Two of the Account columns (Holdings Breakdown's and Positions
+// Breakdown's own TRAILING, unpinned Account column) are governed by
+// `defaultColDef`'s shared `flex: 1`, so their RENDERED pixel width is
+// stretched to fill each grid's own leftover row space and will never
+// equal the pinned columns' fixed 65px — this is pre-existing flex
+// layout behavior, unrelated to this fix, and is asserted explicitly
+// below so a future change doesn't mistake it for a regression.
+test.describe('PerformancePage — public-page Account/Symbol column-width consistency', () => {
+  test('every PINNED Account column config is width:65/minWidth:56 (static SSOT guard)', () => {
+    const src = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/PerformancePage.svelte'), 'utf-8');
+    const acctMatches = [...src.matchAll(/field:\s*'account',\s*headerName:\s*'Account'[^}]*?width:\s*(\d+)[^}]*?minWidth:\s*(\d+)/gs)];
+    // 7 grids on this page carry an 'account' column: NAV, Funds, Holdings
+    // Summary, Positions Summary, Holdings Breakdown (trailing), Positions
+    // Breakdown (trailing), Historical Performance.
+    expect(acctMatches.length).toBe(7);
+    for (const m of acctMatches) {
+      expect(m[1], `width=${m[1]}`).toBe('65');
+      expect(m[2], `minWidth=${m[2]}`).toBe('56');
+    }
+  });
+
+  test('every Symbol/tradingsymbol column resolves to 186 on the public page (static SSOT guard)', () => {
+    const src = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/PerformancePage.svelte'), 'utf-8');
+    // Holdings Breakdown's own literal width.
+    expect(src).toMatch(/field: 'tradingsymbol',\s*headerName: 'Symbol',\s*width: 186,\s*pinned: 'left'/);
+    // Positions Breakdown's ternary — false branch (enableOptionsLink
+    // default) is the public-page-effective value and must also be 186.
+    expect(src).toMatch(/field: 'tradingsymbol', headerName: 'Symbol', width: enableOptionsLink \? 205 : 186/);
+  });
+
+  test('rendered: NAV, Funds, Holdings Summary, Positions Summary and Historical Account headers are all the same pixel width', async ({ page }) => {
+    await mockEverything(page);
+    await navigateToPerformanceViaShortcut(page);
+
+    // Default view: Positions tab + NAV sub-tab.
+    const posSummaryAcct = page.locator('section').nth(0).locator('.ag-header-cell[col-id="account"]');
+    await expect(posSummaryAcct).toBeVisible({ timeout: 10_000 });
+    const posSummaryBox = await posSummaryAcct.boundingBox();
+
+    // `:not(.hidden)` picks whichever of navEl/fundsEl is the currently
+    // VISIBLE sibling (Svelte's `class:hidden` toggles that literal class
+    // on the element) — an index-based xpath/nth() would always resolve
+    // to the first DOM sibling regardless of which tab is active, since
+    // both elements stay mounted (hidden, not removed) across the toggle.
+    const navAcct = page.locator('.funds-nav-tabs ~ div.ag-theme-quartz:not(.hidden)')
+      .locator('.ag-header-cell[col-id="account"]');
+    const navBox = await navAcct.boundingBox();
+
+    const histAcctBox = await histGrid(page).locator('.ag-header-cell[col-id="account"]').boundingBox();
+
+    expect(posSummaryBox.width).toBe(65);
+    expect(navBox.width).toBe(65);
+    expect(histAcctBox.width).toBe(65);
+
+    // Switch to Holdings tab — Holdings Summary's own Account header.
+    const tabsRow = page.locator('.tabs-row');
+    await tabsRow.locator('button[role="tab"]').nth(1).click();
+    const holdSummaryAcct = page.locator('section').nth(1).locator('.ag-header-cell[col-id="account"]');
+    await expect(holdSummaryAcct).toBeVisible({ timeout: 10_000 });
+    expect((await holdSummaryAcct.boundingBox()).width).toBe(65);
+
+    // Switch the NAV/Funds sub-tab to Funds — same pinned Account column.
+    await page.locator('.funds-nav-tabs').locator('button[role="tab"]').nth(1).click();
+    const fundsAcct = page.locator('.funds-nav-tabs ~ div.ag-theme-quartz:not(.hidden)')
+      .locator('.ag-header-cell[col-id="account"]');
+    await expect(fundsAcct).toBeVisible({ timeout: 10_000 });
+    expect((await fundsAcct.boundingBox()).width).toBe(65);
+  });
+
+  test('rendered: Holdings Breakdown and Positions Breakdown Symbol headers are the same pixel width (186)', async ({ page }) => {
+    await mockEverything(page);
+    await navigateToPerformanceViaShortcut(page);
+
+    const posSym = referenceBreakdownGrid(page).locator('.ag-header-cell[col-id="tradingsymbol"]');
+    await expect(posSym).toBeVisible({ timeout: 10_000 });
+    expect((await posSym.boundingBox()).width).toBe(186);
+
+    const tabsRow = page.locator('.tabs-row');
+    await tabsRow.locator('button[role="tab"]').nth(1).click();
+    // Holdings Breakdown carries no data-testid — it's the 4th <section>
+    // in document order (Positions Summary, Holdings Summary, Positions
+    // Breakdown, Holdings Breakdown; see public-performance-tabs.spec.js
+    // for the same section-index convention). Scoping to it, rather than
+    // a bare page-wide selector, avoids a strict-mode multi-match against
+    // the still-mounted (hidden, not removed) Positions Breakdown header.
+    const holdSym = page.locator('section').nth(3).locator('.ag-header-cell[col-id="tradingsymbol"]');
+    await expect(holdSym).toBeVisible({ timeout: 10_000 });
+    expect((await holdSym.boundingBox()).width).toBe(186);
+  });
+
+  test('rendered: the two TRAILING (unpinned) Account columns flex wider than 65px — documented, not a regression', async ({ page }) => {
+    await mockEverything(page);
+    await navigateToPerformanceViaShortcut(page);
+
+    const posTrailingAcct = referenceBreakdownGrid(page).locator('.ag-header-cell[col-id="account"]');
+    await expect(posTrailingAcct).toBeVisible({ timeout: 10_000 });
+    const posBox = await posTrailingAcct.boundingBox();
+    // Unpinned + defaultColDef flex:1 stretches this well past its own
+    // configured width:65 to fill leftover row space on a desktop
+    // viewport — only asserting it's NOT pinned-fixed at 65, not a
+    // specific pixel value (that number depends on viewport width).
+    expect(posBox.width).toBeGreaterThan(65);
+  });
+});

@@ -674,7 +674,11 @@
     // column." Account leads so the row's routing context reads
     // first, matching the Funds grid convention (which already has
     // Account at column 0).
-    { field: 'account',               headerName: 'Account',  width: 76,  minWidth: 76,  cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
+    // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix) —
+    // matches the Historical Performance grid's own pinned Account column
+    // (set this same session, operator-driven), the most recently and
+    // deliberately chosen Account width on this page. Was 76/76.
+    { field: 'account',               headerName: 'Account',  width: 65,  minWidth: 56,  cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
     { field: 'day_change_val',        headerName: 'Day P&L',  width: 110, valueFormatter: aggFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
     { field: 'day_change_percentage', headerName: 'Chg %',    width: 78,  valueFormatter: pctFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
     { field: 'pnl',                   headerName: 'P&L',      width: 110, valueFormatter: aggFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
@@ -696,7 +700,14 @@
   // routing context (account). Symbol still pinned left as the row's
   // primary identifier; everything else flows in priority order.
   const holdingsCols = [
-    { field: 'tradingsymbol',         headerName: 'Symbol',   width: 132, pinned: 'left', cellClass: symFill, headerClass: symFill, cellRenderer: _symWithChartRenderer },
+    // Width 186 (2026-11-29 cross-grid width-consistency fix) — matches
+    // positionsSymbolCol's own public-page value (enableOptionsLink is
+    // always false on the sole page that mounts PerformancePage, so
+    // positionsSymbolCol renders at 186 here too); both are pinned-left,
+    // so their configured width IS their rendered pixel width (flex only
+    // governs the unpinned center columns). Was 132 — operator: "make
+    // symbol... column widths across all grids... consistent."
+    { field: 'tradingsymbol',         headerName: 'Symbol',   width: 186, pinned: 'left', cellClass: symFill, headerClass: symFill, cellRenderer: _symWithChartRenderer },
     { field: 'last_price',            headerName: 'LTP',      width: 68, valueFormatter: numFmt, type: 'numericColumn', headerClass: numericHdr, cellClass: avgVsLtpCls },
     { field: 'day_change_percentage', headerName: 'Chg %',    width: 60, valueFormatter: pctFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
     { field: 'quantity',              headerName: 'Qty',      width: 52, type: 'numericColumn', headerClass: numericHdr },
@@ -718,14 +729,21 @@
     // per-account stripe/tint (acctFill/ag-col-acct + acctCellStyle's
     // --acct-stripe) is reserved for grids where Account leads. Renders
     // as a plain cell here; acctCellRenderer stays for mask logic only.
-    { field: 'account',               headerName: 'Account',  width: 76, cellRenderer: acctCellRenderer },
+    // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix,
+    // matches every other Account column on this page) — this column is
+    // UNPINNED, so defaultCol's flex:1 still stretches its rendered
+    // pixel width to fill leftover row space; the literal width/minWidth
+    // only matter as the SSOT config value and as the flex-shrink floor.
+    { field: 'account',               headerName: 'Account',  width: 65, minWidth: 56, cellRenderer: acctCellRenderer },
   ];
 
   // Positions summary — Account leads (operator: "in summary keep the
   // account number as the first column").
   // Pinned via pinColumnsThrough() — see holdingsSummaryCols' own comment above for why.
   const positionsSummaryCols = pinColumnsThrough([
-    { field: 'account',               headerName: 'Account', width: 76,  cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
+    // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix) —
+    // matches every other Account column on this page. Was 76.
+    { field: 'account',               headerName: 'Account', width: 65,  minWidth: 56, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
     { field: 'day_change_val',        headerName: 'Day P&L', width: 110, valueFormatter: aggFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
     { field: 'day_change_percentage', headerName: 'Chg %',   width: 78,  valueFormatter: pctFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
     { field: 'pnl',                   headerName: 'P&L',     width: 110, valueFormatter: aggFmtGrid, cellClass: pnlCls, type: 'numericColumn', headerClass: numericHdr },
@@ -866,7 +884,11 @@
     // acctCellStyle's --acct-stripe) is reserved for grids where Account
     // leads. Renders as a plain cell here; acctCellRenderer stays for
     // mask logic only.
-    { field: 'account',       headerName: 'Account',   width: 76, cellRenderer: acctCellRenderer },
+    // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix,
+    // matches every other Account column on this page) — unpinned, so
+    // defaultCol's flex:1 still governs the rendered pixel width; see
+    // holdingsCols' matching comment above.
+    { field: 'account',       headerName: 'Account',   width: 65, minWidth: 56, cellRenderer: acctCellRenderer },
   ]);
 
   // Order: Net (broker's account value, renamed avail_margin in
@@ -882,7 +904,9 @@
   //   collateral    ← avail collateral
   // Pinned via pinColumnsThrough() — see holdingsSummaryCols' own comment above for why.
   const fundsCols = pinColumnsThrough([
-    { field: 'account',      headerName: 'Account',      width: 76, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
+    // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix) —
+    // matches every other Account column on this page. Was 76.
+    { field: 'account',      headerName: 'Account',      width: 65, minWidth: 56, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
     { field: 'avail_margin', headerName: 'Net',          flex: 1, valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr },
     { headerName: 'Util %', flex: 1, valueFormatter: pctFmtGrid, type: 'numericColumn', headerClass: numericHdr,
       valueGetter: (p) => {
@@ -942,7 +966,9 @@
   // NAV without waiting for the 16:00 IST cron.
   // Pinned via pinColumnsThrough() — see holdingsSummaryCols' own comment above for why.
   const navCols = pinColumnsThrough([
-    { field: 'account',      headerName: 'Account',  width: 76, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
+    // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix) —
+    // matches every other Account column on this page. Was 76.
+    { field: 'account',      headerName: 'Account',  width: 65, minWidth: 56, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
     { field: 'net',          headerName: 'Cash',         flex: 1, valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr },
     ...mkNavBreakdownCols({ RA, numericHdr, aggFmtGrid }),
   ], 'account');
