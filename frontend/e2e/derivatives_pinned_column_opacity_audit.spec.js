@@ -371,11 +371,15 @@ test.describe('Fix 5 (P2) — every row state sets --row-bg, so its pinned cells
   test('source: .cand-eq, every .cand-draft variant, .cand-disabled:hover and .cand-closed:hover all set --row-bg', () => {
     const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
     const checks = [
-      [/\.cand-row\.cand-eq\s*\{[^}]*--row-bg:\s*rgba\(56, 189, 248, 0\.05\);/, '.cand-row.cand-eq'],
-      [/\.cand-row\.cand-draft\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.06\);/, '.cand-row.cand-draft'],
-      [/\.cand-row\.cand-draft:hover\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.14\);/, '.cand-row.cand-draft:hover'],
-      [/\.cand-row\.cand-draft\.cand-draft-selected\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.20\);/, '.cand-row.cand-draft.cand-draft-selected'],
-      [/\.cand-row\.cand-draft\.cand-draft-selected:hover\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.26\);/, '.cand-row.cand-draft.cand-draft-selected:hover'],
+      // 2026-11-29, Fix 6: `.cand-eq`'s --row-bg is now !important (see
+      // the dedicated Fix 6 describe block below), and every
+      // `.cand-draft` selector now repeats `.cand-row` once more for
+      // deliberate extra specificity — both shapes reflected here.
+      [/\.cand-row\.cand-eq\s*\{[^}]*--row-bg:\s*rgba\(56, 189, 248, 0\.05\)\s*!important;/, '.cand-row.cand-eq'],
+      [/\.cand-row\.cand-row\.cand-draft\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.06\);/, '.cand-row.cand-row.cand-draft'],
+      [/\.cand-row\.cand-row\.cand-draft:hover\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.14\);/, '.cand-row.cand-row.cand-draft:hover'],
+      [/\.cand-row\.cand-row\.cand-draft\.cand-draft-selected\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.20\);/, '.cand-row.cand-row.cand-draft.cand-draft-selected'],
+      [/\.cand-row\.cand-row\.cand-draft\.cand-draft-selected:hover\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.26\);/, '.cand-row.cand-row.cand-draft.cand-draft-selected:hover'],
       [/\.cand-disabled:hover\s*\{[^}]*--row-bg:\s*rgba\(248,113,113,0\.05\);/, '.cand-disabled:hover'],
       [/\.cand-row\.cand-closed:hover\s*\{[^}]*--row-bg:\s*transparent;/, '.cand-row.cand-closed:hover'],
     ];
@@ -433,5 +437,70 @@ test.describe('Fix 5 (P2) — every row state sets --row-bg, so its pinned cells
     });
     expect(d.rowBg).toBe('rgba(240,171,252,0.06)');
     expect(_isOpaqueBackground(d), `draft row acct cell not opaque: ${JSON.stringify(d)}`).toBe(true);
+  });
+});
+
+test.describe('Fix 6 (P2) — .cand-eq / .cand-draft always beat the zebra-stripe specificity tie, never by load order', () => {
+  test('source: .cand-eq uses the two-layer composite (not a flat colour) and marks both declarations !important; every .cand-draft selector repeats .cand-row for deliberate extra specificity', () => {
+    const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
+
+    const eqBlock = legSrc.slice(legSrc.indexOf('.cand-row.cand-eq {'), legSrc.indexOf('\n  }', legSrc.indexOf('.cand-row.cand-eq {')));
+    expect(eqBlock).not.toMatch(/background:\s*rgba\(56, 189, 248, 0\.05\)\s*!important;/);
+    expect(eqBlock).toMatch(/linear-gradient\(rgba\(56, 189, 248, 0\.05\), rgba\(56, 189, 248, 0\.05\)\),\s*\n\s*var\(--grid-pin-bg-base, #1d2a44\) !important;/);
+    expect(eqBlock).toMatch(/--row-bg:\s*rgba\(56, 189, 248, 0\.05\)\s*!important;/);
+
+    for (const sel of [
+      '.cand-row.cand-row.cand-draft {',
+      '.cand-row.cand-row.cand-draft.cand-row-long,',
+      '.cand-row.cand-row.cand-draft:hover {',
+      '.cand-row.cand-row.cand-draft.cand-draft-selected {',
+      '.cand-row.cand-row.cand-draft.cand-draft-selected:hover {',
+    ]) {
+      expect(legSrc, `expected repeated-.cand-row selector: ${sel}`).toContain(sel);
+    }
+    // The old single-.cand-row shape must be gone — not just the new
+    // shape added alongside it.
+    expect(legSrc).not.toMatch(/\n {2}\.cand-row\.cand-draft \{/);
+    expect(legSrc).not.toMatch(/\n {2}\.cand-row\.cand-draft:hover \{/);
+  });
+
+  test('live: an eq row wins its own tint over the zebra stripe regardless of which stripe class it carries', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const scrollEl = page.locator('.cand-scroll').first();
+    await scrollEl.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    for (const stripe of ['row-tint-odd', 'row-tint-even']) {
+      const row = page.locator('.cand-row:not(.cand-row-total):not(.cand-row-underlying-anchor)').first();
+      const d = await row.evaluate((el, stripeClass) => {
+        el.classList.remove('row-tint-odd', 'row-tint-even', 'cand-eq');
+        el.classList.add(stripeClass, 'cand-eq');
+        const acctCell = el.querySelector('.cand-acct-cell');
+        const cs = getComputedStyle(acctCell);
+        return { bgImage: cs.backgroundImage, bgColor: cs.backgroundColor, rowBg: cs.getPropertyValue('--row-bg').trim() };
+      }, stripe);
+      expect(d.rowBg, `eq row on ${stripe} must still resolve its own tint, not the zebra one`).toBe('rgba(56, 189, 248, 0.05)');
+      expect(_isOpaqueBackground(d), `eq row acct cell not opaque on ${stripe}: ${JSON.stringify(d)}`).toBe(true);
+    }
+  });
+
+  test('live: a draft row wins its own tint over the zebra stripe regardless of which stripe class it carries', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const scrollEl = page.locator('.cand-scroll').first();
+    await scrollEl.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    for (const stripe of ['row-tint-odd', 'row-tint-even']) {
+      const row = page.locator('.cand-row:not(.cand-row-total):not(.cand-row-underlying-anchor)').first();
+      const d = await row.evaluate((el, stripeClass) => {
+        el.classList.remove('row-tint-odd', 'row-tint-even', 'cand-draft');
+        el.classList.add(stripeClass, 'cand-draft');
+        const acctCell = el.querySelector('.cand-acct-cell');
+        const cs = getComputedStyle(acctCell);
+        return { bgImage: cs.backgroundImage, bgColor: cs.backgroundColor, rowBg: cs.getPropertyValue('--row-bg').trim() };
+      }, stripe);
+      expect(d.rowBg, `draft row on ${stripe} must still resolve its own tint, not the zebra one`).toBe('rgba(240,171,252,0.06)');
+      expect(_isOpaqueBackground(d), `draft row acct cell not opaque on ${stripe}: ${JSON.stringify(d)}`).toBe(true);
+    }
   });
 });

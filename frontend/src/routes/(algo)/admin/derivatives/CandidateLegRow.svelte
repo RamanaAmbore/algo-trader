@@ -990,13 +990,29 @@
      layer from the option/futures legs without competing with the
      pos-long/pos-short direction tints. */
   .cand-row.cand-eq {
-    background: rgba(56, 189, 248, 0.05) !important;
-    /* 2026-11-29 audit finding #5 — without this, an eq row's pinned
-       cells (checkbox/St/Symbol/Account) fell back to plain navy
-       instead of this row's own sky tint, since `--row-bg` is what
-       `grid-pin-bg`/`.cand-sym-acct` actually read; the `background`
-       declaration above only ever painted the NON-pinned cells. */
-    --row-bg: rgba(56, 189, 248, 0.05);
+    /* 2026-11-29 audit finding #6 (rewrite — finding #5 added --row-bg
+       here but left the bug this comment describes): `.cand-row.cand-eq`
+       and `:global(.cand-row.row-tint-odd/-even)` (+page.svelte) are
+       BOTH specificity 0-3-0 (two classes + this component's own
+       Svelte scope hash vs. three classes/pseudo-arguments, global so
+       no hash) — a genuine tie, so which one wins was decided by
+       stylesheet LOAD ORDER, not intent. The flat `!important` on
+       `background` alone made THAT property win deterministically
+       regardless of the tie, but `--row-bg` had no `!important`, so
+       it could still lose to the zebra rule on an odd/even row —
+       exactly the bug `derivatives_pinned_column_opacity_audit.spec.js`
+       (Fix 5's own live test) found by applying `.cand-eq` without
+       first stripping the zebra class. Fixed by moving to the SAME
+       two-layer gradient-plus-opaque-floor composite every other
+       row/cell-level rule in this file already uses (`.cand-headrow`,
+       `.cand-row-total`, the zebra rule itself) instead of a flat
+       single-layer color, and marking BOTH declarations `!important`
+       so an eq row's own tint always wins the tie, deterministically,
+       never by load order. */
+    background:
+      linear-gradient(rgba(56, 189, 248, 0.05), rgba(56, 189, 248, 0.05)),
+      var(--grid-pin-bg-base, #1d2a44) !important;
+    --row-bg: rgba(56, 189, 248, 0.05) !important;
   }
 
   /* ── Draft rows ───────────────────────────────────────────────────── */
@@ -1007,7 +1023,21 @@
      reads as "this isn't a real position". Magenta matches the
      `leg-source-draft` text colour `#f0abfc` used on the leg
      panel + the draft input rows above. */
-  .cand-row.cand-draft {
+  /* 2026-11-29 audit finding #6 — `.cand-row.cand-draft` (3 selector
+     tokens incl. this component's Svelte scope hash = specificity
+     0-3-0) TIES with `:global(.cand-row.row-tint-odd/-even)`
+     (+page.svelte; also 0-3-0 — 3 tokens, but no hash since it's
+     `:global`). A tie means whichever stylesheet happens to load
+     later wins, which is load-order-dependent, not a real decision —
+     on one order the draft tint is erased by the zebra stripe, on the
+     other the zebra floor is lost under the draft tint. Every selector
+     below repeats `.cand-row` once more (`.cand-row.cand-row.cand-draft`
+     matches the IDENTICAL set of elements as `.cand-row.cand-draft` —
+     a repeated class token changes nothing about which elements match,
+     only the specificity count) to deliberately outrank the zebra
+     rule's 0-3-0 with 0-4-0, so the draft tint always wins,
+     independent of load order. */
+  .cand-row.cand-row.cand-draft {
     background-color: rgba(240,171,252,0.06);
     box-shadow: inset 2px 0 0 rgba(240,171,252,0.85);
     /* Override the long/short tint so the draft cue wins.
@@ -1016,13 +1046,13 @@
        tint too, instead of falling back to plain navy. */
     --row-bg: rgba(240,171,252,0.06);
   }
-  .cand-row.cand-draft.cand-row-long,
-  .cand-row.cand-draft.cand-row-short {
+  .cand-row.cand-row.cand-draft.cand-row-long,
+  .cand-row.cand-row.cand-draft.cand-row-short {
     background-color: rgba(240,171,252,0.06);
     box-shadow: inset 2px 0 0 rgba(240,171,252,0.85);
     --row-bg: rgba(240,171,252,0.06);
   }
-  .cand-row.cand-draft:hover {
+  .cand-row.cand-row.cand-draft:hover {
     background-color: rgba(240,171,252,0.14);
     --row-bg: rgba(240,171,252,0.14);
   }
@@ -1030,12 +1060,12 @@
      stronger tint/border on top of the base .cand-draft treatment above.
      Mirrors MarketPulse's `.draft-row-selected`. Replaces the removed
      `.cand-draft-select` checkbox's visual role. */
-  .cand-row.cand-draft.cand-draft-selected {
+  .cand-row.cand-row.cand-draft.cand-draft-selected {
     background-color: rgba(240,171,252,0.20);
     box-shadow: inset 3px 0 0 #f0abfc;
     --row-bg: rgba(240,171,252,0.20);
   }
-  .cand-row.cand-draft.cand-draft-selected:hover {
+  .cand-row.cand-row.cand-draft.cand-draft-selected:hover {
     background-color: rgba(240,171,252,0.26);
     --row-bg: rgba(240,171,252,0.26);
   }
