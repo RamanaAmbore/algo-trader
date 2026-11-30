@@ -664,3 +664,21 @@ test.describe('Fix 10 (P3) — dead rootOfLabel() virtual-root branch removed fr
     expect(legSrc).toMatch(/<span class="sym-main \{_optClass\}">\{formatSymbol\(c\.symbol\)\}<\/span>/);
   });
 });
+
+test.describe('Fix 11 (P3) — underlying-anchor row uses min-height, matching its .cand-row/.cand-row-total siblings', () => {
+  test('source: .cand-row-underlying-anchor sets min-height, not a hard height', () => {
+    const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+    const anchorIdx = src.indexOf('.cand-row-underlying-anchor {');
+    expect(anchorIdx).toBeGreaterThan(-1);
+    const anchorBlock = src.slice(anchorIdx, src.indexOf('\n  }', anchorIdx));
+    expect(anchorBlock).toMatch(/min-height:\s*var\(--grid-row-height\);/);
+    expect(anchorBlock).not.toMatch(/\n\s*height:\s*var\(--grid-row-height\);/);
+  });
+
+  // Full live height-parity coverage (anchor row vs. a real leg row,
+  // identical 26px, single internal row track, identical checkbox
+  // offset) already lives in derivatives_legs_anchor_row_cell_parity.spec.js
+  // (re-run as part of this fix, still green) — this is just the
+  // source-level pin, kept here so every audit item has a block in
+  // this file too.
+});

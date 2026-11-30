@@ -9331,18 +9331,26 @@
        "shorter" was reverted per operator: just match, don't shrink).
        CORRECTION (2026-11-28, operator bug report — checkbox/cell
        alignment looked off between the anchor row and a real leg row):
-       `min-height` is a FLOOR, not a fixed size — it does not force
-       this row to the SAME resolved height as a leg row, only prevent
-       it going shorter. Measured live: this row resolved to 31px while
-       a real leg row (CandidateLegRow.svelte's `.cand-row`, same
-       `min-height` token) resolved to exactly 26px — none of this row's
-       own children need more than ~24px, so nothing here legitimately
-       required the extra ~5px; it was a plain SSOT drift from using
-       `min-height` here against `height` (implicitly) everywhere else
-       in this family of rows. `height` forces the two to match exactly,
-       which is the parity this rule's own name and comment already
-       claimed. */
-    height: var(--grid-row-height);
+       measured this row resolving to 31px while a real leg row
+       (CandidateLegRow.svelte's `.cand-row`, same `min-height` token)
+       resolved to exactly 26px, and switched this rule from
+       `min-height` to a hard `height` to force the two to match.
+       SUPERSEDED same commit (8230a46b5) — the 31px WAS this row's true
+       content height, not a `min-height` floor/parity problem at all:
+       its markup carried one extra orphan `<span class="num">` beyond
+       the 22 column tracks `.cand-grid-no-state` defines, so CSS Grid
+       auto-placement silently split this row's content across TWO
+       implicit row tracks instead of one. Once that orphan span was
+       removed (same commit), this row is back to exactly one row
+       track of content, and `min-height` alone resolves it to the
+       identical 26px a real leg row gets — verified live, same as
+       `.cand-row`/`.cand-row-total` (both `min-height`) and this row
+       now use. REVERTED to `min-height` (2026-11-29, audit finding
+       #11) to match its siblings: a hard `height` is a ceiling, not
+       just a floor, so it would silently CLIP this row's own content
+       under browser zoom or a larger base font-size, where `.cand-row`/
+       `.cand-row-total`'s `min-height` would simply grow instead. */
+    min-height: var(--grid-row-height);
     box-sizing: border-box;
     align-items: stretch;
   }
