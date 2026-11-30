@@ -225,10 +225,16 @@ class TestExpiryDayItmAutoCloseAgents:
     @pytest.mark.parametrize("slug", [
         "expiry-day-mcx-itm-auto-close", "expiry-day-nse-itm-auto-close",
     ])
-    def test_cooldown_is_30_minutes(self, slug):
+    def test_cooldown_is_15_minutes(self, slug):
+        """Lowered from 30 to 15 by the R2 audit fix (2026-11-29) — see
+        `_ae_sync_expiry_auto_close_cooldown`'s own docstring. Paired
+        with `_EXPIRY_HOLD_RELEASE_POLICY["after_min"]` (actions_live.py),
+        also lowered 30->15, so a leg whose first HIGH-tier chase attempt
+        fails gets another automatic retry sooner, inside the same
+        60-minute pre-close window."""
         agent = _by_slug(slug)
         assert agent is not None
-        assert agent.get('cooldown_minutes') == 30
+        assert agent.get('cooldown_minutes') == 15
 
     @pytest.mark.parametrize("slug", [
         "expiry-day-mcx-itm-auto-close", "expiry-day-nse-itm-auto-close",

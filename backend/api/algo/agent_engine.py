@@ -3509,12 +3509,15 @@ _EXPIRY_DAY_AWARENESS_AGENTS = [
     {
         "slug": "expiry-day-mcx-itm-auto-close",
         "name": "MCX expiry unnetted auto-close",
-        "long_name": "when:is_mcx_expiry_preclose_close_window==1   schedule:always/cooldown:30   alert:critical/tg+email+ntfy(high)+log   do:expiry-auto-close",
+        "long_name": "when:is_mcx_expiry_preclose_close_window==1   schedule:always/cooldown:15   alert:critical/tg+email+ntfy(high)+log   do:expiry-auto-close",
         "description": (
             "Fires starting 60 minutes before MCX's own close (5 min "
             "after the sibling alert's 65-min window), then re-scans and "
-            "re-fires every 30 minutes while still in that window — "
-            "closing the gap where a leg could turn unnetted-ITM in the "
+            "re-fires every 15 minutes while still in that window (lowered "
+            "from 30, R2 audit fix 2026-11-29 — a leg whose first HIGH-"
+            "tier chase attempt fails otherwise got essentially no "
+            "further automatic retry until too close to the real close) "
+            "— closing the gap where a leg could turn unnetted-ITM in the "
             "last hour and go unflagged. Chase-closes MCX's unnetted "
             "ITM/NTM residual (per the real 4-rule netting pass) via "
             "ExpiryEngine.scan_positions()+close_positions(). Each "
@@ -3533,7 +3536,7 @@ _EXPIRY_DAY_AWARENESS_AGENTS = [
             "expiry-day-itm-auto-close 2026-10-29 to 2026-11-26)."
         ),
         "schedule": "always",
-        "cooldown_minutes": 30,
+        "cooldown_minutes": 15,
         "tier": "critical",
         "topic": "expiry_warning_mcx_close",
         "status": "active",
@@ -3575,12 +3578,15 @@ _EXPIRY_DAY_AWARENESS_AGENTS = [
     {
         "slug": "expiry-day-nse-itm-auto-close",
         "name": "NSE expiry ITM auto-close",
-        "long_name": "when:is_nse_expiry_preclose_close_window==1   schedule:always/cooldown:30   alert:critical/tg+email+ntfy(high)+log   do:expiry-auto-close",
+        "long_name": "when:is_nse_expiry_preclose_close_window==1   schedule:always/cooldown:15   alert:critical/tg+email+ntfy(high)+log   do:expiry-auto-close",
         "description": (
             "Fires starting 60 minutes before NSE's own close (5 min "
             "after the sibling alert's 65-min window), then re-scans and "
-            "re-fires every 30 minutes while still in that window — "
-            "closing the gap where a leg could turn ITM in the last hour "
+            "re-fires every 15 minutes while still in that window (lowered "
+            "from 30, R2 audit fix 2026-11-29 — a leg whose first HIGH-"
+            "tier chase attempt fails otherwise got essentially no "
+            "further automatic retry until too close to the real close) "
+            "— closing the gap where a leg could turn ITM in the last hour "
             "and go unflagged. Chase-closes every NFO ITM/NTM leg (no "
             "netting exception) via ExpiryEngine.scan_positions()+"
             "close_positions(). Each re-fire only ever acts on a "
@@ -3598,7 +3604,7 @@ _EXPIRY_DAY_AWARENESS_AGENTS = [
             "expiry-day-itm-auto-close 2026-10-29 to 2026-11-26)."
         ),
         "schedule": "always",
-        "cooldown_minutes": 30,
+        "cooldown_minutes": 15,
         "tier": "critical",
         "topic": "expiry_warning_nse_close",
         "status": "active",
@@ -4538,6 +4544,7 @@ def _ae_sync_existing_builtin(existing, agent_def: dict) -> None:
     _ae_sync_expiry_risk_alert_preclose_ref(existing, agent_def)
     _ae_sync_expiry_risk_alert_cooldown(existing, agent_def)
     _ae_sync_divergence_cooldown(existing, agent_def)
+    _ae_sync_expiry_auto_close_cooldown(existing, agent_def)
     # NOTE: `_ae_sync_expiry_awareness_cooldown()` (the 2026-11-22
     # 180->30 cooldown migration for the OLD combined `expiry-day-
     # preclose-alert`/`expiry-day-itm-auto-close` slugs) was removed
@@ -4607,6 +4614,34 @@ def _ae_sync_expiry_risk_alert_cooldown(existing, agent_def: dict) -> None:
     cooldown and are untouched by this value."""
     if (agent_def.get("slug") in ("expiry-nfo-risk-alert", "expiry-mcx-risk-alert")
             and existing.cooldown_minutes == 60):
+        existing.cooldown_minutes = agent_def.get(
+            "cooldown_minutes", existing.cooldown_minutes)
+
+
+def _ae_sync_expiry_auto_close_cooldown(existing, agent_def: dict) -> None:
+    """One-time cooldown migration for `expiry-day-{mcx,nse}-itm-auto-close`
+    — `cooldown_minutes` is never force-synced on an ordinary restart (see
+    `_ae_sync_existing_builtin`'s own docstring), so the R2 audit fix
+    (2026-11-29) lowering the stock 30-minute re-fire cooldown to 15 never
+    reaches an already-seeded row in code alone.
+
+    R2 finding: `_EXPIRY_HOLD_RELEASE_POLICY["after_min"]` (actions_live.py,
+    also lowered 30->15 by this same fix) plus this agent's own 30-minute
+    cooldown meant a leg whose first ~100-second HIGH-tier chase attempt
+    failed got essentially no further automatic retry until the agent's
+    next scheduled fire, which could already be too late — chase refuses
+    once the exchange is closed. Halving both to 15 gives roughly double
+    the number of automatic retry windows inside the same 60-minute
+    pre-close scan range, without changing the window's own start/end
+    (`is_{mcx,nse}_expiry_preclose_close_window`, untouched by this fix).
+
+    Value-gated to the exact stale value (30) — same safety contract as
+    `_ae_sync_expiry_risk_alert_cooldown`/`_ae_sync_divergence_cooldown`
+    above — so an operator who already customized either agent's cooldown
+    is left alone."""
+    if (agent_def.get("slug") in ("expiry-day-mcx-itm-auto-close",
+                                   "expiry-day-nse-itm-auto-close")
+            and existing.cooldown_minutes == 30):
         existing.cooldown_minutes = agent_def.get(
             "cooldown_minutes", existing.cooldown_minutes)
 

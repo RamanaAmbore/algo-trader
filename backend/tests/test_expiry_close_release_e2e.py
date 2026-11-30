@@ -341,9 +341,11 @@ async def _e2e_assert_held_row(factory, _AlgoOrder, real_agent_id, frozen_now):
     auto_release_at = datetime.fromisoformat(rec["auto_release_at"])
     if auto_release_at.tzinfo is None:
         auto_release_at = auto_release_at.replace(tzinfo=timezone.utc)
-    # Policy is {"after_min": 30, "floor_tier": "high"} — the deadline
-    # should be roughly held_at + 30 minutes (clamped only if close is
-    # imminent, which it isn't here — close is hours away).
+    # Policy is {"after_min": 15, "floor_tier": "high"} (lowered from 30
+    # by the R2 audit fix, 2026-11-29 — see _EXPIRY_HOLD_RELEASE_POLICY's
+    # own comment) — the deadline should be roughly held_at + 15 minutes
+    # (clamped only if close is imminent, which it isn't here — close is
+    # hours away).
     #
     # Compared against `frozen_now` (the test's own simulated "now" at
     # staging time), never the real wall clock — `held_at`/`now` are
