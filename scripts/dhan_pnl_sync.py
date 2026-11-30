@@ -290,16 +290,40 @@ def dhan_trade_to_kite_shape(t: dict) -> dict:
     }
 
 
+# Dhan's own `narration` field for the two balance-sentinel rows is
+# ALL-CAPS ("OPENING BALANCE" / "CLOSING BALANCE") — confirmed live,
+# 2026-11-30 (DH3747, April 2026). `kite_console_pnl_sync.
+# validate_ledger_rows()`'s sentinel exemption matches the exact
+# Kite-cased literal strings ("Opening Balance" / "Closing Balance"),
+# so an ALL-CAPS match must be normalized to that exact literal, not
+# just title-cased, before being returned — an explicit map (not
+# `.title()`) so the match can never silently drift from the
+# validator's own literal tuple.
+_DHAN_LEDGER_SENTINEL_PARTICULARS = {
+    "OPENING BALANCE": "Opening Balance",
+    "CLOSING BALANCE": "Closing Balance",
+}
+
+
 def _dhan_ledger_particulars(e: dict) -> str:
     """Best-effort free-text description for one raw Dhan ledger entry.
-    UNVERIFIED field name — see module docstring. Tries, in order,
-    `narration` / `voucherdesc` / `vouchernumber`, then falls back to a
-    generated, never-empty string (`validate_ledger_rows()` flags an
-    empty `particulars` as malformed, so this must never return "")."""
+    Field names confirmed live, 2026-11-30 — see module docstring.
+    Tries, in order, `narration` / `voucherdesc` / `vouchernumber`, then
+    falls back to a generated, never-empty string (`validate_ledger_rows()`
+    flags an empty `particulars` as malformed, so this must never return
+    "").
+
+    A matched value is normalized via `_DHAN_LEDGER_SENTINEL_PARTICULARS`
+    when it is one of Dhan's own ALL-CAPS balance-sentinel narrations,
+    keyed on a whitespace-collapsed, uppercased form so stray internal/
+    leading/trailing whitespace in Dhan's own field can never break the
+    validator's literal-tuple match."""
     for key in ("narration", "voucherdesc", "vouchernumber"):
         val = (e.get(key) or "").strip() if isinstance(e.get(key), str) else e.get(key)
         if val:
-            return str(val)
+            val = str(val)
+            canon = _DHAN_LEDGER_SENTINEL_PARTICULARS.get(" ".join(val.split()).upper())
+            return canon if canon else val
     return f"Dhan ledger entry ({e.get('voucherdate') or 'unknown date'})"
 
 
@@ -314,16 +338,30 @@ def dhan_ledger_entry_to_kite_shape(e: dict) -> dict:
 
     `posting_date` is reused via `backend.brokers.adapters.dhan.
     _parse_dhan_date()` (the SAME parser `_dhan_ledger_aggregate()` already
-    relies on for this exact field — handles DD/MM/YYYY, ISO date, and ISO
-    datetime), not a second, independent date parser — then re-rendered
-    as a bare ISO string so the Kite-shaped `_parse_date_cell()` (which
-    only understands string dates, not `datetime.date` objects) can parse
-    it back downstream."""
+    relies on for this exact field — handles DD/MM/YYYY, ISO date, and the
+    real `"MMM DD, YYYY"` format confirmed live on `ledger_entries_raw()`),
+    not a second, independent date parser — then re-rendered as a bare ISO
+    string so the Kite-shaped `_parse_date_cell()` (which only understands
+    string dates, not `datetime.date` objects) can parse it back downstream.
+
+    A sentinel row's `posting_date` is forced to `None` regardless of what
+    its own (placeholder) `voucherdate` parses to. Dhan's "OPENING
+    BALANCE"/"CLOSING BALANCE" sentinel rows carry a real, parseable
+    placeholder date (`"Jan 01, 1970"`, confirmed live 2026-11-30) —
+    unlike Kite Console's own dateless sentinel rows. `build_ledger_sync_
+    row()` filters a sentinel row OUT by `posting_date is None`, not by
+    `particulars`, so leaving a parsed 1970-01-01 date on a Dhan sentinel
+    would make that function wrongly build and ingest a real ledger row
+    dated 1970-01-01. Forcing `posting_date = None` here makes the Dhan
+    sentinel match Kite's own dateless sentinel shape end-to-end, entirely
+    inside this mapper — no change to either shared function."""
     from backend.brokers.adapters.dhan import _parse_dhan_date
 
-    posting = _parse_dhan_date(e.get("voucherdate"))
+    particulars = _dhan_ledger_particulars(e)
+    is_sentinel = particulars in _DHAN_LEDGER_SENTINEL_PARTICULARS.values()
+    posting = None if is_sentinel else _parse_dhan_date(e.get("voucherdate"))
     return {
-        "particulars": _dhan_ledger_particulars(e),
+        "particulars": particulars,
         "posting_date": posting.isoformat() if posting else None,
         "debit": e.get("debit"),
         "credit": e.get("credit"),

@@ -300,6 +300,23 @@ class TestParseDhanDate:
         """Empty string → None."""
         assert _parse_dhan_date("") is None
 
+    def test_mmm_dd_yyyy_format_confirmed_live(self):
+        """"MMM DD, YYYY": 'Jun 25, 2026' → date(2026, 6, 25).
+
+        Confirmed live on a real `ledger_entries_raw()` response,
+        2026-11-30 (DH6847, June 2026 trade-execution rows)."""
+        from datetime import date
+        result = _parse_dhan_date("Jun 25, 2026")
+        assert result == date(2026, 6, 25)
+
+    def test_mmm_dd_yyyy_sentinel_placeholder_date(self):
+        """'Jan 01, 1970' (Dhan's own OPENING/CLOSING BALANCE sentinel
+        placeholder date) → date(1970, 1, 1), confirmed live 2026-11-30
+        (DH3747, April 2026)."""
+        from datetime import date
+        result = _parse_dhan_date("Jan 01, 1970")
+        assert result == date(1970, 1, 1)
+
 
 class TestDhanExchangeToSegment:
     """Test _dhan_exchange_to_segment mapping."""

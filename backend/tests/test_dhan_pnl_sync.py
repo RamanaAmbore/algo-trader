@@ -252,6 +252,104 @@ class TestDhanLedgerEntryToKiteShape:
             [row], start=date(2026, 7, 1), end=date(2026, 7, 31), allow_empty=False,
         )  # must not raise
 
+    def test_mmm_dd_yyyy_voucherdate_confirmed_live(self):
+        """Real 'Trades Executed' row, confirmed live 2026-11-30 (DH6847,
+        June 2026): voucherdate 'Jun 25, 2026' → posting_date '2026-06-25'."""
+        from scripts.dhan_pnl_sync import dhan_ledger_entry_to_kite_shape
+        e = {"voucherdate": "Jun 25, 2026", "narration": "Trades Executed",
+             "debit": "0", "credit": "15000.0", "runbal": "65000.0"}
+        row = dhan_ledger_entry_to_kite_shape(e)
+        assert row["particulars"] == "Trades Executed"
+        assert row["posting_date"] == "2026-06-25"
+
+    def test_opening_balance_sentinel_normalized_and_dateless(self):
+        """Confirmed live 2026-11-30 (DH3747, April 2026): Dhan's own
+        ALL-CAPS 'OPENING BALANCE' narration is normalized to the exact
+        Kite-cased literal 'Opening Balance', and posting_date is forced
+        to None even though the sentinel's own placeholder voucherdate
+        ('Jan 01, 1970') is now parseable — otherwise build_ledger_sync_row()
+        (which filters sentinels by posting_date is None, not particulars)
+        would wrongly build a real 1970-01-01-dated row."""
+        from scripts.dhan_pnl_sync import dhan_ledger_entry_to_kite_shape
+        e = {"voucherdate": "Jan 01, 1970", "narration": "OPENING BALANCE",
+             "debit": "0", "credit": "0", "runbal": "0"}
+        row = dhan_ledger_entry_to_kite_shape(e)
+        assert row["particulars"] == "Opening Balance"
+        assert row["posting_date"] is None
+
+    def test_closing_balance_sentinel_normalized_and_dateless(self):
+        from scripts.dhan_pnl_sync import dhan_ledger_entry_to_kite_shape
+        e = {"voucherdate": "Jan 01, 1970", "narration": "CLOSING BALANCE",
+             "debit": "0", "credit": "0", "runbal": "0"}
+        row = dhan_ledger_entry_to_kite_shape(e)
+        assert row["particulars"] == "Closing Balance"
+        assert row["posting_date"] is None
+
+    def test_sentinel_survives_real_validate_ledger_rows(self):
+        """End-to-end regression pin for tonight's live failure: the
+        normalized sentinel row, fed through the REAL (not mocked)
+        `validate_ledger_rows()`, is kept rather than raising
+        `ReportValidationError` — the particulars-sentinel exemption
+        there runs before any date check, so it matches regardless of
+        the (now dateless) posting_date."""
+        from scripts.dhan_pnl_sync import dhan_ledger_entry_to_kite_shape
+        from scripts.kite_console_pnl_sync import validate_ledger_rows
+
+        e = {"voucherdate": "Jan 01, 1970", "narration": "OPENING BALANCE",
+             "debit": "0", "credit": "0", "runbal": "0"}
+        row = dhan_ledger_entry_to_kite_shape(e)
+        kept = validate_ledger_rows(
+            [row], start=date(2026, 4, 1), end=date(2026, 4, 30), allow_empty=False,
+        )
+        assert kept == [row]
+
+    def test_real_trade_row_survives_real_validate_ledger_rows(self):
+        """Real 'Trades Executed' row (confirmed live 2026-11-30, DH6847
+        June 2026), fed through the REAL validator, survives for its own
+        real date range."""
+        from scripts.dhan_pnl_sync import dhan_ledger_entry_to_kite_shape
+        from scripts.kite_console_pnl_sync import validate_ledger_rows
+
+        e = {"voucherdate": "Jun 25, 2026", "narration": "Trades Executed",
+             "debit": "0", "credit": "15000.0", "runbal": "65000.0"}
+        row = dhan_ledger_entry_to_kite_shape(e)
+        kept = validate_ledger_rows(
+            [row], start=date(2026, 6, 1), end=date(2026, 6, 30), allow_empty=False,
+        )
+        assert kept == [row]
+
+    def test_sentinel_survives_real_build_ledger_sync_row_as_none(self):
+        """`build_ledger_sync_row()` filters a sentinel OUT via
+        `posting_date is None` (not via particulars) — confirm the real
+        function returns None for the normalized sentinel row, matching
+        Kite's own dateless-sentinel shape, and returns a real row for
+        the normalized trade row."""
+        from scripts.dhan_pnl_sync import dhan_ledger_entry_to_kite_shape
+        from scripts.kite_console_pnl_sync import build_ledger_sync_row
+
+        sentinel = dhan_ledger_entry_to_kite_shape({
+            "voucherdate": "Jan 01, 1970", "narration": "OPENING BALANCE",
+            "debit": "0", "credit": "0", "runbal": "0",
+        })
+        assert build_ledger_sync_row(
+            "D1####", sentinel, seq=0,
+            pull_start=date(2026, 4, 1), pull_end=date(2026, 4, 30),
+            broker="dhan",
+        ) is None
+
+        trade = dhan_ledger_entry_to_kite_shape({
+            "voucherdate": "Jun 25, 2026", "narration": "Trades Executed",
+            "debit": "0", "credit": "15000.0", "runbal": "65000.0",
+        })
+        built = build_ledger_sync_row(
+            "D1####", trade, seq=0,
+            pull_start=date(2026, 6, 1), pull_end=date(2026, 6, 30),
+            broker="dhan",
+        )
+        assert built is not None
+        assert built["trade_date"] == date(2026, 6, 25)
+        assert built["broker"] == "dhan"
+
 
 # ---------------------------------------------------------------------------
 # Mask registration

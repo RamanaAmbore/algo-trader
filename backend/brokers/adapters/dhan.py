@@ -2339,9 +2339,24 @@ def _normalise_trades(
 
 def _parse_dhan_date(s: Any):
     """Parse a Dhan ledger `voucherdate` string into a `datetime.date`.
-    Handles DD/MM/YYYY (the documented v2 format), YYYY-MM-DD, and
-    ISO timestamps. Returns None on a shape mismatch — the caller
-    skips that ledger entry rather than crashing the whole pull."""
+
+    Handles three formats, tried in this order:
+    - DD/MM/YYYY — the documented Dhan v2 API format. Not actually seen
+      on any real `ledger_entries_raw()` response as of 2026-11-30 (see
+      below), but kept in case another Dhan date field, or a future
+      SDK version, really does use it.
+    - YYYY-MM-DD / ISO datetime.
+    - "MMM DD, YYYY" (e.g. "Jun 25, 2026", "Jan 01, 1970") — the format
+      CONFIRMED live on the real `ledger_entries_raw()` response,
+      2026-11-30, via two live probes against prod Dhan accounts:
+      DH3747 April 2026 (the "OPENING BALANCE"/"CLOSING BALANCE"
+      sentinel rows, both dated the placeholder "Jan 01, 1970") and
+      DH6847 June 2026 (real "Trades Executed" rows, e.g. "Jun 25,
+      2026", "Jun 23, 2026"). Every real `voucherdate` value observed
+      so far has used this format, not DD/MM/YYYY.
+
+    Returns None on a shape mismatch — the caller skips that ledger
+    entry rather than crashing the whole pull."""
     from datetime import date as _date, datetime as _dt
     if not s:
         return None
@@ -2356,6 +2371,12 @@ def _parse_dhan_date(s: Any):
     # ISO date or datetime
     try:
         return _dt.fromisoformat(s[:10]).date()
+    except ValueError:
+        pass
+    # "MMM DD, YYYY" (e.g. "Jun 25, 2026") — confirmed live on
+    # ledger_entries_raw(), 2026-11-30.
+    try:
+        return _dt.strptime(s, "%b %d, %Y").date()
     except ValueError:
         return None
 
