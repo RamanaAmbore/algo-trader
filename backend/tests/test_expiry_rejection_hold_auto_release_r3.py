@@ -416,3 +416,103 @@ async def test_agent_order_row_with_due_auto_release_at_is_released():
 
     assert released == 1
     fake_handler.assert_called_once()
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# R6 (2026-11-29 audit) — BFO/NCO positions must alert loudly and be
+# skipped, never silently misrouted into the MCX instrument list.
+# ─────────────────────────────────────────────────────────────────────────
+
+def test_exp_is_unsupported_exchange_detects_bfo_and_nco():
+    from backend.api.algo.expiry import _exp_is_unsupported_exchange
+
+    assert _exp_is_unsupported_exchange("BFO") is True
+    assert _exp_is_unsupported_exchange("bfo") is True
+    assert _exp_is_unsupported_exchange("NCO") is True
+    assert _exp_is_unsupported_exchange("NFO") is False
+    assert _exp_is_unsupported_exchange("MCX") is False
+    assert _exp_is_unsupported_exchange("NSE") is False
+    assert _exp_is_unsupported_exchange(None) is False
+    assert _exp_is_unsupported_exchange("") is False
+
+
+def test_fetch_option_positions_skips_bfo_row_loudly():
+    """THE R6 regression. A BFO (SENSEX/BANKEX) option row must never
+    reach `_get_instrument_info("MCX", ...)` at all — pre-fix it was
+    silently misrouted there, missed, and vanished with zero
+    visibility. Post-fix: skipped BEFORE the instrument lookup, with a
+    loud CRITICAL log."""
+    import pandas as pd
+    from backend.api.algo.expiry import ExpiryEngine
+
+    df = pd.DataFrame([{
+        "exchange": "BFO", "tradingsymbol": "SENSEX26DEC85000CE",
+        "quantity": 10, "product": "NRML", "account": "ZG0790",
+    }])
+
+    engine = ExpiryEngine()
+    with patch("backend.api.algo.expiry.broker_apis.fetch_positions", return_value=[df]), \
+         patch.object(engine, "_get_instrument_info") as mock_lookup, \
+         patch("backend.api.algo.expiry.logger") as mock_logger:
+        result = engine._fetch_option_positions()
+
+    assert result == [], "a BFO row must never be classified or returned"
+    mock_lookup.assert_not_called(), (
+        "a BFO row must be skipped BEFORE the instrument-exchange "
+        "lookup — never misrouted into the MCX instrument list"
+    )
+    mock_logger.critical.assert_called_once()
+    assert "BFO" in mock_logger.critical.call_args[0][0]
+    assert "SENSEX26DEC85000CE" in mock_logger.critical.call_args[0][0]
+
+
+def test_fetch_future_positions_skips_nco_row_loudly():
+    """Same guard, the futures-fetch sibling, NCO exchange."""
+    import pandas as pd
+    from backend.api.algo.expiry import ExpiryEngine
+
+    df = pd.DataFrame([{
+        "exchange": "NCO", "tradingsymbol": "SOMENCOFUT",
+        "quantity": 5, "product": "NRML", "account": "ZG0790",
+    }])
+
+    engine = ExpiryEngine()
+    with patch("backend.api.algo.expiry.broker_apis.fetch_positions", return_value=[df]), \
+         patch.object(engine, "_get_instrument_info") as mock_lookup, \
+         patch("backend.api.algo.expiry.logger") as mock_logger:
+        result = engine._fetch_future_positions()
+
+    assert result == []
+    mock_lookup.assert_not_called()
+    mock_logger.critical.assert_called_once()
+    assert "NCO" in mock_logger.critical.call_args[0][0]
+
+
+def test_fetch_option_positions_still_processes_a_normal_nfo_sibling_row():
+    """Scope guard: the BFO skip must not collaterally affect a
+    perfectly normal NFO row in the SAME batch."""
+    import pandas as pd
+    from datetime import date as _date
+    from backend.api.algo.expiry import ExpiryEngine
+
+    df = pd.DataFrame([
+        {"exchange": "BFO", "tradingsymbol": "SENSEX26DEC85000CE",
+         "quantity": 10, "product": "NRML", "account": "ZG0790"},
+        {"exchange": "NFO", "tradingsymbol": "NIFTY26DEC25000CE",
+         "quantity": 50, "product": "NRML", "account": "ZG0790"},
+    ])
+    fake_inst = {
+        "tradingsymbol": "NIFTY26DEC25000CE", "instrument_type": "CE",
+        "name": "NIFTY", "strike": 25000.0, "expiry": _date(2026, 12, 31),
+    }
+
+    engine = ExpiryEngine()
+    with patch("backend.api.algo.expiry.broker_apis.fetch_positions", return_value=[df]), \
+         patch.object(engine, "_get_instrument_info",
+                       side_effect=lambda exch, sym: fake_inst if exch == "NFO" else None), \
+         patch("backend.api.algo.expiry.logger") as mock_logger:
+        result = engine._fetch_option_positions()
+
+    assert len(result) == 1
+    assert result[0].tradingsymbol == "NIFTY26DEC25000CE"
+    mock_logger.critical.assert_called_once()  # only for the BFO row

@@ -481,6 +481,30 @@ def _resolve_segment_close_times(today: "date | None" = None) -> "tuple[dtime, d
     return equity_close, mcx_close
 
 
+# R6 audit fix (2026-11-29): the generic NFO-vs-MCX exchange routing in
+# `_fetch_future_positions`/`_fetch_option_positions`
+# (`inst_exchange = "NFO" if exchange in ("NSE", "NFO") else "MCX"`)
+# silently misrouted a BFO (BSE F&O — SENSEX/BANKEX) or NCO exchange
+# position into the MCX instrument list, where the lookup almost always
+# misses and the position is dropped with zero visibility — no log, no
+# alert, it just vanishes from `scan_positions()`'s output. A full BFO/
+# SENSEX implementation is explicitly OUT OF SCOPE for this fix; the fix
+# is to make the gap LOUD instead of silent (see the two call sites'
+# own `logger.critical(...)` calls, mirroring the existing UNKNOWN-
+# moneyness alert convention `actions_live.py:_action_live_expiry_
+# auto_close` already uses for "found something I can't classify, do
+# NOT claim a false all-clear").
+_EXP_UNSUPPORTED_EXCHANGES = frozenset({"BFO", "NCO"})
+
+
+def _exp_is_unsupported_exchange(exchange: "str | None") -> bool:
+    """True for a position exchange this engine's routing cannot yet
+    classify at all (BFO/NCO) — see `_EXP_UNSUPPORTED_EXCHANGES`'s own
+    comment. Callers must alert loudly and skip, never silently feed
+    this into the NFO/MCX ternary."""
+    return (exchange or "").upper() in _EXP_UNSUPPORTED_EXCHANGES
+
+
 def _close_time_utc_for_exchange(exchange: str, equity_close_utc: datetime,
                                  mcx_close_utc: datetime) -> datetime:
     """Module-level counterpart to `ExpiryEngine._close_time_utc_for_exchange`
@@ -643,6 +667,19 @@ class ExpiryEngine:
                 qty      = int(row.get("quantity", 0))
                 if qty == 0:
                     continue
+                if _exp_is_unsupported_exchange(exchange):
+                    logger.critical(
+                        f"[EXPIRY] {symbol} ({row.get('account', '')}) is on "
+                        f"{exchange} — BFO/SENSEX and NCO are NOT YET "
+                        f"supported by this engine's instrument-exchange "
+                        f"routing (the generic NFO-vs-MCX ternary would "
+                        f"silently misroute it into the MCX instrument "
+                        f"list and it would vanish with no classification "
+                        f"at all). Skipping — this position needs MANUAL "
+                        f"review for expiry-day risk; it will NOT be "
+                        f"auto-closed by this engine."
+                    )
+                    continue
                 inst_exchange = "NFO" if exchange in ("NSE", "NFO") else "MCX"
                 inst = self._get_instrument_info(inst_exchange, symbol)
                 if not inst:
@@ -775,6 +812,20 @@ class ExpiryEngine:
                 qty = int(row.get("quantity", 0))
 
                 if qty == 0:
+                    continue
+
+                if _exp_is_unsupported_exchange(exchange):
+                    logger.critical(
+                        f"[EXPIRY] {symbol} ({row.get('account', '')}) is on "
+                        f"{exchange} — BFO/SENSEX and NCO are NOT YET "
+                        f"supported by this engine's instrument-exchange "
+                        f"routing (the generic NFO-vs-MCX ternary would "
+                        f"silently misroute it into the MCX instrument "
+                        f"list and it would vanish with no classification "
+                        f"at all). Skipping — this position needs MANUAL "
+                        f"review for expiry-day risk; it will NOT be "
+                        f"auto-closed by this engine."
+                    )
                     continue
 
                 # Look up instrument to get expiry, strike, type
