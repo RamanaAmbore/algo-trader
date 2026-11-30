@@ -767,17 +767,20 @@
     mkWeightPctCol({ RA: '', numericHdr, pctFmtGrid, getTotalCurVal: () => _holdingsTotalCurVal }),
     { field: 'cur_val',               headerName: 'Value',  width: 88, valueFormatter: aggFmtGrid, type: 'numericColumn', headerClass: numericHdr },
     // Account is the TRAILING column here (operator moved it off the
-    // lead per the "action-first" ordering above) — per the first-
-    // column-only decoration rule (2026-09, operator sign-off), the
-    // per-account stripe/tint (acctFill/ag-col-acct + acctCellStyle's
-    // --acct-stripe) is reserved for grids where Account leads. Renders
-    // as a plain cell here; acctCellRenderer stays for mask logic only.
+    // lead per the "action-first" ordering above). The 2026-09
+    // "first-column-only decoration" rule that once reserved the
+    // acctFill stripe/tint for leading Account columns only is
+    // SUPERSEDED (2026-11-29, operator: "for account it is fill as well
+    // as stripe. the current colored stripe on left should exist for
+    // all account columns") — every Account column on this page,
+    // leading or trailing, now carries the same acctFill background +
+    // acctCellStyle stripe.
     // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix,
     // matches every other Account column on this page) — this column is
     // UNPINNED, so defaultCol's flex:1 still stretches its rendered
     // pixel width to fill leftover row space; the literal width/minWidth
     // only matter as the SSOT config value and as the flex-shrink floor.
-    { field: 'account',               headerName: 'Account',  width: 65, minWidth: 56, cellRenderer: acctCellRenderer },
+    { field: 'account',               headerName: 'Account',  width: 65, minWidth: 56, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
   ];
 
   // Positions summary — Account leads (operator: "in summary keep the
@@ -921,17 +924,17 @@
     // equity rows from polluting the option column.
     mkDeltaCol({ RA: pnlCls, numericHdr }),
     mkThetaCol({ RA: pnlCls, numericHdr, aggFmtGrid }),
-    // Account is the TRAILING column here (matches holdingsCols above) —
-    // per the first-column-only decoration rule (2026-09, operator
-    // sign-off), the per-account stripe/tint (acctFill/ag-col-acct +
-    // acctCellStyle's --acct-stripe) is reserved for grids where Account
-    // leads. Renders as a plain cell here; acctCellRenderer stays for
-    // mask logic only.
+    // Account is the TRAILING column here (matches holdingsCols above).
+    // Superseded 2026-11-29 (operator: "for account it is fill as well
+    // as stripe. the current colored stripe on left should exist for
+    // all account columns") — see holdingsCols' matching comment above
+    // for the full reasoning. Every Account column on this page now
+    // carries the same acctFill background + acctCellStyle stripe.
     // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix,
     // matches every other Account column on this page) — unpinned, so
     // defaultCol's flex:1 still governs the rendered pixel width; see
     // holdingsCols' matching comment above.
-    { field: 'account',       headerName: 'Account',   width: 65, minWidth: 56, cellRenderer: acctCellRenderer },
+    { field: 'account',       headerName: 'Account',   width: 65, minWidth: 56, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
   ]);
 
   // Order: Net (broker's account value, renamed avail_margin in
