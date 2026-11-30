@@ -72,6 +72,16 @@ def _canned_result() -> dict:
             {"account": "Z1####", "month": "2026-11", "segment": "equity", "realized_pnl": -20000.0},
             {"account": "Z2####", "month": "2026-11", "segment": "commodities", "realized_pnl": 9000.0},
         ],
+        # Per-leaf Net sibling of `segment_cells` (2026-11-29) — note it
+        # deliberately has FEWER entries (3, not 4) and DIFFERENT values
+        # from the Gross `segment_cells` above: the (Z1####, 2026-11,
+        # equity) leg has no synced Charges yet, so it's simply absent
+        # here, never a fabricated 0 or a copy of the Gross figure.
+        "segment_net_cells": [
+            {"account": "Z1####", "month": "2026-10", "segment": "commodities", "realized_pnl": 29500.0},
+            {"account": "Z1####", "month": "2026-10", "segment": "derivatives", "realized_pnl": 19500.0},
+            {"account": "Z2####", "month": "2026-11", "segment": "commodities", "realized_pnl": 8500.0},
+        ],
         "available_accounts": ["Z1####", "Z2####"],
         "available_months": ["2026-10", "2026-11"],
         "month_totals": {"2026-10": 50000.0, "2026-11": -11000.0},
@@ -149,6 +159,7 @@ class TestPnlByAccountMonthEndpoint:
         result = await _call(result=_EMPTY_RESULT)
         assert result.cells == []
         assert result.segment_cells == []
+        assert result.segment_net_cells == []
         assert result.accounts == []
         assert result.months == []
         assert result.grand_total == 0.0
@@ -222,6 +233,58 @@ class TestPnlByAccountMonthEndpoint:
     async def test_empty_segment_cells_is_a_real_empty_list(self):
         result = await _call(result=_EMPTY_RESULT)
         assert result.segment_cells == []
+
+    # ── segment_net_cells (2026-11-29) ─────────────────────────────────
+
+    @pytest.mark.asyncio
+    async def test_segment_net_cells_round_trip_into_the_response(self):
+        """Exact-equality on the FULL set (not spot lookups) so a
+        copy-paste bug that filled `segment_net_cells` from
+        `segment_cells` (same 4 entries, Gross values) would fail this
+        test — the real fixture has 3 entries with distinct Net
+        values."""
+        result = await _call(result=_canned_result())
+
+        assert isinstance(result.segment_net_cells, list)
+        assert all(isinstance(c, _PnlBySegmentCell) for c in result.segment_net_cells)
+        actual = {
+            (c.account, c.month, c.segment): c.realized_pnl
+            for c in result.segment_net_cells
+        }
+        assert actual == {
+            ("Z1####", "2026-10", "commodities"): 29500.0,
+            ("Z1####", "2026-10", "derivatives"): 19500.0,
+            ("Z2####", "2026-11", "commodities"): 8500.0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_segment_net_cells_can_have_fewer_legs_than_segment_cells(self):
+        """Per-leaf Net has no cross-segment all-or-nothing rule the
+        way the combined `net_cells`/`grand_net_total` do — a leg
+        missing synced Charges is simply absent, never a fabricated 0
+        or a copy of its Gross sibling."""
+        result = await _call(result=_canned_result())
+
+        assert len(result.segment_cells) == 4
+        assert len(result.segment_net_cells) == 3
+        net_keys = {(c.account, c.month, c.segment) for c in result.segment_net_cells}
+        assert ("Z1####", "2026-11", "equity") not in net_keys
+
+    @pytest.mark.asyncio
+    async def test_empty_segment_net_cells_is_a_real_empty_list(self):
+        result = await _call(result=_EMPTY_RESULT)
+        assert result.segment_net_cells == []
+
+    @pytest.mark.asyncio
+    async def test_missing_segment_net_cells_key_degrades_to_empty_list(self):
+        """A caller (or a stale mock) still on the pre-2026-11-29 shape
+        — no `segment_net_cells` key at all — must not crash the
+        route; `.get("segment_net_cells", [])` degrades to an empty
+        list rather than a KeyError."""
+        canned = _canned_result()
+        del canned["segment_net_cells"]
+        result = await _call(result=canned)
+        assert result.segment_net_cells == []
 
     # ── Gross/Charges/Net (2026-11-28) ─────────────────────────────────
 
@@ -299,6 +362,7 @@ class TestPnlByAccountMonthAdminUnmask:
 
         assert {c.account for c in result.cells} == {"ZG0790", "ZJ6294"}
         assert {c.account for c in result.segment_cells} == {"ZG0790", "ZJ6294"}
+        assert {c.account for c in result.segment_net_cells} == {"ZG0790", "ZJ6294"}
         assert result.accounts == ["ZG0790", "ZJ6294"]
         assert result.available_accounts == ["ZG0790", "ZJ6294"]
         assert result.account_totals == {"ZG0790": 30000.0, "ZJ6294": 9000.0}
@@ -318,6 +382,31 @@ class TestPnlByAccountMonthAdminUnmask:
         by_key = {(c.account, c.month): c.realized_pnl for c in masked_result.cells}
         assert by_key[("Z2####", "2026-11")] == 9000.0
         assert masked_result.account_totals == {"Z1####": 30000.0, "Z2####": 9000.0}
+
+    @pytest.mark.asyncio
+    async def test_non_admin_request_still_sees_masked_segment_net_cells(self):
+        """Same canned result, same live registry — only `is_admin`
+        flips. A real registry mapping is in place (unlike a bare
+        `_EMPTY_RESULT`/no-patch run), so this actually exercises the
+        `is_admin=False` branch of `_unmask_pnl_by_account_month_result()`
+        rather than passing trivially because nothing would change
+        either way. `mask_account()` is NOT idempotent — a wrongly
+        double-masked 'Z1####' would come back as 'Z#####', which this
+        also pins against."""
+        with patch(
+            "backend.shared.helpers.utils._REGISTRY",
+            {"ZG0790": "Z1####", "ZJ6294": "Z2####"},
+        ):
+            result = await _call(result=_canned_result(), is_admin=False)
+
+        net_accounts = {c.account for c in result.segment_net_cells}
+        assert net_accounts == {"Z1####", "Z2####"}
+        assert "Z#####" not in net_accounts
+        by_key = {
+            (c.account, c.month, c.segment): c.realized_pnl
+            for c in result.segment_net_cells
+        }
+        assert by_key[("Z1####", "2026-10", "commodities")] == 29500.0
 
     @pytest.mark.asyncio
     async def test_a_masked_account_absent_from_the_live_registry_is_left_unresolved(self):
