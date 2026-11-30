@@ -283,6 +283,47 @@ def _parsed_or_none(symbol):
         return None
 
 
+def _real_expiry_date_for_symbol(symbol: str):
+    """Real per-contract expiry date for `symbol`, read from the live
+    instruments cache — same O(1), pure, never-fetches-or-blocks lookup
+    mechanism `expiry.py:_mcx_devolvement_future_symbol` already uses
+    (`cache.peek_stale("instruments")` + `_instrument_index(items).get`),
+    reused here rather than re-implemented a second time. Returns `None`
+    on ANY miss — instruments cache not yet warm in this process, or
+    `symbol` not currently listed (already expired/purged, or simply
+    unknown/unparseable as an exact tradingsymbol) — so every caller
+    must treat `None` as "fall back to the parser's approximate date",
+    never as "this symbol has no expiry".
+
+    2026-11-29 fix (D1 — audit, live incident risk): `parse_tradingsymbol()`'s
+    monthly-expiry guess (last Friday for MCX options, last Tuesday/
+    Thursday for NSE/NFO, documented as "best-effort" in that function's
+    own docstring) is only an APPROXIMATION of the real listed contract's
+    expiry. `ExpiryEngine.scan_positions()` (`expiry.py`) filters on the
+    REAL instrument expiry read from the broker/instruments cache, never
+    the parser's guess. Any OTHER caller deciding "is this symbol
+    expiring today" (a condition-gate resolver that must open on the
+    SAME day `scan_positions()` finds something) has to resolve the same
+    real date — otherwise the two can disagree on which calendar day is
+    actually expiry day (confirmed case: GOLD's real December 2026
+    expiry is 2026-12-31; the parser's approximation is ~2026-12-25),
+    and the gate opens on the wrong day while the real expiry day gets
+    no alert/auto-close attempt at all."""
+    try:
+        from backend.api import cache as _cache
+        cached = _cache.peek_stale("instruments")
+        if cached is None:
+            return None
+        from backend.api.algo.derivatives import _instrument_index
+        inst = _instrument_index(cached.items).get((symbol or "").upper())
+        if inst is None or not inst.x:
+            return None
+        from datetime import date as _date
+        return _date.fromisoformat(inst.x)
+    except Exception:
+        return None
+
+
 def underlying_of_symbol(symbol: str) -> Optional[str]:
     """Return the underlying root (e.g. 'NIFTY', 'CRUDEOIL') for an F&O
     tradingsymbol, or None for a cash-equity / unparseable symbol.
@@ -342,7 +383,10 @@ def _option_moneyness(ctx, row):
 # grammar_tokens/ (Wave 1, scope batch A of the DSL-token unification
 # plan) — see grammar_tokens/scope_positions_expiring_today.py and its two
 # siblings. `_parsed_or_none` stays here — shared helper imported by all
-# three (and several metric resolvers already migrated).
+# three (and several metric resolvers already migrated). `_real_expiry_
+# date_for_symbol` (above) stays here too, for the same reason — both
+# `scope_positions_expiring_today.py` and
+# `metric_is_expiry_preclose_alert_window.py` import it (D1 fix, 2026-11-29).
 
 
 # Time metrics (minutes_since_open, minutes_until_close) and the 10

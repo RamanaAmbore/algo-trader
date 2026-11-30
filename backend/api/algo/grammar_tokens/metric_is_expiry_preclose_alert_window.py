@@ -159,6 +159,21 @@ def _is_exchange_expiring_exactly_today(ctx, exchange: str) -> bool:
     added to that one, so its ≤1.5-day semantic for every OTHER caller
     is provably untouched.
 
+    2026-11-29 fix (D1): resolves each row's REAL per-contract expiry
+    via `_real_expiry_date_for_symbol()` (instruments-cache lookup,
+    `grammar.py` — same mechanism `expiry.py:_mcx_devolvement_future_
+    symbol` already uses) FIRST, falling back to `parsed['expiry']`
+    (the parser's approximate monthly-expiry guess) only on a genuine
+    cache miss. Before this fix, this function trusted the parser's
+    approximation unconditionally, which can disagree with the REAL
+    listed contract's expiry `ExpiryEngine.scan_positions()` filters
+    on — e.g. GOLD's real December 2026 expiry is 2026-12-31, the
+    parser's approximation is ~2026-12-25. That let this window open a
+    day early (or never, depending on the sign of the drift) relative
+    to the real expiry day, producing exactly the self-contradicting
+    alert/silent-no-op class of bug this function's 2026-11-26 fix
+    above was written to close, except from a different cause.
+
     Perf (P3-4, 2026-11-27): memoized per `(ctx, exchange)` — see this
     module's own docstring for why the memo lives on `ctx` itself
     rather than a module-level, id()-keyed cache. `_expiry_preclose_
@@ -177,7 +192,7 @@ def _is_exchange_expiring_exactly_today(ctx, exchange: str) -> bool:
         return memo[exchange]
 
     rows_src = getattr(ctx, 'position_rows', None) or []
-    from backend.api.algo.grammar import _parsed_or_none
+    from backend.api.algo.grammar import _parsed_or_none, _real_expiry_date_for_symbol
     from backend.api.algo.derivatives import days_to_expiry
     from backend.shared.helpers.date_time_utils import close_time_for_exchange
 
@@ -189,11 +204,12 @@ def _is_exchange_expiring_exactly_today(ctx, exchange: str) -> bool:
         parsed = _parsed_or_none(sym)
         if not parsed or not parsed.get('expiry'):
             continue
+        expiry_date = _real_expiry_date_for_symbol(sym) or parsed['expiry']
         try:
-            close_time = close_time_for_exchange(r.get('exchange'), parsed['expiry'])
+            close_time = close_time_for_exchange(r.get('exchange'), expiry_date)
             if close_time is None:
                 close_time = (15, 30)
-            d = float(days_to_expiry(parsed['expiry'], ref=ctx.now, close_time=close_time))
+            d = float(days_to_expiry(expiry_date, ref=ctx.now, close_time=close_time))
         except Exception:
             continue
         if d < 1.0:
