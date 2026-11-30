@@ -5940,13 +5940,24 @@
       {/snippet}
     </CardHeader>
     <!--
-      When the backend says spot_source='fallback' (e.g. CRUDEOIL
-      future not found in any broker's instruments cache → strike-
-      as-degenerate-spot), suppress the value entirely so the chart
-      doesn't briefly show a wrong number (150000 for GOLDM, 9000
-      for CRUDEOIL) before correcting on the next poll. Force
-      loading=true instead — operator sees an explicit loading
-      state, not a misleading number.
+      Stale-comment correction (P2-B fix, 2026-11-29 audit): this
+      comment used to claim `spot_source==='fallback'` forced
+      `loading=true` here — no such check ever existed at this call
+      site (`loading` below is `!payoffDisplay && (loading ||
+      _strategyStale)`, with no `spot_source` reference at all). What
+      actually protects against a wrong number when the backend
+      resolves a degenerate/fallback spot (e.g. CRUDEOIL future not
+      found in any broker's instruments cache → strike-as-spot) is
+      INSIDE OptionsPayoff.svelte: the expiry dart, the Exp P&L pill,
+      AND (as of this fix) the Mark P&L/MARK ADJ/Exp P&L text readouts
+      all share one `spot >= sMin && spot <= sMax` guard — when the
+      live front-month spot this page passes in falls outside the
+      backend curve's own grid range, all of them suppress together
+      rather than `interpAt()`'s out-of-range clamp (derivativesMath.js)
+      printing a real-looking but wrong edge-of-curve number. See
+      OptionsPayoff.svelte's own comment at that guard for the full
+      writeup. The `_payoffStaleReason` badge above (P2-A fix) is the
+      separate, operator-visible marker for a degraded `spot_source`.
     -->
     <div class="card-body">
       <OptionsPayoff

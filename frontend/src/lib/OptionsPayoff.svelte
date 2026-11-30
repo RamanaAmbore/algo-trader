@@ -1127,7 +1127,21 @@
           </span>
         </div>
       {/if}
-      {#if curveAtSpot}
+      <!-- P2-B fix (2026-11-29 audit): Mark P&L / MARK ADJ / Exp P&L now
+           share the EXACT same `spot >= sMin && spot <= sMax` suppression
+           the expiry dart (`{#if curveAtSpot != null && spot >= sMin &&
+           spot <= sMax}`, below) and the Exp P&L pill (same condition)
+           already use — not a new, independently-derived guard. Before
+           this fix, these text readouts had NO such guard at all: when
+           `payoffSpot` falls outside the backend curve's own grid range
+           (e.g. a degenerate/fallback spot the backend anchored the grid
+           around, while the live front-month price is a real but
+           unrelated number), `interpAt()`'s out-of-range behaviour
+           (derivativesMath.js) CLAMPS to the nearest grid edge rather
+           than returning null — so a real-looking ₹ number kept
+           printing here while the dart/pill were already correctly
+           hidden, visibly disagreeing with them. -->
+      {#if curveAtSpot && spot >= sMin && spot <= sMax}
         {#if curveAtSpot.today_value != null}
         <div class="ps-row">
           <span class="ps-k" bind:this={_psHintAnchor.pnl} role="button" tabindex="0"
