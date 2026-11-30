@@ -8,6 +8,12 @@
  * historical performance" ... "go ahead. the performance page should
  * be accurate, and show the important performance numbers clearly."
  *
+ * 2026-11-30 (operator: "you can show realized and unrealized in the
+ * same row. you can show realized first and then unrealized next in
+ * the same row") — both figures render inside ONE `.nav-cum` row, as
+ * two inner spans (Realized first, Unrealized second), each keeping its
+ * own independent sign-based color.
+ *
  * Design (see PerformancePage.svelte's own comments on
  * `_realizedSinceInception`/`_unrealizedTotal` for the full reasoning):
  *   - Realized  = the server-computed `grand_net_total` from a SEPARATE,
@@ -116,16 +122,21 @@ test('FIRM NAV shows Realized + Unrealized, each from its own source, summing to
 
   await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
 
+  // 2026-11-30 (operator: "you can show realized and unrealized in the
+  // same row... realized first and then unrealized next") — ONE
+  // `.nav-cum` row holds both figures now, each in its own inner span so
+  // they can keep independent sign-based colors.
   const cum = navCum(page);
-  await expect(cum.first()).toBeVisible({ timeout: 15_000 });
-  await expect(cum).toHaveCount(2);
+  await expect(cum).toHaveCount(1);
+  await expect(cum).toBeVisible({ timeout: 15_000 });
 
-  const realizedText   = await cum.nth(0).textContent();
-  const unrealizedText = await cum.nth(1).textContent();
+  const rowText = await cum.textContent();
 
-  expect(realizedText).toContain('Realized:');
-  expect(realizedText).toContain('2.75L'); // aggCompact(275430.5)
-  expect(unrealizedText).toContain('Unrealized:');
+  expect(rowText).toContain('Realized:');
+  expect(rowText).toContain('2.75L'); // aggCompact(275430.5)
+  expect(rowText).toContain('Unrealized:');
+  // Realized must appear BEFORE Unrealized in the row's own text order.
+  expect(rowText.indexOf('Realized:')).toBeLessThan(rowText.indexOf('Unrealized:'));
   // EXPECTED_UNREALIZED_TOTAL = 10800 — assert via the real aggCompact
   // import rather than a hand-typed string, so this can't silently
   // drift from the formatter's own rounding rule (it rounds to the
@@ -135,13 +146,12 @@ test('FIRM NAV shows Realized + Unrealized, each from its own source, summing to
     // existing public_performance_navcard_as_of.spec.js.
     return import('/src/lib/format.js').then((m) => m.aggCompact(10800));
   });
-  expect(unrealizedText).toContain(expectedUnrealizedStr);
+  expect(rowText).toContain(expectedUnrealizedStr);
 
   // The literal regression: once the split has rendered, the old
   // single-line label must never reappear.
-  const fullText = `${realizedText} ${unrealizedText}`;
-  expect(fullText).not.toContain('Cumulative:');
-  expect(fullText).not.toContain('Portfolio Gain:');
+  expect(rowText).not.toContain('Cumulative:');
+  expect(rowText).not.toContain('Portfolio Gain:');
 });
 
 test('positionUnrealizedOnly fallback rule is actually exercised, not bypassed — a split-fields-absent row counts its whole pnl', async ({ page }) => {
@@ -150,7 +160,7 @@ test('positionUnrealizedOnly fallback rule is actually exercised, not bypassed �
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(HIST_FIXTURE_UNFILTERED) }));
 
   await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
-  const unrealizedText = await navCum(page).nth(1).textContent();
+  const unrealizedText = await navCum(page).textContent();
 
   // Direct, SSOT re-derivation via the real shared helper (not a second
   // hand-typed formula) — proves the page's rendered number matches

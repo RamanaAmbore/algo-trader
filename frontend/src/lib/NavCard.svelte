@@ -244,12 +244,20 @@
                still open). Both firm-wide, never scoped by the page's
                account-filter picker — see PerformancePage.svelte's own
                comment on `_realizedSinceInception`/`_unrealizedTotal`
-               for why. -->
-          <div class="nav-cum {pnlClass(realizedSinceInception)} tabular-nums">
-            Realized: {signLabel(realizedSinceInception)}₹{aggCompact(Math.abs(realizedSinceInception))}
-          </div>
-          <div class="nav-cum {pnlClass(unrealizedTotal)} tabular-nums">
-            Unrealized: {signLabel(unrealizedTotal)}₹{aggCompact(Math.abs(unrealizedTotal))}
+               for why.
+               2026-11-30 (operator: "you can show realized and
+               unrealized in the same row... realized first and then
+               unrealized next") — one row, Realized then Unrealized,
+               each keeping its OWN sign-based color (a profitable
+               realized total sitting next to a losing unrealized one,
+               or vice versa, must still read as two distinct figures,
+               not one blended color). -->
+          <div class="nav-cum tabular-nums">
+            <span class={pnlClass(realizedSinceInception)}
+            >Realized: {signLabel(realizedSinceInception)}₹{aggCompact(Math.abs(realizedSinceInception))}</span>
+            <span class="nav-cum-sep">&nbsp;&middot;&nbsp;</span>
+            <span class={pnlClass(unrealizedTotal)}
+            >Unrealized: {signLabel(unrealizedTotal)}₹{aggCompact(Math.abs(unrealizedTotal))}</span>
           </div>
         {:else if firmCumPnl !== 0}
           <!-- Fallback while the Realized/Unrealized split hasn't loaded
@@ -405,6 +413,12 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     margin-top: 0.05rem;
+  }
+  /* Neutral divider between the Realized/Unrealized spans sharing one
+     row — never the gain/loss color of either side. */
+  .nav-cum-sep {
+    color: var(--card-muted-text, #7a6b52);
+    font-weight: 400;
   }
 
   /* ── As-of timestamp ────────────────────────────────────────────── */
