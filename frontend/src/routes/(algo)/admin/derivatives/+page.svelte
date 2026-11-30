@@ -4822,7 +4822,41 @@
           hasHadFreshSnapshot: _hasHadFreshPositionsSnapshot,
         });
         const _positionsFresh = _recentEnough && _rootTrusted;
-        if (!_hasEnabledLegs && strategy !== null && _positionsLoaded && instrumentsReady && _positionsFresh) strategy = null;
+        if (!_hasEnabledLegs && strategy !== null && _positionsLoaded && instrumentsReady && _positionsFresh) {
+          strategy = null;
+          // P1 fix (2026-11-29 audit): also drop this root's cached
+          // last-good payoff snapshot (`_payoffSnapshotByRoot`, declared
+          // further below with `payoffDisplay`). Without this, `strategy`
+          // going null here does NOT make `_strategyStale` true (it's
+          // `!!strategy && ...` — false whenever strategy itself is
+          // null), so `payoffDisplay` falls through to
+          // `_payoffSnapshotByRoot[selectedUnderlying]` — the LAST
+          // snapshot cached before the freeze, with its OLD
+          // payoff/breakevens/legCount/expiryPnlOffset — instead of null/
+          // `_clientPayoffStub`. That stale snapshot then gets re-
+          // evaluated against the CURRENT `payoffSpot` (which, with
+          // `strategy` null, falls to the live front-month tick — a
+          // DIFFERENT contract for MCX roots that roll at the same 08:00
+          // boundary), producing a visibly wrong number while the Legs
+          // grid/Snapshot/NavStrip have already correctly switched to the
+          // frozen value. Deleting the entry here is the only wipe site
+          // for `strategy` (grep confirms `strategy = null` has exactly
+          // one call site in this file), so one `delete` covers every
+          // trigger path: the live freeze tick itself, AND a page reload
+          // within the cache's 5-minute window — `_loadCache()` restores
+          // the OLD `strategy` from sessionStorage, the snapshot-write
+          // effect (`payoffDisplay`'s own declaration below) briefly
+          // re-populates `_payoffSnapshotByRoot` for it since
+          // `_strategyStale` is false (underlying matches), and the very
+          // next `loadStrategy()` tick re-enters this branch and clears
+          // it again — so the stale entry never survives long enough to
+          // be read by `payoffDisplay`.
+          if (selectedUnderlying in _payoffSnapshotByRoot) {
+            const _next = { ..._payoffSnapshotByRoot };
+            delete _next[selectedUnderlying];
+            _payoffSnapshotByRoot = _next;
+          }
+        }
         _synthCache = null;
       }
       strategyErr = ''; _stratFails = 0;
@@ -5518,8 +5552,12 @@
   /** Atomic overlay data source. Live + current → the fresh snapshot.
    *  Stale (mid underlying-switch) but this root has rendered before
    *  this session → its last-good snapshot, frozen until the new fetch
-   *  lands. Never rendered before for this root → null, the ONLY case
-   *  that falls through to the client-side stub / cold-start placeholder. */
+   *  lands. Null — EITHER never rendered before for this root (cold
+   *  start) OR `strategy` was just wiped to null for the CURRENT root
+   *  because every F&O leg went expired-but-held (`loadStrategy`'s own
+   *  wipe site deletes this root's cache entry at the same moment, so
+   *  that case reads identically to cold-start here) — falls through to
+   *  the client-side stub / cold-start placeholder. */
   const payoffDisplay = $derived.by(() => {
     if (strategy && !_strategyStale) return _payoffSnapshot;
     return _payoffSnapshotByRoot[selectedUnderlying] ?? null;
