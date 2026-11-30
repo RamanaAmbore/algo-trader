@@ -368,6 +368,13 @@ async def release_held_order(order_id: int, actor: str) -> dict:
         if row.status != "HELD":
             return {"ok": False, "reason": f"order is {row.status}, not HELD", "status": row.status}
         rec = parse_hold_record(row.hold_json) or {}
+        # R3 audit fix (2026-11-29): only an EXPIRY_CLOSE-shaped hold's
+        # resumed chase gets a bounded auto-release deadline for its own
+        # SECONDARY repeated-rejection hold — AGENT_CLOSE (the other
+        # category that falls through to this default handler) is a
+        # different agent's own `require_release` mechanism with its own,
+        # unrelated release-timeout semantics and must not inherit this.
+        is_expiry_close_release = rec.get("category") == HoldCategory.EXPIRY_CLOSE.value
 
         try:
             broker = get_broker(row.account)
@@ -427,14 +434,15 @@ async def release_held_order(order_id: int, actor: str) -> dict:
 
     asyncio.create_task(_chase_released(
         row_id, account, symbol, exchange, side, qty, product, chase_level,
-        agent_id=agent_id,
+        agent_id=agent_id, rejection_hold_eligible=is_expiry_close_release,
     ))
     logger.info(f"[RELEASE] order {row_id} released by {actor}")
     return {"ok": True, "reason": "released; chasing", "status": "OPEN"}
 
 
 async def _chase_released(row_id, account, symbol, exchange, side, qty, product,
-                          level: str = "med", agent_id: "int | None" = None) -> None:
+                          level: str = "med", agent_id: "int | None" = None,
+                          rejection_hold_eligible: bool = False) -> None:
     from backend.api.algo.chase import chase_order, _ch_mark_chase_inactive
     from backend.api.routes.orders_helpers import _live_chase_config
     # P1 fix (2026-10): was a hardcoded MED tuple regardless of `level` —
@@ -443,6 +451,27 @@ async def _chase_released(row_id, account, symbol, exchange, side, qty, product,
     # collapsing a third independent copy of the L/M/H tier table.
     cfg = _live_chase_config(level, intent="close", product=product)
     cfg.exchange = exchange
+    # R3 audit fix (2026-11-29): bound the SECONDARY repeated-rejection
+    # hold this resumed chase may fall into
+    # (`chase.py:_ch_hold_on_repeated_rejection`) with a real auto-release
+    # deadline — ONLY for the EXPIRY_CLOSE release path (`rejection_hold_
+    # eligible`, set by `release_held_order` from the row's own
+    # `hold_json["category"]`). A resolver failure degrades to no
+    # deadline (the exact prior behaviour) and never blocks the resumed
+    # chase itself.
+    if rejection_hold_eligible:
+        try:
+            from backend.api.algo.expiry import _resolve_exchange_close_utc
+            from backend.api.algo.order_hold import EXPIRY_REJECTION_HOLD_RELEASE_POLICY
+            cfg.rejection_hold_policy = EXPIRY_REJECTION_HOLD_RELEASE_POLICY
+            cfg.rejection_hold_close_time_utc = _resolve_exchange_close_utc(exchange)
+        except Exception as e:
+            logger.warning(
+                f"[RELEASE] rejection-hold close-time resolution failed "
+                f"for resumed order {row_id} — secondary repeated-"
+                f"rejection hold will have no auto-release deadline if "
+                f"it occurs: {e}"
+            )
     try:
         await chase_order(account=account, symbol=symbol, transaction_type=side,
                           quantity=qty, cfg=cfg, algo_order_id=row_id,

@@ -1395,8 +1395,13 @@ class TestExpLegInFlightCancelFailedPaths:
 
 class TestAgentCloseAutoReleaseSweepWidenedCategories:
     def test_both_categories_in_the_set(self):
+        """"agent_order" added by the R3 audit fix (2026-11-29) — see
+        `_AUTO_RELEASE_CATEGORIES`'s own comment. The Python-level
+        `auto_release_at`-presence check (a few lines below the SQL
+        filter) is what keeps this addition from reopening auto-release
+        for every OTHER agent_order hold that never meant to opt in."""
         from backend.api.background import _AUTO_RELEASE_CATEGORIES
-        assert _AUTO_RELEASE_CATEGORIES == {"agent_close", "expiry_close"}
+        assert _AUTO_RELEASE_CATEGORIES == {"agent_close", "expiry_close", "agent_order"}
 
     @pytest.mark.asyncio
     async def test_unrelated_category_is_skipped(self):

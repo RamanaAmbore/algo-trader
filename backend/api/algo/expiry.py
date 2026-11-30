@@ -33,7 +33,9 @@ from backend.shared.helpers.utils import config
 from backend.api.algo.chase import chase_order, ChaseConfig, ChaseResult, ChaseStatus
 from backend.api.algo.derivatives import _OPT_MONTHLY
 from backend.api.algo.grammar import _parsed_or_none
-from backend.api.algo.order_hold import HoldCategory, _resolve_hold_auto_release_at
+from backend.api.algo.order_hold import (
+    HoldCategory, _resolve_hold_auto_release_at, EXPIRY_REJECTION_HOLD_RELEASE_POLICY,
+)
 from backend.api.algo.order_hold_gate import expiry_close_held, record_held_order
 
 logger = get_logger(__name__)
@@ -428,6 +430,80 @@ from backend.api.algo.order_inflight import (  # noqa: E402
     _exp_alert_cancel_failed_stale,
     _CANCEL_FAILED_ALERTED,
 )
+
+
+def _resolve_segment_close_times(today: "date | None" = None) -> "tuple[dtime, dtime]":
+    """Read equity_close and mcx_close from config. Returns (equity_close, mcx_close).
+
+    Pure module-level function (R3 audit fix, 2026-11-29 — extracted
+    from `ExpiryEngine._parse_segment_close_times`, which never used
+    `self` at all, so `order_release.py` can resolve the same close
+    times without constructing a real `ExpiryEngine` instance, which has
+    `__init__` side effects (`/admin/settings` reads) it has no reason
+    to pay for just to read today's close times).
+
+    Routes each segment's `sessions` list through
+    `resolve_dst_aware_sessions()` — the documented SSOT for the YAML
+    `market_segments` config (see CLAUDE.md's "MCX DST-aware non-agri
+    close time") — before reading its `end` time, so the commodity
+    segment's resolved close tracks the real US-DST-dependent MCX
+    non-agri close (23:30 in-DST, 23:55 in the US-winter window)
+    instead of the static legacy `hours_end` literal, which always
+    reads 23:30 regardless of season. Equity/NSE is untouched by the
+    resolver (it is keyed on `holiday_exchange == "MCX"`), so its
+    close is still read the old way. Falls back to the legacy
+    `hours_end` field — same default as before this fix — whenever a
+    segment carries no `sessions` list at all (not the current
+    production YAML shape, but a config this function must not
+    mishandle).
+
+    `today` defaults to the real IST date — tests/callers may pass an
+    explicit date to pin the DST-season resolution.
+    """
+    from backend.shared.helpers.date_time_utils import resolve_dst_aware_sessions
+    if today is None:
+        today = timestamp_indian().date()
+    segments = config.get("market_segments", {})
+    equity_close = dtime(15, 30)
+    mcx_close    = dtime(23, 30)
+    for name, seg in segments.items():
+        resolved_sessions = resolve_dst_aware_sessions(seg, today)
+        end_str = (
+            resolved_sessions[-1].get("end")
+            if resolved_sessions
+            else seg.get("hours_end", "15:30")
+        )
+        h, m = map(int, end_str.split(":"))
+        if name == "equity":
+            equity_close = dtime(h, m)
+        elif name == "commodity":
+            mcx_close = dtime(h, m)
+    return equity_close, mcx_close
+
+
+def _close_time_utc_for_exchange(exchange: str, equity_close_utc: datetime,
+                                 mcx_close_utc: datetime) -> datetime:
+    """Module-level counterpart to `ExpiryEngine._close_time_utc_for_exchange`
+    (R3 audit fix, 2026-11-29) — same two-bucket rule, usable by
+    `order_release.py` without an engine instance."""
+    return mcx_close_utc if (exchange or "").upper() in ("MCX", "NCO") else equity_close_utc
+
+
+def _resolve_exchange_close_utc(exchange: str, today: "date | None" = None) -> datetime:
+    """One-call convenience wrapper (R3 audit fix, 2026-11-29): resolve
+    *exchange*'s own session-close instant for *today*, already combined
+    with the date and converted to UTC — the exact shape `order_release.py`'s
+    `_chase_released` needs for `ChaseConfig.rejection_hold_close_time_utc`,
+    without duplicating the IST-combine-then-UTC-convert dance
+    `ExpiryEngine.close_positions()` already does inline."""
+    from zoneinfo import ZoneInfo
+    if today is None:
+        today = timestamp_indian().date()
+    equity_close_t, mcx_close_t = _resolve_segment_close_times(today)
+    _ist = ZoneInfo("Asia/Kolkata")
+    equity_close_utc = datetime.combine(today, equity_close_t, tzinfo=_ist).astimezone(timezone.utc)
+    mcx_close_utc = datetime.combine(today, mcx_close_t, tzinfo=_ist).astimezone(timezone.utc)
+    return _close_time_utc_for_exchange(exchange, equity_close_utc, mcx_close_utc)
 
 
 class ExpiryEngine:
@@ -1166,6 +1242,24 @@ class ExpiryEngine:
 
         cfg = _live_chase_config("high", intent="close", product=pos.product)
         cfg.exchange = pos.exchange
+        # R3 audit fix (2026-11-29): bound the SECONDARY repeated-
+        # rejection hold this chase may fall into
+        # (`chase.py:_ch_hold_on_repeated_rejection`) with a real
+        # auto-release deadline, same as the PRIMARY expiry-close hold
+        # already has (`_EXPIRY_HOLD_RELEASE_POLICY`, actions_live.py).
+        # A resolver failure (malformed config, cold cache) must never
+        # abort a live close — degrade to no deadline (the exact prior
+        # behaviour) and let the close proceed.
+        try:
+            cfg.rejection_hold_policy = EXPIRY_REJECTION_HOLD_RELEASE_POLICY
+            cfg.rejection_hold_close_time_utc = _resolve_exchange_close_utc(pos.exchange)
+        except Exception as e:
+            logger.warning(
+                f"Expiry: rejection-hold close-time resolution failed for "
+                f"{pos.tradingsymbol} ({pos.account}) — secondary "
+                f"repeated-rejection hold will have no auto-release "
+                f"deadline if it occurs: {e}"
+            )
         return cfg, oid
 
     async def close_positions(self, positions: list[OptionPosition],
@@ -1427,43 +1521,15 @@ class ExpiryEngine:
     ) -> "tuple[dtime, dtime]":
         """Read equity_close and mcx_close from config. Returns (equity_close, mcx_close).
 
-        Routes each segment's `sessions` list through
-        `resolve_dst_aware_sessions()` — the documented SSOT for the YAML
-        `market_segments` config (see CLAUDE.md's "MCX DST-aware non-agri
-        close time") — before reading its `end` time, so the commodity
-        segment's resolved close tracks the real US-DST-dependent MCX
-        non-agri close (23:30 in-DST, 23:55 in the US-winter window)
-        instead of the static legacy `hours_end` literal, which always
-        reads 23:30 regardless of season. Equity/NSE is untouched by the
-        resolver (it is keyed on `holiday_exchange == "MCX"`), so its
-        close is still read the old way. Falls back to the legacy
-        `hours_end` field — same default as before this fix — whenever a
-        segment carries no `sessions` list at all (not the current
-        production YAML shape, but a config this function must not
-        mishandle).
-
-        `today` defaults to the real IST date — tests/callers may pass an
-        explicit date to pin the DST-season resolution.
+        Thin instance-method wrapper over the module-level
+        `_resolve_segment_close_times()` (R3 audit fix, 2026-11-29 —
+        extracted so `order_release.py` can resolve the same close times
+        without constructing an `ExpiryEngine` instance, which has real
+        `__init__` side effects: `/admin/settings` reads). Kept as a
+        method (not removed) since existing tests/callers invoke it as
+        `engine._parse_segment_close_times(...)`.
         """
-        from backend.shared.helpers.date_time_utils import resolve_dst_aware_sessions
-        if today is None:
-            today = timestamp_indian().date()
-        segments = config.get("market_segments", {})
-        equity_close = dtime(15, 30)
-        mcx_close    = dtime(23, 30)
-        for name, seg in segments.items():
-            resolved_sessions = resolve_dst_aware_sessions(seg, today)
-            end_str = (
-                resolved_sessions[-1].get("end")
-                if resolved_sessions
-                else seg.get("hours_end", "15:30")
-            )
-            h, m = map(int, end_str.split(":"))
-            if name == "equity":
-                equity_close = dtime(h, m)
-            elif name == "commodity":
-                mcx_close = dtime(h, m)
-        return equity_close, mcx_close
+        return _resolve_segment_close_times(today)
 
     # `_run_nfo_close()`/`_run_mcx_close()`/`run()` removed (2026-11-24,
     # audit finding #15) — fully dead code. Part C (commit `33a2afea`)

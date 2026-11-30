@@ -219,3 +219,29 @@ def _resolve_hold_auto_release_at(
     if deadline < now:
         deadline = now
     return deadline
+
+
+# R3 audit fix (2026-11-29) — bounded auto-release for the SECONDARY
+# repeated-rejection hold (`HoldCategory.AGENT_ORDER`,
+# `chase.py:_ch_hold_on_repeated_rejection`) on an expiry-close chase.
+#
+# Without this, a released expiry-close row that hit two consecutive
+# price-shaped rejections fell into this secondary hold with NO
+# auto-release deadline at all — near close, it just waited for a human,
+# even though the primary EXPIRY_CLOSE hold already had a bounded
+# deadline (`_EXPIRY_HOLD_RELEASE_POLICY`, actions_live.py). 10 minutes
+# (shorter than the primary hold's 15) because a repeated-rejection is a
+# STRUCTURAL signal (margin, permission, tick-band) already observed
+# twice on THIS leg — there is less reason to wait as long for a human
+# as the primary hold's "give the operator a first look" window.
+#
+# Threaded through `ChaseConfig.rejection_hold_policy`/
+# `rejection_hold_close_time_utc` (chase.py) — set ONLY by
+# `expiry.py`'s direct-chase branch (`_prepare_direct_chase`) and
+# `order_release.py`'s EXPIRY_CLOSE-hold release path (`_chase_released`).
+# Every OTHER chase (manual, basket, loss-agent, a released AGENT_CLOSE
+# hold, the AGENT_ORDER hold's own release-and-resume path, etc.) leaves
+# both fields `None`, so `_ch_hold_on_repeated_rejection` resolves no
+# `auto_release_at` for them — completely unaffected, matching the exact
+# prior (no-deadline) behaviour.
+EXPIRY_REJECTION_HOLD_RELEASE_POLICY: dict = {"after_min": 10, "floor_tier": "high"}

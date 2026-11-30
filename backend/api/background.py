@@ -6241,7 +6241,23 @@ async def _task_order_poll() -> None:
 # these two values are the exact, stable strings `order_hold.
 # HoldCategory.AGENT_CLOSE`/`.EXPIRY_CLOSE` already serialise via
 # `hold_record()`/`parse_hold_record()`.
-_AUTO_RELEASE_CATEGORIES = {"agent_close", "expiry_close"}
+#
+# "agent_order" added (R3 audit fix, 2026-11-29): chase's own repeated-
+# rejection secondary hold (`chase.py:_ch_hold_on_repeated_rejection`,
+# registered to `release_repeated_rejection_hold` in `order_release.py`)
+# previously had NO auto-release path at all — it sat forever until an
+# operator clicked Release, even for an expiry-close chase with a real
+# bounded deadline staged in its own `hold_json["auto_release_at"]`
+# (`ChaseConfig.rejection_hold_policy`, set ONLY by `expiry.py`'s
+# direct-chase branch and `order_release.py`'s EXPIRY_CLOSE-hold release
+# path — see those sites' own comments). This does NOT retroactively
+# make every `agent_order` hold auto-releasable: the existing `if not
+# raw_deadline: continue` check a few lines below in this same sweep
+# already refuses any row whose `hold_json` carries no
+# `auto_release_at` at all — which is every `agent_order` hold OUTSIDE
+# the two opt-in call sites above (manual chase, basket chase, a
+# loss-agent's own chase, etc.), completely unaffected by this addition.
+_AUTO_RELEASE_CATEGORIES = {"agent_close", "expiry_close", "agent_order"}
 
 # In-process dedup for the failure alert below — keyed by AlgoOrder.id.
 # One alert per row for the LIFETIME of the row (ids are never reused),
@@ -6275,18 +6291,25 @@ async def _agent_close_auto_release_sweep_once(now: "datetime | None" = None) ->
     # pre-filter alongside the existing `LIMIT 500`, and an `ORDER BY`
     # so the oldest-staged rows are processed first. Without this, a
     # flood of `AGENT_ORDER` HELD rows (chase's own repeated-rejection
-    # hold, never auto-released — see `_AUTO_RELEASE_CATEGORIES`'s own
-    # comment) could crowd out genuinely due `AGENT_CLOSE`/
-    # `EXPIRY_CLOSE` rows within the 500-row window; the Python-level
-    # category check below still runs too (defense in depth — this is
+    # hold, most of which carry no `auto_release_at` at all — see
+    # `_AUTO_RELEASE_CATEGORIES`'s own comment) could crowd out
+    # genuinely due `AGENT_CLOSE`/`EXPIRY_CLOSE` rows within the
+    # 500-row window; the Python-level category AND `auto_release_at`-
+    # presence checks below still run too (defense in depth — this is
     # a substring match on `hold_record()`'s own `json.dumps(...,
-    # sort_keys=True)` output, not a guaranteed-exact parse).
+    # sort_keys=True)` output, not a guaranteed-exact parse). R3 audit
+    # fix (2026-11-29) added the `agent_order` clause — without it, an
+    # `agent_order` row that DOES carry a real `auto_release_at` (the
+    # two opt-in call sites' own rows) would never even be fetched by
+    # this query, making the Python-level check downstream unreachable
+    # for exactly the rows it exists to release.
     async with async_session() as s:
         rows = (await s.execute(
             _sel(AlgoOrder).where(
                 AlgoOrder.status == "HELD",
                 (AlgoOrder.hold_json.like('%"category": "agent_close"%')
-                 | AlgoOrder.hold_json.like('%"category": "expiry_close"%')),
+                 | AlgoOrder.hold_json.like('%"category": "expiry_close"%')
+                 | AlgoOrder.hold_json.like('%"category": "agent_order"%')),
             ).order_by(AlgoOrder.created_at.asc()).limit(500)
         )).scalars().all()
     if not rows:

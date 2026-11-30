@@ -901,6 +901,22 @@ class ChaseConfig:
     # `_live_chase_config` (e.g. expiry-close's own fixed engine cfg) —
     # `order_release.py` treats a missing/unrecognised tag as MED, matching
     # the hardcoded behaviour that existed before this fix.
+    #
+    # R3 audit fix (2026-11-29) — optional, DSL-expressible auto-release
+    # policy for the SECONDARY repeated-rejection hold
+    # (`HoldCategory.AGENT_ORDER`) this chase may fall into
+    # (`_ch_hold_on_repeated_rejection`, below). Both default to `None`,
+    # which preserves the EXACT prior behaviour (no `auto_release_at` is
+    # ever resolved for this hold — it waits for a human indefinitely).
+    # Set ONLY by `expiry.py`'s direct-chase branch
+    # (`_prepare_direct_chase`) and `order_release.py`'s EXPIRY_CLOSE-hold
+    # release path (`_chase_released`) — every other chase (manual,
+    # basket, loss-agent, a released AGENT_CLOSE hold, this hold's own
+    # release-and-resume path, etc.) leaves both `None` and is completely
+    # unaffected. See `order_hold.EXPIRY_REJECTION_HOLD_RELEASE_POLICY`'s
+    # own comment for the full rationale.
+    rejection_hold_policy: "dict | None" = None
+    rejection_hold_close_time_utc: "datetime | None" = None
 
 
 def _get_broker(account: str):
@@ -1954,9 +1970,29 @@ async def _ch_hold_on_repeated_rejection(
                 )).scalar_one_or_none()
                 if row is not None and row.status not in ALGO_ORDER_FINAL_STATUSES:
                     held_at = datetime.now(timezone.utc)
+                    # R3 audit fix (2026-11-29): resolve a bounded
+                    # auto_release_at for this secondary hold ONLY when
+                    # the caller explicitly opted in via `cfg.rejection_
+                    # hold_policy`/`cfg.rejection_hold_close_time_utc`
+                    # (expiry.py's direct-chase branch, or order_release.
+                    # py's EXPIRY_CLOSE-hold resumed chase). Every other
+                    # chase leaves both `None`, so `_resolve_hold_auto_
+                    # release_at` short-circuits on `if not policy` and
+                    # this resolves to `None` — the exact prior
+                    # behaviour (waits for a human indefinitely).
+                    auto_release_at = None
+                    _rej_policy = getattr(cfg, "rejection_hold_policy", None)
+                    if _rej_policy:
+                        from backend.api.algo.order_hold import _resolve_hold_auto_release_at
+                        auto_release_at = _resolve_hold_auto_release_at(
+                            _rej_policy, held_at,
+                            getattr(cfg, "rejection_hold_close_time_utc", None),
+                            held_at, default_chase_tier="high",
+                        )
                     row.status = "HELD"
                     row.hold_json = hold_record(
                         HoldCategory.AGENT_ORDER, reason, price_policy, None, held_at,
+                        auto_release_at=auto_release_at,
                     )
                     row.detail = (row.detail or "")[:200] + f" · {reason}"
                     await _s.commit()
