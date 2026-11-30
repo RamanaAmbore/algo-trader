@@ -409,6 +409,47 @@ test.describe('PerformancePage — Historical Performance container', () => {
     expect(gridOdd).toBe(refOdd);
   });
 
+  // ── Operator follow-up (2026-11-29, same day) — "increase account and
+  // month columns width by 30% and have same background color as
+  // position breakdown symbol" ──────────────────────────────────────────
+  test('Account and Month cells share the exact background color of the Positions Breakdown grid\'s pinned Symbol column', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    const reference = referenceBreakdownGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+    await expect(reference).toBeVisible({ timeout: 10_000 });
+
+    const refSymBg = await reference
+      .locator('.ag-header-cell[col-id="tradingsymbol"]')
+      .first()
+      .evaluate((el) => getComputedStyle(el).backgroundColor);
+
+    const [acctBg, monthBg] = await Promise.all([
+      grid.locator('.ag-header-cell[col-id="account"]').evaluate((el) => getComputedStyle(el).backgroundColor),
+      grid.locator('.ag-header-cell[col-id="month"]').evaluate((el) => getComputedStyle(el).backgroundColor),
+    ]);
+    expect(acctBg).toBe(refSymBg);
+    expect(monthBg).toBe(refSymBg);
+  });
+
+  test('Account and Month columns are 30% wider than their prior 50/55 width', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+
+    const [acctBox, monthBox] = await Promise.all([
+      grid.locator('.ag-header-cell[col-id="account"]').boundingBox(),
+      grid.locator('.ag-header-cell[col-id="month"]').boundingBox(),
+    ]);
+    // 50 * 1.3 = 65, 55 * 1.3 = 71.5 (->72) — a generous +/-6px tolerance
+    // absorbs border-box rounding without masking a reversion to the
+    // prior 50/55 (or anything close to it).
+    expect(acctBox.width, `account width=${acctBox.width}`).toBeGreaterThan(59);
+    expect(acctBox.width, `account width=${acctBox.width}`).toBeLessThan(71);
+    expect(monthBox.width, `month width=${monthBox.width}`).toBeGreaterThan(66);
+    expect(monthBox.width, `month width=${monthBox.width}`).toBeLessThan(78);
+  });
+
   test('TOTAL-row background differs from a regular row, same as the Breakdown grid; account cell reads TOTAL', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
     const grid = histGrid(page);

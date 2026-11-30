@@ -1801,21 +1801,29 @@
   // 2026-11-29 (operator: "for historical performance make sure account and
   // month are pinned have similar background. reduce the two columns by
   // 40%.") — both pinned via `pinColumnsThrough(..., 'month')` (pins every
-  // column up to and including Month); Month gets the same opaque
-  // `ag-col-fill` base class Account already carries (not the full
-  // `acctFill`/`ag-col-acct` combo — that class also drives the per-account
-  // colour-stripe renderer, which has no meaning for a Month cell), so the
-  // two pinned columns show the identical background fill with no
-  // bleed-through. Widths are 60% of the prior 84/72 and 92 values.
+  // column up to and including Month). Widths were 60% of the prior
+  // 84/72 and 92 values.
+  //
+  // 2026-11-29 (later, same day — operator follow-up): "increase account
+  // and month columns width by 30% and have same background color as
+  // position breakdown symbol." Widths bumped +30% off THIS fix's own
+  // 50/43 and 55/55 values (-> 65/56 and 72/72). Background changed from
+  // `acctFill`/the bare `'ag-col-fill'` base to `symFill` — the exact
+  // class the Positions/Holdings Breakdown grids' own pinned Symbol
+  // column uses (`ag-col-fill ag-col-sym`), so all three pinned-left
+  // identity columns across this page's grids share one background.
+  // Account keeps `cellRenderer`/`cellStyle` (the per-account colour-
+  // stripe renderer) — this change is background-color-only, not a
+  // removal of that rendering.
   const _histColDefs = $derived.by(() => pinColumnsThrough([
     {
-      field: 'account', headerName: 'Account', width: 50, minWidth: 43,
-      cellClass: acctFill, headerClass: acctFill,
+      field: 'account', headerName: 'Account', width: 65, minWidth: 56,
+      cellClass: symFill, headerClass: symFill,
       cellRenderer: acctCellRenderer, cellStyle: acctCellStyle,
     },
     {
-      field: 'month', headerName: 'Month', width: 55, minWidth: 55,
-      cellClass: 'ag-col-fill', headerClass: 'ag-col-fill',
+      field: 'month', headerName: 'Month', width: 72, minWidth: 72,
+      cellClass: symFill, headerClass: symFill,
       valueFormatter: ({ value }) => formatMonthLabel(value),
     },
     ...HIST_PNL_SEGMENTS.flatMap((seg) => [
