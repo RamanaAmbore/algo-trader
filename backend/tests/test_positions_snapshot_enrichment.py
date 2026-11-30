@@ -507,3 +507,66 @@ async def test_enrich_position_greeks_non_option_rows_unchanged():
     assert mock_fetch.call_count == 0, (
         "_batch_fetch_spots should not be called for non-option rows"
     )
+
+
+# ---------------------------------------------------------------------------
+# P2-B (2026-11-29 audit) — a failed/zero broker-quote resolution must leave
+# `underlying_ltp` at its schema default (None), never a fabricated 0.0.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_enrich_position_greeks_failed_quote_leaves_underlying_ltp_none():
+    """THE P2-B regression. `_batch_fetch_spots` returning {} (broker
+    outage, or the needed underlying key simply absent from the batch
+    response) must NOT stamp `row.underlying_ltp = 0.0` — it must stay
+    at the schema's own `None` default, so a consumer can tell "quote
+    failed / never resolved" apart from "quote resolved to a real spot"."""
+    from backend.api.routes.positions import _enrich_position_greeks
+    from backend.api.schemas import PositionRow
+
+    rows = [
+        PositionRow(
+            account="ZG0790",
+            tradingsymbol="CRUDEOIL25OCT9400CE",
+            exchange="MCX",
+            product="NRML",
+            quantity=10,
+            average_price=150.0,
+            prev_close=150.0,
+            pnl=0.0,
+            last_price=150.0,
+            underlying_ltp=None,
+        ),
+    ]
+
+    with patch(
+        "backend.api.routes.positions._batch_fetch_spots",
+        return_value={},  # broker quote failed entirely
+    ):
+        _enrich_position_greeks(rows)
+
+    assert rows[0].underlying_ltp is None, (
+        "a failed broker-quote resolution must leave underlying_ltp at its "
+        "None default, never a fabricated 0.0"
+    )
+
+
+@pytest.mark.asyncio
+async def test_enrich_position_greeks_default_schema_value_is_none():
+    """The schema's own default (unset field) is None, not 0.0 — the
+    P2-B fix changed `PositionRow.underlying_ltp`'s type from
+    `float = 0.0` to `Optional[float] = None`."""
+    from backend.api.schemas import PositionRow
+
+    row = PositionRow(
+        account="ZG0790",
+        tradingsymbol="RELIANCE",
+        exchange="NSE",
+        product="CNC",
+        quantity=10,
+        average_price=2800.0,
+        prev_close=2800.0,
+        pnl=0.0,
+        last_price=2800.0,
+    )
+    assert row.underlying_ltp is None

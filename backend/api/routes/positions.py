@@ -2736,7 +2736,17 @@ def _enrich_position_greeks(rows: list) -> None:
         # NavStrip P.expiry, Snapshot Exp P&L, payoff overlay all consume
         # this instead of reconstructing it via multi-source client-side
         # fallbacks. Operator 2026-07-01: "use ssot."
-        row.underlying_ltp = S
+        #
+        # P2-B fix (2026-11-29 audit): only stamp when S is genuinely
+        # positive. A failed/zero quote (broker outage, underlying not
+        # in the batch response) must leave `row.underlying_ltp` at its
+        # schema default (`None`, since schemas.py's P2-B fix), never a
+        # fabricated 0.0 — so a downstream consumer can distinguish
+        # "quote failed" from "quote genuinely resolved to zero" (which
+        # cannot happen for a real price anyway, but the distinction
+        # matters for "quote never attempted/failed" vs "resolved").
+        if S > 0:
+            row.underlying_ltp = S
         if S <= 0:
             continue
         K = float(p.get("strike") or 0.0)

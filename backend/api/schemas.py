@@ -145,8 +145,26 @@ class PositionRow(msgspec.Struct):
     # (positions.py) and stashed here so every frontend consumer
     # (NavStrip P.expiry, Snapshot Exp P&L, payoff overlay) can compute
     # intrinsic-at-expiry without reconstructing the spot via a chain
-    # of client-side fallbacks. Non-derivative rows carry 0.0.
-    underlying_ltp: float = 0.0
+    # of client-side fallbacks. Non-derivative rows carry None (no
+    # underlying concept applies at all).
+    #
+    # Optional, default None (P2-B fix, 2026-11-29 audit) — was
+    # `float = 0.0`. `_enrich_position_greeks` (positions.py) used to
+    # stamp a failed/zero broker-quote resolution as the SAME 0.0 this
+    # field's own default already represents, making "quote genuinely
+    # resolved to a real positive spot" indistinguishable on the wire
+    # from "quote failed / never attempted" for any consumer that
+    # doesn't happen to apply the same `<= 0` skip-guard every current
+    # frontend reader already does. `None` is the unambiguous missing-
+    # value signal, matching this codebase's own missing-vs-zero
+    # convention (see CLAUDE.md "Alert evaluation and latching"'s
+    # "Missing-vs-zero convention" entry) and this very struct's
+    # existing `prev_settlement_pnl: Optional[float] = None` precedent.
+    # Every current frontend reader already coalesces `null`/`0`/
+    # `undefined` identically (`Number(x) || 0` / `x != null ? Number(x) : 0`),
+    # so this is a safe, additive wire-shape change with no frontend
+    # edit required.
+    underlying_ltp: Optional[float] = None
     # Intraday split — exposed so the Candidates grid can detect
     # close-and-reopen activity and synthesize separate display rows.
     # All post-multiplier (matches the `quantity` column's units).
