@@ -366,3 +366,72 @@ test.describe('Fix 3 & 4 (P1/P2) — Snapshot grid genuinely shares the --row-bg
     expect(_isOpaqueBackground(d), `Snapshot body Underlying cell not opaque: ${JSON.stringify(d)}`).toBe(true);
   });
 });
+
+test.describe('Fix 5 (P2) — every row state sets --row-bg, so its pinned cells show the real row tint', () => {
+  test('source: .cand-eq, every .cand-draft variant, .cand-disabled:hover and .cand-closed:hover all set --row-bg', () => {
+    const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
+    const checks = [
+      [/\.cand-row\.cand-eq\s*\{[^}]*--row-bg:\s*rgba\(56, 189, 248, 0\.05\);/, '.cand-row.cand-eq'],
+      [/\.cand-row\.cand-draft\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.06\);/, '.cand-row.cand-draft'],
+      [/\.cand-row\.cand-draft:hover\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.14\);/, '.cand-row.cand-draft:hover'],
+      [/\.cand-row\.cand-draft\.cand-draft-selected\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.20\);/, '.cand-row.cand-draft.cand-draft-selected'],
+      [/\.cand-row\.cand-draft\.cand-draft-selected:hover\s*\{[^}]*--row-bg:\s*rgba\(240,171,252,0\.26\);/, '.cand-row.cand-draft.cand-draft-selected:hover'],
+      [/\.cand-disabled:hover\s*\{[^}]*--row-bg:\s*rgba\(248,113,113,0\.05\);/, '.cand-disabled:hover'],
+      [/\.cand-row\.cand-closed:hover\s*\{[^}]*--row-bg:\s*transparent;/, '.cand-row.cand-closed:hover'],
+    ];
+    for (const [re, label] of checks) {
+      expect(legSrc, `${label} must set --row-bg`).toMatch(re);
+    }
+  });
+
+  // Live checks apply the real row-state class directly to an already-
+  // rendered leg row, rather than waiting on the candidate-building
+  // pipeline to classify a draft/eq row from mocked data (confirmed, by
+  // direct investigation, to need the real instrument-cache resolution
+  // path other specs in this suite wait up to 200s for — see
+  // draft_positions_derivatives_legs.spec.js's own LEG_WAIT). This still
+  // exercises the REAL compiled stylesheet and the REAL DOM/cascade —
+  // only the row's own classification is synthesized, not the CSS rule
+  // being tested.
+  test('live: a row with .cand-eq applied resolves --row-bg to its own sky tint on the pinned Account cell', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const scrollEl = page.locator('.cand-scroll').first();
+    await scrollEl.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    const row = page.locator('.cand-row:not(.cand-row-total):not(.cand-row-underlying-anchor)').first();
+    await expect(row).toBeVisible();
+    const d = await row.evaluate((el) => {
+      // Strip the zebra-stripe class first — the specificity tie between
+      // `.cand-eq` and `:global(.cand-row.row-tint-odd/even)` is Fix 6's
+      // own, SEPARATE bug (see that fix's dedicated coverage below).
+      // This test isolates Fix 5's own change: that `.cand-eq` declares
+      // --row-bg at all.
+      el.classList.remove('row-tint-odd', 'row-tint-even');
+      el.classList.add('cand-eq');
+      const acctCell = el.querySelector('.cand-acct-cell');
+      const cs = getComputedStyle(acctCell);
+      return { bgImage: cs.backgroundImage, bgColor: cs.backgroundColor, rowBg: cs.getPropertyValue('--row-bg').trim() };
+    });
+    expect(d.rowBg, 'eq row must resolve --row-bg to its own sky tint, not the transparent default').toBe('rgba(56, 189, 248, 0.05)');
+    expect(_isOpaqueBackground(d), `eq row acct cell not opaque: ${JSON.stringify(d)}`).toBe(true);
+  });
+
+  test('live: a row with .cand-draft applied resolves --row-bg to its own magenta tint on the pinned Account cell', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const scrollEl = page.locator('.cand-scroll').first();
+    await scrollEl.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    const row = page.locator('.cand-row:not(.cand-row-total):not(.cand-row-underlying-anchor)').first();
+    await expect(row).toBeVisible();
+    const d = await row.evaluate((el) => {
+      el.classList.add('cand-draft');
+      const acctCell = el.querySelector('.cand-acct-cell');
+      const cs = getComputedStyle(acctCell);
+      return { bgImage: cs.backgroundImage, bgColor: cs.backgroundColor, rowBg: cs.getPropertyValue('--row-bg').trim() };
+    });
+    expect(d.rowBg).toBe('rgba(240,171,252,0.06)');
+    expect(_isOpaqueBackground(d), `draft row acct cell not opaque: ${JSON.stringify(d)}`).toBe(true);
+  });
+});

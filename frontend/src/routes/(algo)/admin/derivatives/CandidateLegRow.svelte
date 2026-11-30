@@ -965,7 +965,15 @@
     opacity: 0.45;
     cursor: default;
   }
-  .cand-row.cand-closed:hover { background: transparent; }
+  /* 2026-11-29 audit finding #5 — this state's own real background
+     (`transparent`, same as the unhovered default) must still set
+     `--row-bg` explicitly: without it, this selector's hover tint
+     would silently drop OUT of the pinned cells' own --row-bg-driven
+     composite (grid-pin-bg), instead showing plain navy regardless of
+     this row's real (transparent) tint. Harmless here in PRACTICE
+     since transparent is also the fallback default, but explicit per
+     the same rule every other row-state selector in this file follows. */
+  .cand-row.cand-closed:hover { background: transparent; --row-bg: transparent; }
 
   /* ── Direction cue — long/short ───────────────────────────────────── */
   /* Long / short direction cue — encoded solely via the
@@ -983,6 +991,12 @@
      pos-long/pos-short direction tints. */
   .cand-row.cand-eq {
     background: rgba(56, 189, 248, 0.05) !important;
+    /* 2026-11-29 audit finding #5 — without this, an eq row's pinned
+       cells (checkbox/St/Symbol/Account) fell back to plain navy
+       instead of this row's own sky tint, since `--row-bg` is what
+       `grid-pin-bg`/`.cand-sym-acct` actually read; the `background`
+       declaration above only ever painted the NON-pinned cells. */
+    --row-bg: rgba(56, 189, 248, 0.05);
   }
 
   /* ── Draft rows ───────────────────────────────────────────────────── */
@@ -996,15 +1010,21 @@
   .cand-row.cand-draft {
     background-color: rgba(240,171,252,0.06);
     box-shadow: inset 2px 0 0 rgba(240,171,252,0.85);
-    /* Override the long/short tint so the draft cue wins. */
+    /* Override the long/short tint so the draft cue wins.
+       2026-11-29 audit finding #5 — `--row-bg` added so this row's
+       pinned cells (checkbox/St/Symbol/Account) show the magenta draft
+       tint too, instead of falling back to plain navy. */
+    --row-bg: rgba(240,171,252,0.06);
   }
   .cand-row.cand-draft.cand-row-long,
   .cand-row.cand-draft.cand-row-short {
     background-color: rgba(240,171,252,0.06);
     box-shadow: inset 2px 0 0 rgba(240,171,252,0.85);
+    --row-bg: rgba(240,171,252,0.06);
   }
   .cand-row.cand-draft:hover {
     background-color: rgba(240,171,252,0.14);
+    --row-bg: rgba(240,171,252,0.14);
   }
   /* Selected-for-clear state (2026-10 round 2, long-press/right-click) —
      stronger tint/border on top of the base .cand-draft treatment above.
@@ -1013,16 +1033,23 @@
   .cand-row.cand-draft.cand-draft-selected {
     background-color: rgba(240,171,252,0.20);
     box-shadow: inset 3px 0 0 #f0abfc;
+    --row-bg: rgba(240,171,252,0.20);
   }
   .cand-row.cand-draft.cand-draft-selected:hover {
     background-color: rgba(240,171,252,0.26);
+    --row-bg: rgba(240,171,252,0.26);
   }
 
   /* ── Disabled (unchecked) rows ────────────────────────────────────── */
   .cand-disabled {
     opacity: 0.45;
   }
-  .cand-disabled:hover { background: rgba(248,113,113,0.05); }
+  .cand-disabled:hover {
+    background: rgba(248,113,113,0.05);
+    /* 2026-11-29 audit finding #5 — same --row-bg fix as the other
+       row states in this file. */
+    --row-bg: rgba(248,113,113,0.05);
+  }
 
   /* ── Checkbox ─────────────────────────────────────────────────────── */
   .cand-row input[type="checkbox"] {
