@@ -15,8 +15,18 @@
  * `formatMonthLabel` is imported (not duplicated) from
  * historicalPnlByMonth.js — a plain .js file with no Svelte-rune
  * import, same "safe to import from test files" guarantee that
- * module's own header documents — so both month pickers in the app
- * render the identical 'Mon YYYY' label.
+ * module's own header documents — so this module's own Month picker
+ * (`/admin/history`'s Tradebook/Ledger tabs — see
+ * buildRecentMonthOptions' own caller) renders the identical
+ * 'Mon YYYY' label historicalPnlByMonth.js's own callers use, with no
+ * second, independently-maintained formatter.
+ *
+ * (2026-11-29 correction — this comment used to say "both month
+ * pickers in the app". Commit ca0a107dc removed the Historical
+ * Performance container's own Month picker entirely; `/admin/history`
+ * is this module's only real consumer today. `statements/+page.svelte`
+ * and `investor/[token]/+page.svelte` each carry their own bespoke
+ * `_recentMonths()` helper, not this module.)
  */
 
 import { formatMonthLabel } from './historicalPnlByMonth.js';
