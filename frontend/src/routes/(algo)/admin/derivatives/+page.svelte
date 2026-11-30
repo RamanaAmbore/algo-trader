@@ -5563,6 +5563,42 @@
     return _payoffSnapshotByRoot[selectedUnderlying] ?? null;
   });
 
+  /** P2-A fix (2026-11-29 audit): a short, explicit marker whenever the
+   *  Payoff chart's Mark/Exp P&L numbers are NOT priced off a fresh live
+   *  fetch for the CURRENT root — mirrors this app's own "last-known-good
+   *  must be shown with an explicit marker, never silently passed as
+   *  current" rule (the STALE@HH:MM convention in pulseColumns.js and the
+   *  TICKS STALE badge in RefreshButton.svelte — reused visually below,
+   *  not reinvented). `loadStrategy`'s catch block (see its own comment)
+   *  correctly keeps the last-good `strategy` on a failed refetch, but
+   *  previously had no visible marker for it at all; the backend's own
+   *  `spot_source`/leg `ltp_source` degradation signals were also never
+   *  surfaced anywhere on this page.
+   *  Null when `payoffDisplay` is null for the ordinary "no legs picked
+   *  yet" cold-start case — only the frozen expired-but-held valuation
+   *  (this file's own freeze logic, see loadStrategy's `_hasEnabledLegs`
+   *  wipe + the P1 cache-clear fix above) is flagged there. */
+  const _payoffStaleReason = $derived.by(() => {
+    if (!payoffDisplay) {
+      return legs.some((/** @type {any} */ l) => l._expiredFrozen) ? 'FROZEN' : null;
+    }
+    if (_stratFails > 0) return 'LAST-KNOWN-GOOD';
+    if (strategy?.spot_source === 'fallback') return 'FALLBACK SPOT';
+    if (strategy?.spot_source === 'close-db') return 'PREV-CLOSE SPOT';
+    if ((strategy?.legs ?? []).some(l => l?.ltp_source === 'avg_cost' || l?.ltp_source === 'estimated')) return 'EST LTP';
+    return null;
+  });
+  const _payoffStaleTitle = $derived.by(() => {
+    switch (_payoffStaleReason) {
+      case 'FROZEN':           return 'Every leg on this underlying is held past its own expiry freeze — Mark/Exp P&L show the frozen settlement value, not a live re-price.';
+      case 'LAST-KNOWN-GOOD':  return 'The latest strategy-analytics refetch failed — showing the last successfully loaded values.';
+      case 'FALLBACK SPOT':    return 'Backend could not resolve a real anchor contract for the spot price — showing a degraded (strike-derived) fallback spot.';
+      case 'PREV-CLOSE SPOT':  return 'Backend resolved spot from the previous close, not a live quote.';
+      case 'EST LTP':          return 'At least one leg has no live LTP — priced off its average cost instead.';
+      default:                 return '';
+    }
+  });
+
 </script>
 
 <svelte:head><title>Derivatives | RamboQuant Analytics</title></svelte:head>
@@ -5876,6 +5912,13 @@
         </div>
       {/snippet}
       {#snippet right()}
+        <!-- P2-A fix (2026-11-29 audit) — degraded/frozen data marker.
+             Reuses the app's existing STALE@HH:MM amber-pill convention
+             (pulseColumns.js / RefreshButton.svelte's TICKS STALE badge)
+             rather than inventing a new visual. -->
+        {#if _payoffStaleReason}
+          <span class="payoff-stale-badge" title={_payoffStaleTitle}>{_payoffStaleReason}</span>
+        {/if}
         <!-- Scoped per-underlying draft-inclusion toggle (2026-10 round 2).
              Visible only when the CURRENT underlying (candidatePositions
              is already scoped to selectedUnderlying) has a draft leg —
@@ -8307,6 +8350,25 @@
     background: var(--algo-amber-bg, rgba(251,191,36,0.14));
   }
   .payoff-draft-toggle:hover { background: var(--algo-amber-bg, rgba(251,191,36,0.14)); }
+
+  /* Payoff degraded/frozen-data marker (P2-A, 2026-11-29 audit) — same
+     amber-pill shape/palette as `.rf-tick-stale-badge` (RefreshButton
+     .svelte) and the STALE@HH:MM account badge (pulseColumns.js). */
+  .payoff-stale-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.08rem 0.45rem;
+    border-radius: 9999px;
+    font-size: var(--fs-xs);
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    flex-shrink: 0;
+    color: var(--c-action);
+    background: rgba(251, 191, 36, 0.12);
+    border: 1px solid rgba(251, 191, 36, 0.4);
+    cursor: default;
+  }
 
   /* Candidate row status chips — open/closed order state indicators. */
   .cand-status-chip {
