@@ -167,12 +167,23 @@ test.describe('Derivatives Snapshot grid — Underlying column pinned (shared pr
       '.byund-und base rule must no longer declare its own bespoke box-shadow divider — ' +
         'that is now the shared .grid-pin-divider utility class applied in markup'
     ).not.toMatch(/box-shadow:/);
+    // 2026-11-29 audit finding #4 (rewrite — see
+    // derivatives_pinned_column_opacity_audit.spec.js for the dedicated
+    // regression coverage): the flat `color-mix(...)` composite above
+    // was itself the bug this suite's own "odd-stripe and hover
+    // overrides" test (below) existed to patch around — a flat literal
+    // can't know the row's real state, so odd/hover each needed their
+    // own hand-duplicated override rule. `.byund-und` now reads the
+    // shared `--row-bg` custom property instead (the same mechanism the
+    // Legs grid's `.cand-sym-acct` already used), so this background is
+    // a 3-layer composite — identity tint, `--row-bg`, opaque floor —
+    // not a flat color-mix string.
     expect(
       byundUndBlock[0],
-      '.byund-und background must be an opaque color-mix against the navy base, not a flat ' +
-        'translucent rgba() — scrolled content bleed-through regression (operator-reported ' +
-        '2026-11-28 on the Legs grid; identical mechanism here)'
-    ).toContain('color-mix(in srgb, rgb(126,151,184) 10%, #1d2a44)');
+      '.byund-und background must read the shared --row-bg custom property, composited ' +
+        'over the shared opaque floor token — not a flat color-mix literal that cannot ' +
+        'vary by row state'
+    ).toMatch(/var\(--row-bg, transparent\), var\(--row-bg, transparent\)\)[\s\S]*var\(--grid-pin-bg-base, #1d2a44\)/);
   });
 
   test('live: Underlying cells are sticky-positioned, and the generic divider token is the shared one', async ({ page }) => {
@@ -257,11 +268,23 @@ test.describe('Derivatives Snapshot grid — Underlying column pinned (shared pr
     expect(isOpaque(hoverInfo.bg), `hovered row: expected opaque, got "${hoverInfo.bg}"`).toBe(true);
   });
 
-  test('source: .byund-und odd-stripe and hover overrides exist and use the opaque three-layer composite', () => {
+  // SUPERSEDED 2026-11-29 (audit finding #4): the dedicated odd-stripe
+  // and hover override rules this test originally pinned (duplicated
+  // literal composites, one per row state) are gone — `.byund-und`'s
+  // single base rule now reads the shared `--row-bg` custom property,
+  // set per row-state by `.byund-headrow`/`.byund-row`/`:nth-of-type(odd)`/
+  // `:hover` themselves (mirroring the Legs grid's `.cand-headrow`/
+  // `.cand-row` mechanism), so one rule covers every state instead of
+  // one rule per state. See derivatives_pinned_column_opacity_audit.spec.js
+  // for the dedicated regression coverage of the rewritten mechanism.
+  test('source: .byund-und reads the shared --row-bg custom property, set per row-state, instead of duplicated per-state override rules', () => {
     const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
-    expect(src).toContain('.byund-row:nth-of-type(odd) > .byund-und {');
-    expect(src).toContain('.byund-row:hover > .byund-und {');
-    expect(src).toContain('linear-gradient(rgba(126, 151, 184, 0.10), rgba(126, 151, 184, 0.10)),');
+    expect(src).not.toContain('.byund-row:nth-of-type(odd) > .byund-und {');
+    expect(src).not.toContain('.byund-row:hover > .byund-und {');
+    expect(src).toMatch(/\.byund-headrow\s*\{\s*--row-bg:\s*var\(--grid-header-bg\);\s*\}/);
+    expect(src).toMatch(/\.byund-row\s*\{\s*--row-bg:\s*transparent;\s*\}/);
+    expect(src).toMatch(/\.byund-row:nth-of-type\(odd\)\s*\{\s*--row-bg:\s*var\(--ag-odd-row-background-color, var\(--grid-row-alt-bg\)\);\s*\}/);
+    expect(src).toMatch(/\.byund-row:hover\s*\{\s*--row-bg:\s*rgba\(34, 211, 238, 0\.05\);\s*\}/);
   });
 
   test('live: Underlying column stays visually fixed on further horizontal scroll; a numeric cell does not', async ({ page }) => {

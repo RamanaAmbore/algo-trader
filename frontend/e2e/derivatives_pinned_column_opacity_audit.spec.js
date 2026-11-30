@@ -289,3 +289,80 @@ test.describe('Fix 2 (P1) — St badge composite never drops the opaque floor be
     expect(_isOpaqueBackground(d), `anchor St badge cell not opaque: ${JSON.stringify(d)}`).toBe(true);
   });
 });
+
+test.describe('Fix 3 & 4 (P1/P2) — Snapshot grid genuinely shares the --row-bg/grid-pin-bg mechanism', () => {
+  test('source: .byund-headrow > span excludes .byund-und, and .byund-und reads --row-bg instead of a flat colour', () => {
+    const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+
+    // Fix 3: the header's generic span background rule must not also
+    // paint the pinned Underlying cell — that's the exact specificity
+    // trap (a `span` type selector outranks `.byund-und`'s class-only
+    // rule) that let the translucent 0.65-alpha header tint win.
+    expect(src).toMatch(/\.byund-headrow > span:not\(\.byund-und\)\s*\{\s*\n\s*background:\s*var\(--grid-header-bg\);/);
+    expect(src).not.toMatch(/\.byund-headrow > span\s*\{[^}]*background:\s*var\(--grid-header-bg\)/);
+
+    // --row-bg is now set per Snapshot row-state, mirroring the Legs grid.
+    expect(src).toMatch(/\.byund-headrow\s*\{\s*--row-bg:\s*var\(--grid-header-bg\);\s*\}/);
+    expect(src).toMatch(/\.byund-row\s*\{\s*--row-bg:\s*transparent;\s*\}/);
+    expect(src).toMatch(/\.byund-row:nth-of-type\(odd\)\s*\{\s*--row-bg:/);
+    expect(src).toMatch(/\.byund-row:hover\s*\{\s*--row-bg:/);
+
+    // Fix 4: .byund-und's own composite now reads var(--row-bg, ...)
+    // instead of a flat color-mix(...) literal, and the now-redundant
+    // per-state override rules (odd-stripe / hover) that this replaces
+    // are gone — the mechanism is shared, not duplicated.
+    const byundUndStart = src.indexOf('.byund-und {');
+    expect(byundUndStart).toBeGreaterThan(-1);
+    const byundUndBody = src.slice(byundUndStart, src.indexOf('\n  }', byundUndStart));
+    expect(byundUndBody).toMatch(/var\(--row-bg, transparent\), var\(--row-bg, transparent\)/);
+    expect(byundUndBody).toMatch(/var\(--grid-pin-bg-base, #1d2a44\)/);
+    expect(byundUndBody).not.toMatch(/color-mix\(in srgb, rgb\(126,151,184\)/);
+    expect(src).not.toMatch(/\.byund-row:nth-of-type\(odd\) > \.byund-und/);
+    expect(src).not.toMatch(/\.byund-row:hover > \.byund-und/);
+  });
+
+  test('live: Snapshot header "Underlying" cell is fully opaque and wins hit-testing while scrolled', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const byundScroll = page.locator('.byund-scroll').first();
+    const count = await byundScroll.count();
+    if (count === 0) {
+      test.skip(true, 'Snapshot grid not rendered for this fixture');
+    }
+    await byundScroll.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    const headerUnd = page.locator('.byund-headrow > .byund-und').first();
+    await expect(headerUnd).toBeVisible({ timeout: 10_000 });
+    const d = await headerUnd.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return { bgColor: cs.backgroundColor, bgImage: cs.backgroundImage, x: r.x, y: r.y, w: r.width, h: r.height };
+    });
+    expect(_isOpaqueBackground(d), `Snapshot header Underlying cell not opaque: ${JSON.stringify(d)}`).toBe(true);
+
+    const hit = await page.evaluate(({ x, y, w, h }) => {
+      const el = document.elementFromPoint(x + w / 2, y + h / 2);
+      return !!el && (el.classList.contains('byund-und') || !!el.closest('.byund-und'));
+    }, d);
+    expect(hit, 'header Underlying cell must win hit-testing at its own coordinates after scrolling').toBe(true);
+  });
+
+  test('live: Snapshot body-row Underlying cell (odd stripe) stays opaque', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const byundScroll = page.locator('.byund-scroll').first();
+    const count = await byundScroll.count();
+    if (count === 0) {
+      test.skip(true, 'Snapshot grid not rendered for this fixture');
+    }
+    await byundScroll.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    const bodyUnd = page.locator('.byund-row:not(.byund-row-total) > .byund-und').first();
+    await expect(bodyUnd).toBeVisible({ timeout: 10_000 });
+    const d = await bodyUnd.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { bgColor: cs.backgroundColor, bgImage: cs.backgroundImage };
+    });
+    expect(_isOpaqueBackground(d), `Snapshot body Underlying cell not opaque: ${JSON.stringify(d)}`).toBe(true);
+  });
+});

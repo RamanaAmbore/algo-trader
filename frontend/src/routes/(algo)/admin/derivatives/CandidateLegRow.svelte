@@ -1098,29 +1098,32 @@
       linear-gradient(color-mix(in srgb, var(--acct-color, transparent) 14%, transparent),
                        color-mix(in srgb, var(--acct-color, transparent) 14%, transparent)),
       linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)),
-      #1d2a44;
+      var(--grid-pin-bg-base, #1d2a44);
   }
   /* Same three-layer composite for the row-state overrides below — each
      is a semi-transparent identity tint (10-12% alpha) that must show
      the row's own `--row-bg` through it, not replace it with flat navy;
-     only the OPAQUE FLOOR (bottom layer) is non-negotiable. */
+     only the OPAQUE FLOOR (bottom layer) is non-negotiable. 2026-11-29
+     audit finding #4 — the floor is now the shared `--grid-pin-bg-base`
+     token (app.css), not a hardcoded literal duplicated four times in
+     this one file alone. */
   .cand-row.cand-row-long  .cand-sym-acct {
     background:
       linear-gradient(rgba(74, 222, 128, 0.10), rgba(74, 222, 128, 0.10)),
       linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)),
-      #1d2a44 !important;
+      var(--grid-pin-bg-base, #1d2a44) !important;
   }
   .cand-row.cand-row-short .cand-sym-acct {
     background:
       linear-gradient(rgba(248, 113, 113, 0.10), rgba(248, 113, 113, 0.10)),
       linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)),
-      #1d2a44 !important;
+      var(--grid-pin-bg-base, #1d2a44) !important;
   }
   .cand-row.expiry-band-close .cand-sym-acct {
     background:
       linear-gradient(rgba(251, 191, 36, 0.12), rgba(251, 191, 36, 0.12)),
       linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)),
-      #1d2a44 !important;
+      var(--grid-pin-bg-base, #1d2a44) !important;
   }
   /* CE / PE text tint on the symbol main (Sensibull / Streak convention). */
   :global(.cand-sym .sym-main)        { color: var(--algo-slate); font-weight: 500; }

@@ -8404,6 +8404,20 @@
   .byund-row {
     display: contents;
   }
+  /* --row-bg (2026-11-29 audit fix #3/#4) — a custom property cascades
+     through the real DOM regardless of `display: contents` (it isn't a
+     box-generation concern), so setting it here reaches every child
+     span exactly like `.cand-headrow`/`.cand-row` (Legs grid) already
+     do. `.byund-und`'s own composite (below) reads this instead of
+     hardcoding a copy of each row state's colour, so the pinned
+     Underlying cell can never drift from the row it's actually in —
+     the exact mechanism the Legs grid already uses, which the Snapshot
+     grid previously did NOT genuinely share (each state re-typed its
+     own literal composite instead, items #3/#4 of the same audit). */
+  .byund-headrow { --row-bg: var(--grid-header-bg); }
+  .byund-row { --row-bg: transparent; }
+  .byund-row:nth-of-type(odd) { --row-bg: var(--ag-odd-row-background-color, var(--grid-row-alt-bg)); }
+  .byund-row:hover { --row-bg: rgba(34, 211, 238, 0.05); }
   /* Header row — deep-dark bg + muted-slate text + amber bottom border,
      matching .hist-table (History page) canonical header treatment.
      Standardized (2026-10 CardHeader/grid consistency pass, Part B) on
@@ -8430,13 +8444,28 @@
     height: var(--grid-row-height);
     line-height: var(--grid-row-height);
     box-sizing: border-box;
-    background: var(--grid-header-bg);
     border-bottom: 1px solid var(--algo-amber-border-soft);
     font-size: var(--grid-header-font-size);
     font-weight: var(--grid-header-font-weight);
     letter-spacing: var(--grid-header-letter-spacing);
     text-transform: uppercase;
     color: var(--text-muted);
+  }
+  /* Background split out of the rule above (2026-11-29 audit fix #3) —
+     `.byund-headrow > span` carries a `span` type selector, which gives
+     it HIGHER specificity than `.byund-und`'s own class-only rule
+     (below) regardless of source order. When this rule also declared
+     `background: var(--grid-header-bg)` (0.65 alpha, translucent) it
+     silently won over `.byund-und`'s opaque composite for the header's
+     pinned "Underlying" cell specifically — every OTHER header label
+     (LTP, Chg %, ...) is non-sticky, so the same translucency there was
+     harmless; only this one pinned cell actually scrolls content
+     underneath it. Excluding `.byund-und` here (it supplies its own
+     background below, now --row-bg-aware) matches the Legs grid's own
+     `.cand-headrow > span` rule, which never set a background at all
+     for exactly this reason. */
+  .byund-headrow > span:not(.byund-und) {
+    background: var(--grid-header-bg);
   }
   /* Data cells — faint slate bottom border separates rows; tabular-nums
      so digit widths don't jitter on poll updates. (This comment used to
@@ -8520,18 +8549,25 @@
     color: var(--c-action);
     letter-spacing: 0.02em;
     font-variant-numeric: tabular-nums;
-    /* Opaque base (2026-11-28, operator bug report on the Legs grid's
-       identical pattern — see CandidateLegRow.svelte's `.cand-sym-acct`
-       fix for the full rationale): a flat `rgba(126,151,184,0.10)` is
-       genuinely only 10% opaque, which let scrolled numeric-cell text
-       show through during active horizontal scroll once this cell
-       became sticky. `color-mix` against the app's own opaque card-navy
-       (`#1d2a44`) keeps the IDENTICAL visual tint (this cell already
-       visually blended against this exact navy backdrop before pinning
-       existed) while making the result genuinely opaque. The TOTAL
-       row's own cell is unaffected — `.byund-row-total > span`'s
-       `!important` amber background already wins over this rule. */
-    background: color-mix(in srgb, rgb(126,151,184) 10%, #1d2a44);
+    /* Opaque, row-tint-aware composite (2026-11-28 original fix;
+       REWRITTEN 2026-11-29, audit finding #4) — the original fix
+       composited this cell's own 10%-slate identity tint against a
+       flat `#1d2a44` via `color-mix`, which made ODD-stripe and HOVER
+       states need their OWN separate, hand-duplicated override rules
+       (now deleted) to stay opaque — exactly the "retyping its own
+       literals instead of sharing the mechanism" the Legs grid's
+       `.cand-sym-acct` had already moved away from. Same shape as that
+       rule now: identity tint (top), this row's own real `--row-bg`
+       (middle, set above for header/default/odd/hover — and for TOTAL,
+       by the shared `.byund-row-total > span` rule further below),
+       opaque floor (bottom, non-negotiable). The TOTAL row's own cell
+       is still unaffected in practice — `.byund-row-total > span`'s
+       `!important` amber background wins regardless of what this rule
+       resolves to. */
+    background:
+      linear-gradient(rgba(126, 151, 184, 0.10), rgba(126, 151, 184, 0.10)),
+      linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)),
+      var(--grid-pin-bg-base, #1d2a44);
     /* Right-edge divider now comes from the shared `.grid-pin-divider`
        utility class (app.css, `--grid-pin-divider`) applied in markup —
        2026-11-28, pinned-identity-column fix — replacing this cell's
@@ -8539,30 +8575,6 @@
        grid's pinned-column boundary matches the Legs grid's and
        MarketPulse's ag-Grid pinned-column divider exactly, instead of
        three independently-chosen values for the same visual concept. */
-  }
-  /* Odd-stripe and hover overrides for THIS one cell (2026-11-28,
-     follow-up to the fix immediately above — found during the same
-     audit, not separately reported): `.byund-row:nth-of-type(odd) >
-     span` and `.byund-row:hover > span` both target EVERY span,
-     including `.byund-und`, at higher specificity than `.byund-und`'s
-     own rule — so on an odd row, or on hover, this cell silently fell
-     back to that rule's own TRANSLUCENT colour instead of the opaque
-     composite above, reopening the exact bleed-through this file's own
-     comment just described as fixed. Same three-layer composite as
-     CandidateLegRow.svelte's `.cand-sym-acct` row-state overrides: this
-     cell's own identity tint (top), the row's real state colour
-     (middle), opaque navy (bottom, non-negotiable floor). */
-  .byund-row:nth-of-type(odd) > .byund-und {
-    background:
-      linear-gradient(rgba(126, 151, 184, 0.10), rgba(126, 151, 184, 0.10)),
-      linear-gradient(var(--ag-odd-row-background-color, var(--grid-row-alt-bg)), var(--ag-odd-row-background-color, var(--grid-row-alt-bg))),
-      #1d2a44;
-  }
-  .byund-row:hover > .byund-und {
-    background:
-      linear-gradient(rgba(126, 151, 184, 0.10), rgba(126, 151, 184, 0.10)),
-      linear-gradient(rgba(34, 211, 238, 0.05), rgba(34, 211, 238, 0.05)),
-      #1d2a44 !important;
   }
   .byund-row > .cell-pos { color: var(--c-long); }
   .byund-row > .cell-neg { color: var(--c-short); }
@@ -9101,7 +9113,7 @@
   .byund-row-total > span {
     background:
       linear-gradient(var(--algo-amber-22), var(--algo-amber-22)),
-      #1d2a44 !important;
+      var(--grid-pin-bg-base, #1d2a44) !important;
     /* Read by every pinned TOTAL-row identity cell below so its own
        background composite matches the REAL (already two-layer-opaque)
        amber stratum here, instead of a flat `var(--algo-amber-22)` on
@@ -9460,19 +9472,23 @@
        so scrolled .cand-row content genuinely showed through the
        sticky header. Root cause: this header copied the color choice
        from the non-sticky .byund-headrow (Snapshot grid, plain
-       display:contents row, never scrolls under anything, so alpha
-       was harmless there) without accounting for the fact that THIS
-       header is actually position:sticky over a scrolling body.
-       Fix: layer the same tint over an opaque base (#1d2a44, matching
-       the parent .opt-legs-card's --card-bg-gradient top stop and the
-       same two-layer composition already used by .cand-row-total
-       above) so the header is genuinely solid. */
+       display:contents row — never scrolls under anything ITSELF,
+       so the alpha was harmless for its own non-pinned header labels;
+       CORRECTION 2026-11-29, audit finding #3: this was NOT true for
+       that header's one PINNED cell, "Underlying" — fixed separately
+       in that grid's own `.byund-headrow > span:not(.byund-und)` /
+       `.byund-und` rules, see their own comments) without accounting
+       for the fact that THIS header is actually position:sticky over
+       a scrolling body. Fix: layer the same tint over an opaque base
+       (matching the parent .opt-legs-card's --card-bg-gradient top
+       stop and the same two-layer composition already used by
+       .cand-row-total above) so the header is genuinely solid. */
     position: sticky;
     top: 0;
     z-index: 2;
     background:
       linear-gradient(var(--grid-header-bg), var(--grid-header-bg)),
-      #1d2a44;
+      var(--grid-pin-bg-base, #1d2a44);
     /* Read by every pinned header cell below (checkbox/St/Symbol/
        Account) so their own background composite matches THIS row's
        real background instead of a hardcoded flat navy (2026-11-28,
