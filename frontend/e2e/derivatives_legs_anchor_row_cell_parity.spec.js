@@ -194,7 +194,13 @@ test.describe('Derivatives Legs grid — underlying-anchor row cell parity with 
       const anchorRow = document.querySelector('.cand-row-underlying-anchor');
       const anchorCb = anchorRow.querySelector('input[type="checkbox"]');
       const legRow = document.querySelector('.cand-row:not(.cand-row-underlying-anchor):not(.cand-row-total)');
-      const legCb = legRow.querySelector('.cand-pin-cb');
+      // 2026-11-29 pinned-checkbox fix: `.cand-pin-cb` is now the
+      // full-width WRAPPER span (matching the anchor row's own
+      // `.cand-anchor-checkbox-cell` wrapper), not the checkbox widget
+      // itself — compare the actual <input> elements so this stays an
+      // apples-to-apples checkbox-widget position check, not a
+      // wrapper-span-vs-bare-input mismatch.
+      const legCb = legRow.querySelector('.cand-pin-cb input[type="checkbox"]');
       const ar = anchorRow.getBoundingClientRect();
       const ac = anchorCb.getBoundingClientRect();
       const lr = legRow.getBoundingClientRect();

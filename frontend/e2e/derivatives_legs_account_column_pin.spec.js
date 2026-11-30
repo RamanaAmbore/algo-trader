@@ -209,7 +209,11 @@ test.describe('Derivatives Legs grid — Account column, pinned next to Symbol',
 
   test('source: pinned-column sticky CSS block exists for checkbox/St/Symbol/Account', () => {
     const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
-    expect(src).toContain('.cand-headrow > .cand-check-master,');
+    // 2026-11-29 pinned-checkbox fix: the header checkbox's pinned cell
+    // is now the WRAPPER span (`.cand-pin-cb`), not the bare <input>
+    // (`.cand-check-master`) — see derivatives_pinned_column_opacity_audit.spec.js
+    // for the dedicated regression coverage of that fix.
+    expect(src).toContain('.cand-headrow > .cand-pin-cb,');
     expect(src).toMatch(/\.cand-headrow > \.cand-acct-cell,[^]*?left:\s*var\(--pin-left-account/);
 
     const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');

@@ -6040,15 +6040,28 @@
                   style:visibility={candSort.column === key ? 'visible' : 'hidden'}>{candSort.glyph(key) ?? '▲'}</span>
           {/snippet}
           <div class="cand-headrow">
-            <input type="checkbox"
-                   class="cand-check cand-check-master cand-pin-cb grid-pin-sticky grid-pin-bg"
-                   aria-label="Toggle all positions"
-                   title={allCandidatesOn
-                     ? 'Uncheck all positions'
-                     : 'Check all positions'}
-                   checked={allCandidatesOn}
-                   bind:this={allCandidatesEl}
-                   onclick={(e) => { e.stopPropagation(); toggleAllCandidates(); }} />
+            <!-- Pinned-cell wrapper (2026-11-29 audit fix, P1) — mirrors
+                 the leg row's identical fix (CandidateLegRow.svelte,
+                 same date): a bare <input> only ever painted its own
+                 ~0.9rem box, so `grid-pin-bg`'s opaque composite never
+                 covered the REST of this 0px-left pinned track, leaking
+                 scrolled numeric content on both sides of the checkbox
+                 even in a static frame. Same structural fix the anchor
+                 row's `.cand-anchor-checkbox-cell` and the TOTAL row's
+                 filler `.cand-pin-cb` span already use for this exact
+                 column — this header is the one row type that hadn't
+                 adopted it yet. -->
+            <span class="cand-pin-cb grid-pin-sticky grid-pin-bg">
+              <input type="checkbox"
+                     class="cand-check cand-check-master"
+                     aria-label="Toggle all positions"
+                     title={allCandidatesOn
+                       ? 'Uncheck all positions'
+                       : 'Check all positions'}
+                     checked={allCandidatesOn}
+                     bind:this={allCandidatesEl}
+                     onclick={(e) => { e.stopPropagation(); toggleAllCandidates(); }} />
+            </span>
             <!-- State column header — matches second grid-template-columns track (28px).
                  Not sortable. Removed from layout entirely (not just blanked) on the
                  unpaired 'legs' view — that view's entire point is to show positions
@@ -9015,10 +9028,20 @@
      future row-state addition that sets a real background but forgets
      to also set `--row-bg` still fails safe to plain navy (visibly
      flat, easy to notice), not a silent drift. */
-  .cand-headrow > .cand-check-master,
+  .cand-headrow > .cand-pin-cb,
   .cand-row-underlying-anchor > .cand-anchor-checkbox-cell,
   .cand-row-total > .cand-pin-cb {
     --pin-left: 0px;
+  }
+  /* Header checkbox wrapper — flex-centers the nested <input> (2026-11-29
+     pinned-column fix). Mirrors `.cand-anchor-checkbox-cell` below
+     exactly, the same wrapper-cell pattern for the identical column;
+     `.cand-headrow > span` (further below) only supplies padding, no
+     flex, so this cell needs its own display:flex. */
+  .cand-headrow > .cand-pin-cb {
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
   .cand-headrow > .cand-state-hdr,
   .cand-row-underlying-anchor > .cand-state-cell,
@@ -9462,23 +9485,20 @@
     padding-right: 4px;
   }
   /* Header checkbox — centered horizontally to match the data rows'
-     own checkbox (.cand-row input[type="checkbox"] in
-     CandidateLegRow.svelte sets justify-self: center; align-self:
-     center for the same reason: a bare <input> is a replaced element,
-     so CSS Grid's default justify-self: start applies to it even
-     though every sibling header <span> fills its own track). Without
-     this, the master checkbox sat left-aligned in its column while
-     every data-row checkbox below it sat centered (operator: "the
-     header checkbox for selecting rows is not centered. the data
-     checkbox are centered horizontally"). */
+     own checkbox. SUPERSEDED mechanism (2026-11-29): this used to be a
+     direct grid/subgrid item of `.cand-headrow` (a bare replaced
+     <input>, so CSS Grid's default justify-self:start applied to it
+     even though every sibling header <span> fills its own track), so
+     it needed its own `justify-self`/`align-self: center`. The
+     pinned-column fix above wrapped it in `.cand-headrow > .cand-pin-cb`
+     (display:flex; align-items:center; justify-content:center) — the
+     INPUT is now a flex child, not a grid item, so `justify-self`/
+     `align-self` are dead weight here and removed; the flex parent
+     now owns centering on both axes. */
   .cand-check-master {
-    justify-self: center;
-    align-self: center;
     margin: 0;
     /* Explicit sizing — without it, the browser's native/default
-       checkbox box model isn't fully deterministic (confirmed live:
-       justify-self:center alone left a measurable ~3px asymmetric
-       residual, even with margin already zeroed). .cand-row's own
+       checkbox box model isn't fully deterministic. .cand-row's own
        checkbox (CandidateLegRow.svelte) is sized explicitly for the
        same reason — mirrored here so both checkboxes share one
        deterministic box model and genuinely center the same way. */
@@ -10271,7 +10291,7 @@
      this selector can't reference that component's scoped rule, but the
      visual effect (an inset 1px line in the same `--sep-color` family)
      would be redundant with it either way. */
-  .cand-headrow > span:not(.cand-chg-sep-hdr):not(.cand-acct-cell):not(.cand-sym-acct):not(:last-child) {
+  .cand-headrow > span:not(.cand-pin-cb):not(.cand-chg-sep-hdr):not(.cand-acct-cell):not(.cand-sym-acct):not(:last-child) {
     border-right: 1px solid var(--sep-color);
   }
   /* Strip cell-level green/red bg from totals — amber container is the signal. */

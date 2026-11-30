@@ -1,0 +1,230 @@
+/**
+ * derivatives_pinned_column_opacity_audit.spec.js
+ *
+ * 2026-11-29 — dedicated regression coverage for a multi-item code audit
+ * of /admin/derivatives's pinned-column opacity/background mechanism
+ * (several prior commits claimed to unify this but left real gaps). This
+ * file grows one `describe` block per audit item, each with its own
+ * source-level assertion (pins the exact CSS shape so a future edit that
+ * reintroduces the bug fails immediately) PLUS a live computed-style/
+ * hit-test assertion (a source grep alone would have missed every bug
+ * in this audit — see each item's own commit for the specific miss).
+ *
+ * Shared fixture: real mocked positions across two accounts and two
+ * strikes, same shape as derivatives_legs_scrollbar_overlap_regression.spec.js's
+ * own `_mockCommonEndpoints` (proven reliable — avoids depending on
+ * whatever real data happens to exist on a live/dev backend).
+ */
+
+import { test, expect } from '@playwright/test';
+import { readFileSync } from 'fs';
+import { fileURLToPath } from 'url';
+import { dirname, join } from 'path';
+import { loginAsAdmin } from './fixtures/auth.js';
+
+test.setTimeout(60_000);
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PAGE_SOURCE_PATH = join(__dirname, '..', 'src', 'routes', '(algo)', 'admin', 'derivatives', '+page.svelte');
+const LEG_ROW_SOURCE_PATH = join(__dirname, '..', 'src', 'routes', '(algo)', 'admin', 'derivatives', 'CandidateLegRow.svelte');
+const APP_CSS_PATH = join(__dirname, '..', 'src', 'app.css');
+
+const UNDERLYING = 'NIFTY';
+const ACCOUNT_A = 'ZG0790';
+const ACCOUNT_B = 'ZJ6294';
+const FUTURE_EXPIRY = '2026-12-31';
+const DERIV_URL = `/admin/derivatives?u=${UNDERLYING}`;
+
+function _positionsBody(rows) {
+  return { rows, summary: [], refreshed_at: new Date().toISOString(), source: 'snapshot', as_of: null };
+}
+
+function _ceRow(sym, qty, strike, account, extra = {}) {
+  return {
+    tradingsymbol: sym, symbol: sym, exchange: 'NFO',
+    quantity: qty, opening_quantity: qty, overnight_quantity: qty,
+    day_buy_quantity: 0, day_sell_quantity: 0, day_sell_value: 0,
+    average_price: 150.0, last_price: 160.0, close_price: 145.0,
+    pnl: 750.0, day_change_val: 750.0, unrealised_pnl: 750.0, realised_pnl: 0,
+    account: account, source: 'live', strike,
+    ...extra,
+  };
+}
+
+async function _mockCommonEndpoints(page, rows, instruments) {
+  await page.route('**/api/positions**', (route) => {
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(_positionsBody(rows)) });
+  });
+  await page.route('**/api/instruments**', (route) => {
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ cycle_date: '2026-09-29', count: instruments.length, items: instruments }),
+    });
+  });
+  await page.route('**/api/holdings**', (route) => {
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ rows: [], summary: [], refreshed_at: new Date().toISOString(), source: 'snapshot', as_of: null }),
+    });
+  });
+  await page.route('**/api/watchlist**', (route) => {
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ watchlists: [], symbols: [] }) });
+  });
+  await page.route('**/api/options/strategy-analytics**', (route) => {
+    const body = route.request().postDataJSON();
+    const _greeks = { delta: 0.5, gamma: 0.01, theta: -0.3, vega: 0.2, rho: 0.01 };
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({
+        underlying: UNDERLYING, spot: 23000, spot_prev_close: 22900,
+        legs: (body?.legs ?? []).map((l) => ({ ...l, greeks: _greeks })),
+        payoff: [
+          { spot: 20000, today_value: -500, expiry_value: -500 },
+          { spot: 23000, today_value: 750, expiry_value: 750 },
+          { spot: 26000, today_value: 2000, expiry_value: 2000 },
+        ],
+        risk: { breakevens: [22000] }, breakevens: [22000],
+        pnl_at_spot: 750, exp_pnl_at_spot: 750,
+        dte: 180, iv: 0.18, aggregate_greeks: _greeks,
+      }),
+    });
+  });
+  await page.route('**/api/quotes/stream', async (route) => {
+    route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'event: heartbeat\ndata: {}\n\n' });
+  });
+}
+
+/** Rows: two opposite-sign CE legs on the same root/strike across two
+ *  accounts (so auto-pairing assigns a real `pair_group_key`, giving the
+ *  Paired view's St badge a non-null state to render — needed for the
+ *  badge-opacity item below) plus a wide spread of strikes so both the
+ *  Legs grid and the Snapshot (by-underlying) grid have real rows and
+ *  enough columns/rows to force both scroll axes. */
+async function setupDerivativesPage(page, { paired = false } = {}) {
+  await loginAsAdmin(page);
+  const strikes = [];
+  for (let i = 0; i < 15; i++) strikes.push(20000 + i * 200);
+  const rows = strikes.map((k, i) => {
+    if (i === 0) {
+      // The auto-pair candidate: opposite-sign legs, same root+strike+type,
+      // different accounts — matches `_auto_pair_positions()`'s own key
+      // (account, root_symbol, option_type), so a real P1 pair_group_key
+      // is assigned server-side... but this is a pure frontend mock, so
+      // assign it directly, matching what the real backend would send.
+      return _ceRow(`NIFTY26JUN${k}CE`, 75, k, ACCOUNT_A, { pair_group_key: 'P1' });
+    }
+    if (i === 1) {
+      return _ceRow(`NIFTY26JUN${k}CE`, -75, k, ACCOUNT_B, { pair_group_key: 'P1' });
+    }
+    return _ceRow(`NIFTY26JUN${k}CE`, i % 2 === 0 ? 75 : -75, k, i % 3 === 0 ? ACCOUNT_B : ACCOUNT_A);
+  });
+  const instruments = strikes.map((k) => ({
+    s: `NIFTY26JUN${k}CE`, e: 'NFO', t: 'CE', ls: 75, ts: 0.05, u: UNDERLYING, x: FUTURE_EXPIRY, k,
+  }));
+  await _mockCommonEndpoints(page, rows, instruments);
+
+  await page.goto(DERIV_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+  await expect(page.locator('.cand-row:not(.cand-row-total)').first()).toBeVisible({ timeout: 20_000 });
+  await page.waitForTimeout(300);
+
+  if (paired) {
+    const trigger = page.locator('#opt-legs-view');
+    await trigger.click();
+    await page.getByRole('option', { name: /^Paired/ }).click();
+    await page.waitForTimeout(300);
+  }
+}
+
+/** Opaque check: an element's computed background resolves to a fully
+ *  opaque effective colour — either an opaque backgroundColor, or a
+ *  gradient/background-image stack whose final (lowest) stop is a solid
+ *  hex/rgb with no alpha channel at all. */
+function _isOpaqueBackground({ bgColor, bgImage }) {
+  const hasOpaqueColorStop = /#[0-9a-fA-F]{6}\b|rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)/.test(bgImage || '');
+  const bgColorOpaque = /rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*(,\s*1(\.0+)?\s*)?\)/.test(bgColor || '')
+    && !/,\s*0(\.\d+)?\s*\)/.test(bgColor || '');
+  return hasOpaqueColorStop || bgColorOpaque;
+}
+
+test.describe('Fix 1 (P1) — pinned checkbox cell is a full-width wrapper, not a bare <input>', () => {
+  test('source: header + leg-row checkbox carries grid-pin-bg on a <span> wrapper, never on the bare <input>', () => {
+    const pageSrc = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+    const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
+
+    // Header: the wrapper span, not the <input>, carries the pin classes.
+    expect(pageSrc).toMatch(/<span class="cand-pin-cb grid-pin-sticky grid-pin-bg">\s*<input type="checkbox"\s*\n\s*class="cand-check cand-check-master"/);
+    // Leg row: same shape.
+    expect(legSrc).toMatch(/<span class="cand-pin-cb grid-pin-sticky grid-pin-bg">\s*<input type="checkbox"/);
+
+    // Neither file's checkbox <input> itself carries `grid-pin-bg` any more.
+    expect(pageSrc).not.toMatch(/<input type="checkbox"[^>]*grid-pin-bg/);
+    expect(legSrc).not.toMatch(/<input type="checkbox"[^>]*grid-pin-bg/);
+  });
+
+  test('live: header checkbox pinned cell is fully opaque and wins hit-testing at its own coordinates while scrolled', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const scrollEl = page.locator('.cand-scroll').first();
+    await scrollEl.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    const headerCbCell = page.locator('.cand-headrow > .cand-pin-cb').first();
+    await expect(headerCbCell).toBeVisible();
+    const d = await headerCbCell.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return {
+        bgColor: cs.backgroundColor,
+        bgImage: cs.backgroundImage,
+        width: r.width,
+        x: r.x, y: r.y, w: r.width, h: r.height,
+      };
+    });
+    expect(_isOpaqueBackground(d), `header checkbox cell background not opaque: ${JSON.stringify(d)}`).toBe(true);
+    // The wrapper cell must span (approximately) the whole 28px-class
+    // pinned track, not shrink to the checkbox widget's own ~0.9rem box —
+    // this is the actual structural bug (a transparency-only check would
+    // have passed on the broken code, since the <input>'s OWN box WAS
+    // opaque, just tiny).
+    expect(d.width).toBeGreaterThan(16);
+
+    const hit = await page.evaluate(({ x, y, w, h }) => {
+      const probe = (px, py) => {
+        const el = document.elementFromPoint(px, py);
+        return !!el && (el.classList.contains('cand-pin-cb') || !!el.closest('.cand-pin-cb'));
+      };
+      return {
+        left: probe(x + 1, y + h / 2),
+        right: probe(x + w - 1, y + h / 2),
+      };
+    }, d);
+    expect(hit.left, 'left edge of pinned checkbox cell must hit-test into the cell, not scrolled content').toBe(true);
+    expect(hit.right, 'right edge of pinned checkbox cell must hit-test into the cell, not scrolled content').toBe(true);
+  });
+
+  test('live: leg-row checkbox pinned cell is fully opaque across its full width while scrolled', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const scrollEl = page.locator('.cand-scroll').first();
+    await scrollEl.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    const legCbCell = page.locator('.cand-row:not(.cand-row-total):not(.cand-row-underlying-anchor) > .cand-pin-cb').first();
+    await expect(legCbCell).toBeVisible();
+    const d = await legCbCell.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return { bgColor: cs.backgroundColor, bgImage: cs.backgroundImage, width: r.width, x: r.x, y: r.y, w: r.width, h: r.height };
+    });
+    expect(_isOpaqueBackground(d), `leg checkbox cell background not opaque: ${JSON.stringify(d)}`).toBe(true);
+    expect(d.width).toBeGreaterThan(16);
+
+    const hit = await page.evaluate(({ x, y, w, h }) => {
+      const probe = (px, py) => {
+        const el = document.elementFromPoint(px, py);
+        return !!el && (el.classList.contains('cand-pin-cb') || !!el.closest('.cand-pin-cb'));
+      };
+      return { left: probe(x + 1, y + h / 2), right: probe(x + w - 1, y + h / 2) };
+    }, d);
+    expect(hit.left).toBe(true);
+    expect(hit.right).toBe(true);
+  });
+});

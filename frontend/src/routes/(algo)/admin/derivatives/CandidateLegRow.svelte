@@ -333,14 +333,28 @@
          _handleRowActivate();
        }
      }}>
-  <input type="checkbox"
-         class="cand-pin-cb grid-pin-sticky grid-pin-bg"
-         checked={checked}
-         onclick={(e) => e.stopPropagation()}
-         onchange={(e) => {
-           const checked = /** @type {HTMLInputElement} */ (e.currentTarget).checked;
-           onToggleEnabled(c, checked);
-         }} />
+  <!-- Pinned-cell wrapper (2026-11-29 audit fix, P1) — a bare <input>
+       only ever paints ITS OWN ~0.9rem box, not the full 28px pinned
+       track `justify-self: center` leaves it centered inside. The
+       `grid-pin-bg` background class was applied directly to the
+       <input> before this fix, so the opaque composite only ever
+       covered that tiny centered box — the rest of the track showed
+       whatever scrolled underneath, on BOTH sides of the checkbox,
+       in a perfectly static (non-scrolling) frame. Wrapping in a
+       full-width `<span>` is the SAME structural fix the anchor row's
+       `.cand-anchor-checkbox-cell` and the TOTAL row's filler
+       `.cand-pin-cb` span already use for this exact column
+       (+page.svelte) — this leg row is the one row type that hadn't
+       adopted it yet. -->
+  <span class="cand-pin-cb grid-pin-sticky grid-pin-bg">
+    <input type="checkbox"
+           checked={checked}
+           onclick={(e) => e.stopPropagation()}
+           onchange={(e) => {
+             const checked = /** @type {HTMLInputElement} */ (e.currentTarget).checked;
+             onToggleEnabled(c, checked);
+           }} />
+  </span>
   <!-- Position state indicator — second column (38px state track).
        Three states: GTT (green) / Auto-paired (cyan) / Orphan (amber
        diamond). Null state (e.g. a draft row) renders an empty cell, no
@@ -727,6 +741,14 @@
      `.grid-pin-bg` rule a CSS class alone can't express. */
   .cand-pin-cb {
     --pin-left: 0px;
+    /* Flex-centers the nested checkbox <input> (2026-11-29 fix) —
+       mirrors +page.svelte's `.cand-anchor-checkbox-cell` exactly, the
+       same wrapper-cell pattern for the identical column. The `.cand-row
+       > span` generic rule (below) already supplies `display: flex;
+       align-items: center;`; this adds the horizontal centering that
+       rule intentionally leaves at the flex default (left-aligned text
+       cells need it; this checkbox cell doesn't). */
+    justify-content: center;
   }
   .cand-acct-cell {
     --pin-left: var(--pin-left-account, 56px);
@@ -885,7 +907,7 @@
      "TOTAL row stays a distinct stratum" outcome as ag-Grid's own
      `.ag-row.totals-row` border-right:0, without needing a duplicate
      override here. */
-  .cand-row > span:not(.cand-state-cell):not(.cand-sym-acct):not(.cand-chg-sep):not(.cand-acct-cell):not(:last-child) {
+  .cand-row > span:not(.cand-pin-cb):not(.cand-state-cell):not(.cand-sym-acct):not(.cand-chg-sep):not(.cand-acct-cell):not(:last-child) {
     border-right: 1px solid var(--sep-color);
   }
 
@@ -980,25 +1002,20 @@
     width: 0.9rem;
     height: 0.9rem;
     cursor: pointer;
-    /* Vertical-centering fix (2026-10) — every other direct child of
-       .cand-row is a <span> with its own `display:flex;
-       align-items:center` (see `.cand-row > span` above), so the
-       parent grid's `align-items: stretch` only ever needs to size
-       those spans to the row's full height — the flex centering inside
-       each span handles vertical alignment of its own content. The
-       checkbox is the ONE direct child that's a bare replaced <input>,
-       not a span: per the CSS Grid spec, stretch does not apply to
-       replaced elements with an intrinsic size, so it fell back to
-       'start' (pinned to the top of the row) instead of sitting on the
-       same vertical center line as every other cell. Scoped fix (not a
-       `.cand-row { align-items: center }` change) — stretch is
-       load-bearing for every span's full-height background tint/border
-       (cand-pnl, cand-sym-acct, the per-cell divider rule below); a
-       blanket align-items:center would shrink every span to its text's
-       line-height and strip those full-height treatments. */
-    align-self: center;
-    justify-self: center;
     margin: 0;
+    /* Centering (2026-10, SUPERSEDED mechanism 2026-11-29) — this
+       checkbox used to be a direct grid/subgrid item of `.cand-row`
+       (a bare replaced <input>, which CSS Grid's `stretch` doesn't
+       apply to, so it needed its own `align-self`/`justify-self:
+       center` to avoid sitting pinned to the row's top-start corner).
+       2026-11-29 pinned-column fix wrapped it in `.cand-pin-cb`
+       (`display: flex; align-items: center; justify-content: center;`,
+       see that selector above) so the INPUT is now a flex child, not a
+       grid item — `align-self`/`justify-self` would be dead weight
+       here (the former redundant with the parent's own
+       `align-items: center`, the latter not even a flexbox property),
+       so both are removed; the flex parent now owns centering on both
+       axes. */
   }
 
   /* ── Symbol cell ──────────────────────────────────────────────────── */
