@@ -1892,13 +1892,23 @@
   // removal of that rendering.
   const _histColDefs = $derived.by(() => pinColumnsThrough([
     {
+      // 2026-11-29 (operator: "there are two vertical borders or lines
+      // between account and month... remove both") — `symFill` ('ag-col-fill
+      // ag-col-acct' + 'ag-col-sym') was wrong here: `ag-col-sym` exists
+      // ONLY to paint a left+right direction-tinted border on real Symbol
+      // columns (app.css's `.ag-theme-ramboq .ag-col-sym` box-shadow rules),
+      // not to affect background fill — that's `ag-col-fill` alone. With
+      // BOTH Account and Month carrying `ag-col-sym`, each painted its own
+      // border, producing two adjacent lines at the Account/Month seam.
+      // Plain `ag-col-fill` keeps the Positions-Breakdown-Symbol-matching
+      // background with no border.
       field: 'account', headerName: 'Account', width: 65, minWidth: 56,
-      cellClass: symFill, headerClass: symFill,
+      cellClass: 'ag-col-fill', headerClass: 'ag-col-fill',
       cellRenderer: acctCellRenderer, cellStyle: acctCellStyle,
     },
     {
       field: 'month', headerName: 'Month', width: 72, minWidth: 72,
-      cellClass: symFill, headerClass: symFill,
+      cellClass: 'ag-col-fill', headerClass: 'ag-col-fill',
       valueFormatter: ({ value }) => formatMonthLabel(value),
     },
     ...HIST_PNL_SEGMENTS.flatMap((seg) => [
