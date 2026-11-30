@@ -1235,3 +1235,179 @@ test.describe('PerformancePage — Holdings Breakdown height cap (static SSOT gu
     expect(src).not.toMatch(/positionsAllGrid\.setGridOption\('domLayout'/);
   });
 });
+
+// ── perf-ts-row mobile wrap fix (2026-11-30) ─────────────────────────────
+//
+// Confirmed via exhaustive empirical testing (6 viewport widths, 2 browser
+// engines, real admin data, screenshots): at 360px the dual-timezone
+// "last refresh" timestamp span wrapped onto two lines. Root cause: the
+// flex row already let BOTH `.acct-multi` and `.perf-ts` shrink below
+// their content width (a flex item's default `min-width: auto` resolves
+// to its longest unbreakable WORD, not its full text, while normal
+// wrapping is allowed) — so `.perf-ts` shrank and its own text wrapped
+// to fit, rather than either side refusing to shrink. This directly
+// violates the project's documented "Mobile page header never wraps"
+// invariant (CLAUDE.md): overflow must be absorbed by a shrinking child,
+// never by wrapping a row.
+//
+// Fix: `.perf-ts` gets `white-space: nowrap` (what actually stops the
+// wrap) plus `min-width: 0` (needed alongside it, because `nowrap` raises
+// the item's auto-minimum to its FULL one-line text width — without the
+// override it would overflow the row instead of truncating in place) and
+// `overflow: hidden; text-overflow: ellipsis` to truncate any excess —
+// acceptable here because this is a cosmetic "last refresh" stamp, never
+// load-bearing P&L data (same truncate-on-overflow tradeoff used
+// elsewhere in the app).
+//
+// Detector — line BANDS, not raw `getClientRects().length`: Chromium
+// renders ellipsized text as multiple same-line rect fragments (the full
+// untruncated run, the visible truncated run, and the "…" glyph's own
+// box), so a plain rect count is >1 even on a single, correctly
+// non-wrapped line. `_lineBandCount()` groups rects by their `top`
+// (tolerance = half the first rect's height, to absorb sub-pixel/font-
+// fallback offsets) and counts distinct bands — that is what actually
+// distinguishes "wrapped onto N lines" from "truncated on one line".
+// The regression-proof test below confirms this band detector still
+// correctly catches a REAL wrap once the fix is reverted.
+test.describe('PerformancePage — .perf-ts-row mobile wrap fix', () => {
+  // The real `timestamp_display()`/`format_dual_tz()` format (see
+  // backend/shared/helpers/date_time_utils.py) — "Sat 25 Apr 07:03 IST |
+  // Fri 24 Apr 21:33 EDT" shape — picked at its realistic worst-case
+  // length (both legs' weekday+month+time+zone spelled out).
+  const REFRESHED_AT = 'Tue 01 Dec 04:51 IST | Mon 30 Nov 18:21 EST';
+  const MOBILE_WIDTHS = [320, 344, 360, 375, 390, 414];
+
+  test.beforeEach(async ({ page }) => {
+    await mockEverything(page);
+    // Override AFTER mockEverything (most-recently-registered wins) so
+    // the picker has real options (2 accounts — AccountMultiSelect
+    // actually renders, not an empty/absent state) AND a real
+    // `refreshed_at` — mockEverything's own /api/positions route (used
+    // for the picker's options) never sets refreshed_at, so lastRefresh
+    // would otherwise stay empty and the whole .perf-ts span wouldn't
+    // exist (false-pass risk — see applyData()'s `h ?? p ?? f` chain at
+    // PerformancePage.svelte:1389).
+    await page.route('**/api/positions**', (route) => {
+      route.fulfill({
+        status: 200, contentType: 'application/json',
+        body: JSON.stringify({
+          rows: [{ account: 'Z1####' }, { account: 'Z2####' }],
+          summary: [],
+          refreshed_at: REFRESHED_AT,
+        }),
+      });
+    });
+    await loginAsAdmin(page);
+  });
+
+  /** The last-refresh timestamp's own inline text node — see detector note above. */
+  function tsSpan(page) {
+    return page.locator('.perf-ts > span');
+  }
+
+  /** Counts distinct line bands from an element's getClientRects() — see
+   *  the detector note above for why a raw rect count is insufficient
+   *  once `text-overflow: ellipsis` is in play. Evaluated in-page. */
+  function lineBandCountScript() {
+    return (el) => {
+      const rects = [...el.getClientRects()].filter((r) => r.width > 0);
+      if (!rects.length) return 0;
+      const tol = rects[0].height / 2;
+      const bands = [];
+      for (const r of rects) {
+        if (!bands.some((t) => Math.abs(t - r.top) < tol)) bands.push(r.top);
+      }
+      return bands.length;
+    };
+  }
+
+  for (const width of MOBILE_WIDTHS) {
+    test(`${width}px: last-refresh timestamp stays single-line; account picker trigger never overlaps it`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 800 });
+      await navigateToPerformanceViaShortcut(page);
+
+      // Both row occupants must actually be present and real — a missing
+      // span (e.g. the refreshed_at override above silently not landing)
+      // must fail the test, never pass vacuously.
+      const span = tsSpan(page);
+      await expect(span).toBeVisible({ timeout: 10_000 });
+      await expect(span).toHaveText(REFRESHED_AT);
+      await expect(page.locator('.acct-multi')).toBeVisible();
+      // The real AccountMultiSelect trigger, rendered with real options
+      // (2 accounts) — not an empty/absent picker.
+      const trigger = page.getByLabel('Filter by broker account');
+      await expect(trigger).toBeVisible();
+
+      const bandCount = await span.evaluate(lineBandCountScript());
+      expect(bandCount, `width=${width}px — span text="${await span.textContent()}"`).toBe(1);
+
+      // Geometry check: the picker's own trigger (not just its
+      // `.acct-multi` wrapper — the wrapper can shrink below the
+      // trigger's own min-width floor, in which case the TRIGGER, not
+      // the wrapper box, is what would actually overflow and paint over
+      // the timestamp) must never visually overlap the timestamp.
+      // Playwright's boundingBox() returns {x, y, width, height} — right
+      // edge is x + width, left edge is x.
+      const [triggerBox, tsBox] = await Promise.all([
+        trigger.boundingBox(),
+        page.locator('.perf-ts').boundingBox(),
+      ]);
+      expect(triggerBox, `width=${width}px`).not.toBeNull();
+      expect(tsBox, `width=${width}px`).not.toBeNull();
+      expect(
+        triggerBox.x + triggerBox.width,
+        `width=${width}px trigger=${JSON.stringify(triggerBox)} ts=${JSON.stringify(tsBox)}`,
+      ).toBeLessThanOrEqual(tsBox.x + 1);
+
+      // No page-level horizontal overflow at this width either — the
+      // standard "mobile header never wraps/overflows" check used
+      // elsewhere in this file (see the 375px Historical-grid test above).
+      const overflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth + 2);
+    });
+  }
+
+  test('1280px desktop: unaffected — single line, no truncation (ellipsis never actually triggers)', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await navigateToPerformanceViaShortcut(page);
+
+    const span = tsSpan(page);
+    await expect(span).toBeVisible({ timeout: 10_000 });
+    await expect(span).toHaveText(REFRESHED_AT);
+
+    const bandCount = await span.evaluate(lineBandCountScript());
+    expect(bandCount).toBe(1);
+
+    // scrollWidth <= clientWidth on .perf-ts itself proves the ellipsis
+    // never actually fires at this width — the band check alone only
+    // proves "didn't wrap", not "wasn't truncated".
+    const tsOverflow = await page.locator('.perf-ts').evaluate((el) => ({
+      scrollWidth: el.scrollWidth, clientWidth: el.clientWidth,
+    }));
+    expect(tsOverflow.scrollWidth, JSON.stringify(tsOverflow)).toBeLessThanOrEqual(tsOverflow.clientWidth);
+  });
+
+  test('regression proof: reverting .perf-ts to the pre-fix CSS makes the band detector catch a real wrap at 360px', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 800 });
+    await navigateToPerformanceViaShortcut(page);
+
+    const span = tsSpan(page);
+    await expect(span).toBeVisible({ timeout: 10_000 });
+    // Sanity: the fix is in effect before we revert it.
+    expect(await span.evaluate(lineBandCountScript())).toBe(1);
+
+    // Re-inject the pre-fix behaviour (normal wrapping + visible
+    // overflow + min-width:auto) to prove the band detector actually
+    // distinguishes a real multi-line wrap from the single-line
+    // ellipsis-fragment case above, rather than passing unconditionally.
+    await page.addStyleTag({
+      content: '.perf-ts { white-space: normal !important; overflow: visible !important; min-width: auto !important; }',
+    });
+
+    const bandCount = await span.evaluate(lineBandCountScript());
+    expect(bandCount).toBeGreaterThan(1);
+  });
+});

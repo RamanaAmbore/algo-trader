@@ -2442,6 +2442,27 @@
   .perf-ts-row {
     border-bottom: 1px solid var(--card-ts-divider, #d8d4cc);
   }
+  /* Mobile wrap fix (confirmed 360px, 2 engines) — .acct-multi already
+     carries min-width: 0 (above), so it was already free to shrink; the
+     dual-timezone "last refresh" span was ALSO already shrinkable (a
+     flex item's default min-width:auto resolves to its longest
+     unbreakable word with normal wrapping, not its full text width), so
+     it shrank too and its text wrapped onto two lines to fit the
+     allocated width — violating this project's "page header never
+     wraps" rule. `white-space: nowrap` is what actually stops the wrap;
+     `min-width: 0` is then needed alongside it because `nowrap` raises
+     the item's auto-minimum to its FULL one-line width (so without it,
+     the item would overflow the row instead of truncating in place).
+     `overflow: hidden; text-overflow: ellipsis` truncate the overflow —
+     acceptable here since this is a non-critical "last refresh" stamp,
+     same truncate-on-overflow tradeoff used elsewhere in the app, never
+     load-bearing P&L data. */
+  .perf-ts {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   /* Strategy thesis — operator: "flip card decoration between first
      and second cards in performance page." Strategy traded its
      prominent .pub-callout (warm #f0ead8 + #d4c89f) for the softer
