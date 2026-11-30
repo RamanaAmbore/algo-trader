@@ -2702,7 +2702,7 @@ async def _action_live_expiry_auto_close(agent, context: dict, params: dict):
     calls (positions/instruments/LTP) — run via `asyncio.to_thread` so
     it cannot stall the event loop (chase polls, postbacks, SSE) for
     its duration, matching the alert siblings' own
-    `_v2_expiry_exchange_breakdown_or_empty()` (agent_engine.py).
+    `_v2_expiry_scan_and_render()` (agent_engine.py).
 
     `params.exchange` (2026-11-24 fix, audit finding #4): when set, the
     live path intersects it with the real pre-close window check above

@@ -85,10 +85,10 @@ Python, not in the DSL. Retimed 2026-11-22 from 30/25 to 65/60 minutes
 the agents one hour before market close") — the alert still leads the
 close-action sibling by 5 minutes, same stagger as before, just moved to
 the hour mark. The actual position identification itself happens inside
-`_v2_expiry_exchange_breakdown_or_empty()`/`_v2_expiry_preclose_alert_
-section()` (`agent_engine.py`, since the 2026-11-26 exchange-pure split —
-the combined `_v2_expiry_position_breakdown()` this paragraph used to
-name no longer exists), which runs the real `ExpiryEngine` scan for ONE
+`_v2_expiry_scan_and_render()`/`_v2_expiry_preclose_alert_section()`
+(`agent_engine.py`, since the 2026-11-26 exchange-pure split — the
+combined `_v2_expiry_position_breakdown()` this paragraph used to name
+no longer exists), which runs the real `ExpiryEngine` scan for ONE
 exchange, never re-deriving this token's own per-exchange window check
 itself. This token is deliberately cheap (no broker call) so it is safe
 to evaluate every cycle tick.

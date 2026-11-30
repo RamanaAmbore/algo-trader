@@ -1640,10 +1640,11 @@ async def _v2_expiry_exchange_section(exch: str, label: str, all_expiring: list)
     `_v2_expiry_account_lines()`. A leg that needs no action (MCX: fully
     netted within its root; NFO: OTM) is still never mentioned at all —
     that "omit, don't demote" rule (2026-11-26) is unchanged, only the
-    presentation of what IS shown is simplified further. The caller
-    (`_v2_expiry_exchange_breakdown_or_empty`) renders an explicit
-    "nothing to close" fallback when this function returns None, so a
-    position needing no action is never silently blank."""
+    presentation of what IS shown is simplified further. Every caller
+    of this function's own caller (`_v2_expiry_scan_and_render()`)
+    renders an explicit "nothing to close" fallback when this function
+    returns `None`, so a position needing no action is never silently
+    blank — see `_v2_expiry_no_action_fallback()`."""
     exch_positions = [p for p in all_expiring if (p.exchange or "").upper() == exch]
     if not exch_positions:
         return None
@@ -1669,13 +1670,40 @@ def _v2_expiry_context_shim(context: dict | None):
     return expiry_context_shim(context)
 
 
-async def _v2_expiry_exchange_breakdown_or_empty(exchange: str) -> str:
-    """Shared core: run `ExpiryEngine.scan_positions()`, then render
-    ONE exchange's breakdown, or an explicit "no positions" fallback —
-    never a blank/`None` (a silent blank reads as a false "all clear").
-    Shared by `_v2_expiry_preclose_alert_section()` and
-    `_v2_expiry_morning_preview()` (which adds its own tentative-framing
-    prefix on top) — one scan+render implementation, not two.
+async def _v2_expiry_scan_and_render(exchange: str) -> tuple[str | None, list]:
+    """Shared core: run `ExpiryEngine.scan_positions()`, then render ONE
+    exchange's breakdown AND return that exchange's own raw expiring
+    positions — regardless of `needs_close` — so a caller (the morning-
+    preview sibling) can name every held underlying expiring today,
+    not only the ones that genuinely need closing.
+
+    Returns `(breakdown, exch_positions)`:
+      - `breakdown` is the rendered Close:/Check: text when at least
+        one leg genuinely needs closing (or is UNKNOWN-moneyness and
+        must be surfaced, never silently dropped); `None` when nothing
+        needs closing — no expiring positions at all, OR every
+        expiring leg is already netted/OTM with nothing to close and
+        nothing unconfirmed; or the explicit "(position detail
+        unavailable ...)" string on a scan FAILURE — a transient error
+        must never be treated the same as "nothing to report" (fail
+        loud, matching this module's own convention elsewhere).
+      - `exch_positions` is every raw position for THIS exchange the
+        scan found expiring today, regardless of `needs_close` — `[]`
+        on a scan failure or when nothing is expiring in this exchange
+        at all.
+
+    Two callers, two different policies for the `breakdown is None`
+    case:
+      - `_v2_expiry_morning_preview()` (morning-preview agents) turns
+        `None` into an explicit "nothing to close" line via
+        `_v2_expiry_no_action_fallback()` — that agent is the
+        operator's once-a-day "today is an expiry day" mention and
+        must say so even when nothing needs closing.
+      - `_v2_expiry_preclose_alert_section()` (pre-close alert agents)
+        passes `None` straight through, so the caller can skip sending
+        an alert ENTIRELY (2026-11-30, operator: "if there are no
+        positions on expiry no more alerts on the subject on the same
+        day") — see that function's own docstring.
 
     2026-11-26 split: extracted from the old combined `_v2_expiry_
     position_breakdown()` (deleted — see `metric_is_expiry_preclose_
@@ -1694,31 +1722,40 @@ async def _v2_expiry_exchange_breakdown_or_empty(exchange: str) -> str:
     what `section is None` means: it is now ALSO true when expiring
     positions genuinely exist but none of them need closing (fully
     netted MCX roots / all-OTM NFO legs), not only when nothing expires
-    at all. Both fallback branches below therefore use ONE wording that
-    is true in both cases — "need closing", never "are expiring" — so
-    a genuinely-expiring-but-nothing-to-close exchange can never render
-    a self-contradicting "No positions are expiring today" body under
-    an alert title that fired precisely because something expires
-    today (the exact failure class the split above fixed one level up;
-    this closes the same class one level down, inside the renderer)."""
+    at all."""
     from backend.api.algo.expiry import ExpiryEngine
 
     engine = ExpiryEngine()
     try:
         await asyncio.to_thread(engine.scan_positions)
     except Exception as e:
-        logger.warning(f"_v2_expiry_exchange_breakdown_or_empty: scan failed: {e}")
-        return "(position detail unavailable this cycle — check the Positions grid or Exp-close tab)"
+        logger.warning(f"_v2_expiry_scan_and_render: scan failed: {e}")
+        return "(position detail unavailable this cycle — check the Positions grid or Exp-close tab)", []
 
     all_expiring = engine.state.positions or []
+    exch_positions = [p for p in all_expiring if (p.exchange or "").upper() == exchange]
     if not all_expiring:
-        return f"No {exchange} F&O positions need closing today — nothing to close."
+        return None, []
 
     label = "MCX" if exchange == "MCX" else "NSE/NFO"
     section = await _v2_expiry_exchange_section(exchange, label, all_expiring)
-    if section is None:
-        return f"No {exchange} F&O positions need closing today — nothing to close."
-    return section
+    return section, exch_positions
+
+
+def _v2_expiry_no_action_fallback(exchange: str) -> str:
+    """The one shared "nothing needs closing" fallback line — used by
+    `_v2_expiry_morning_preview()` only (the pre-close alert sibling,
+    `_v2_expiry_preclose_alert_section()`, passes `None` straight
+    through instead so its caller can skip sending any alert at all —
+    see that function's own docstring).
+
+    A genuinely-expiring-but-nothing-to-close exchange can never render
+    a self-contradicting "No positions are expiring today" body under
+    an alert title that fired precisely because something expires
+    today — this wording says "need closing", never "are expiring",
+    true in both the "nothing expires at all" and "expires but fully
+    netted/OTM" cases `_v2_expiry_scan_and_render()`'s `None` covers."""
+    return f"No {exchange} F&O positions need closing today — nothing to close."
 
 
 async def _v2_expiry_preclose_alert_section(context: dict | None, exchange: str) -> str | None:
@@ -1734,22 +1771,48 @@ async def _v2_expiry_preclose_alert_section(context: dict | None, exchange: str)
     within its own pre-close window right now — this function does not
     re-check that.
 
-    `scan_positions()` (inside `_v2_expiry_exchange_breakdown_or_empty`)
-    makes real (cached, read-only) broker calls, so this must never run
-    on every cycle tick, only once the cheap calendar/clock condition
-    has already matched — same constraint the deleted combined function
-    documented, unchanged by the split."""
-    return await _v2_expiry_exchange_breakdown_or_empty(exchange)
+    `scan_positions()` (inside `_v2_expiry_scan_and_render`) makes real
+    (cached, read-only) broker calls, so this must never run on every
+    cycle tick, only once the cheap calendar/clock condition has
+    already matched — same constraint the deleted combined function
+    documented, unchanged by the split.
+
+    2026-11-30 (operator: "if there are no positions on expiry no more
+    alerts on the subject on the same day. if they are regular alert
+    and action mechanism should kick in for those symbols") — UNLIKE
+    `_v2_expiry_morning_preview()` (the morning-preview sibling, which
+    renders `_v2_expiry_no_action_fallback()`'s "nothing to close"
+    line), this function now returns `None` straight through when
+    `_v2_expiry_scan_and_render()` finds nothing that needs closing,
+    instead of rendering a "nothing to close" line. The caller
+    (`_v2_reminder_line_with_expiry_breakdown`) propagates that `None`
+    up to `_v2_send_rich_alert`, which skips sending ANY alert for this
+    cycle — a re-firing-every-30-minutes "nothing to close" message was
+    exactly the noise the operator asked to eliminate. A scan FAILURE
+    still returns the "(position detail unavailable ...)" string (not
+    `None`), so a real alert still goes out — fail loud, never silent,
+    on a genuine error.
+
+    No sticky/cached "already quiet today" flag is introduced: this
+    re-runs `scan_positions()` fresh on every call, so a position
+    entered mid-window is picked up normally on the agent's own next
+    scheduled (cooldown-gated) check, at the same cadence as before
+    this change — only the "nothing to close" MESSAGE is suppressed,
+    the underlying fire/cooldown bookkeeping in `_ae_dispatch_survivor_
+    entry` is untouched."""
+    result, _ = await _v2_expiry_scan_and_render(exchange)
+    return result
 
 
 async def _v2_expiry_morning_preview(context: dict | None, exchange: str) -> str | None:
     """Render ONE exchange's expiry morning preview for
     `expiry-day-mcx-morning-preview` / `expiry-day-nse-morning-preview`
-    — same identification as the pre-close sibling
-    (`_v2_expiry_exchange_breakdown_or_empty`), framed as TENTATIVE:
-    priced at today's opening LTP, not a final determination. Final
-    staging for operator review happens later via the itm-auto-close
-    sibling's own 60-minute-before-close window.
+    — same identification (`_v2_expiry_scan_and_render()`) as the
+    pre-close sibling, `_v2_expiry_preclose_alert_section()` — framed
+    as TENTATIVE: priced at today's opening LTP, not a final
+    determination. Final staging for operator review happens later
+    via the itm-auto-close sibling's own 60-minute-before-close
+    window.
 
     Operator: "the morning mcx or nfo message, instead of just showing
     it is market close day, it should show the positions that need to
@@ -1764,12 +1827,57 @@ async def _v2_expiry_morning_preview(context: dict | None, exchange: str) -> str
     for why: two independent agents, one per exchange, because
     `_cycle_in_cooldown` gates at the agent level, so a shared agent
     firing for one exchange would block it from ever evaluating the
-    other on a dual-expiry day)."""
+    other on a dual-expiry day).
+
+    2026-11-30 (operator: "exp day for specific underlyings if they
+    exists in positions") — prepends an "Expiring today: ROOT1, ROOT2"
+    summary line naming EVERY held underlying this exchange has
+    expiring today, not just the ones that genuinely need closing. The
+    pre-close alert sibling intentionally omits a no-action leg
+    entirely (see `_v2_expiry_exchange_section`'s own "omit, don't
+    demote" docstring) — that rule is for the action-focused alert and
+    is UNCHANGED here. The morning preview is a different agent with a
+    different purpose (an informational once-a-day digest), so a held
+    GOLD position that is fully netted (and therefore invisible in the
+    Close:/Check: breakdown below) is still named here — without this
+    line, a day where everything held is netted/OTM rendered only the
+    generic "nothing to close" fallback with no underlying name at
+    all, which is exactly the gap this line closes. No underlyings
+    line is added when `exch_positions` is empty (nothing of this
+    exchange is held and expiring at all) — the existing fallback
+    wording already covers that case correctly.
+
+    KNOWN LIMITATION, not fixed here (flagged, needs an operator
+    decision): this function — and the agent condition that gates
+    whether it ever runs at all
+    (`is_{mcx,nse}_expiry_morning_preview_window`, ultimately
+    `_is_exchange_expiring_exactly_today()`) — can only ever name a
+    HELD underlying. There is no pure calendar signal in this codebase
+    (independent of what the operator holds) for "is today genuinely
+    this exchange's real expiry day" — every expiry-day token
+    (`is_mcx_expiry_today`, `is_nse_expiry_today`,
+    `_is_exchange_expiring_exactly_today`, `ExpiryEngine.scan_
+    positions()`) walks `ctx.position_rows`/held positions only. On a
+    day the operator holds ZERO positions in an exchange that
+    genuinely has a listed contract expiring, this agent's own
+    condition never becomes true, and NEITHER this function NOR its
+    pre-close sibling ever fires — there is no generic "today is an
+    NFO/MCX expiry day" mention on that day. Building a true
+    calendar-only signal would need a new design (which underlying
+    universe/cadence counts as "the" exchange's expiry — NSE's weekly
+    index-option expiry vs MCX's per-commodity monthly expiry are not
+    the same question) and is intentionally NOT invented here without
+    an explicit operator decision on scope."""
     tentative = (
         "Tentative (priced at today's opening LTP) — final staging "
         f"happens 1 hour before {exchange}'s close."
     )
-    return tentative + "\n\n" + await _v2_expiry_exchange_breakdown_or_empty(exchange)
+    section, exch_positions = await _v2_expiry_scan_and_render(exchange)
+    body = section if section is not None else _v2_expiry_no_action_fallback(exchange)
+    underlyings = sorted({p.underlying for p in exch_positions if p.underlying})
+    if underlyings:
+        body = f"Expiring today: {', '.join(underlyings)}\n\n{body}"
+    return tentative + "\n\n" + body
 
 
 def _v2_derive_kind(metric: str, op: str = '') -> str:
@@ -2347,27 +2455,42 @@ def _v2_expiry_risk_alert_enrichment(agent, matches: list, context: dict | None)
 
 async def _v2_reminder_line_with_expiry_breakdown(
     agent, reminder_line: str, context: dict | None,
-) -> tuple[str, str]:
-    """Returns (tg_body, email_html) for a reminder-only match.
-    Extracted from `_v2_send_rich_alert` to keep it under the CC gate.
+) -> tuple[str, str] | None:
+    """Returns (tg_body, email_html) for a reminder-only match, or
+    `None` to tell the caller (`_v2_send_rich_alert`) to skip sending
+    this alert ENTIRELY. Extracted from `_v2_send_rich_alert` to keep
+    it under the CC gate.
 
     Expiry pre-close alert / morning preview only — the two reminder
     agents with real per-position data to add. Never for the plain
     pre-close reminders (market-preclose-mcx-v2/market-preclose-nonmcx),
-    which carry no position breakdown."""
-    tg_body = reminder_line
-    email_html = f"<p>{html.escape(reminder_line)}</p>"
+    which carry no position breakdown.
+
+    Only the two pre-close-alert slugs can return `None` here, and only
+    when `_v2_expiry_preclose_alert_section()` itself returns `None`
+    (nothing needs closing right now for that exchange — see its own
+    docstring, 2026-11-30 operator redesign). The morning-preview
+    siblings never return `None`: `_v2_expiry_morning_preview()` always
+    renders real text (including an explicit "nothing to close" line),
+    because that agent's whole purpose is the once-a-day "today is an
+    expiry day" mention regardless of whether anything needs closing."""
     slug = getattr(agent, 'slug', None)
     if slug == 'expiry-day-mcx-preclose-alert':
         breakdown = await _v2_expiry_preclose_alert_section(context, "MCX")
+        if breakdown is None:
+            return None
     elif slug == 'expiry-day-nse-preclose-alert':
         breakdown = await _v2_expiry_preclose_alert_section(context, "NFO")
+        if breakdown is None:
+            return None
     elif slug == 'expiry-day-mcx-morning-preview':
         breakdown = await _v2_expiry_morning_preview(context, "MCX")
     elif slug == 'expiry-day-nse-morning-preview':
         breakdown = await _v2_expiry_morning_preview(context, "NFO")
     else:
         breakdown = None
+    tg_body = reminder_line
+    email_html = f"<p>{html.escape(reminder_line)}</p>"
     if breakdown:
         tg_body = f"{reminder_line}\n\n{breakdown}"
         email_html = (
@@ -2377,6 +2500,27 @@ async def _v2_reminder_line_with_expiry_breakdown(
     return tg_body, email_html
 
 
+RICH_ALERT_NOTHING_TO_REPORT = "nothing_to_report"
+"""Sentinel return value for `_v2_send_rich_alert()` — distinct from
+both `True` (a real rich alert was sent) and `False` (nothing was
+sent, but the caller's own generic `dispatch()` fallback is the real
+delivery path, e.g. the explicit-alert agent shape). Means: there was
+genuinely nothing to report this cycle (the expiry pre-close alert's
+own empty-scan case, 2026-11-30) — the caller
+(`_ae_dispatch_survivor_entry`) must skip EVERYTHING alert-shaped for
+this fire: the generic `dispatch()` call (which would otherwise still
+emit a log-channel `alert_event="breach"` record via
+`_emit_breach_record` plus an `AgentEvent` "triggered" row via
+`_log_event`) AND the `broadcast_fn('agent_alert', ...)` UI feed.
+`True`'s existing "skip telegram/email/ntfy only, let log/_log_event/
+broadcast still run" behavior is WRONG for this case — it would just
+move the same "nothing to close" noise to the Alerts tab, the log
+channel and the live UI feed instead of silencing it. DB status/
+cooldown bookkeeping (which runs before any of this) is UNCHANGED
+either way — see `_v2_expiry_preclose_alert_section`'s own docstring
+for why that's the correct, no-new-state-machinery choice."""
+
+
 async def _v2_send_rich_alert(agent, matches, now, sim_mode: bool = False,
                               context: dict | None = None, eval_result=None,
                               replay_mode: bool = False):
@@ -2384,7 +2528,12 @@ async def _v2_send_rich_alert(agent, matches, now, sim_mode: bool = False,
     Render the v2 alert as the same narrow-TG + HTML-table format the legacy
     engine uses, and send through Telegram + email via alert_utils's own
     dispatcher (which already branch-tags and honours is_enabled gates).
-    Returns True when at least one channel was attempted.
+    Returns `True` when at least one channel was attempted, `False` when
+    nothing was sent but the caller's generic `dispatch()` fallback should
+    still run (e.g. the explicit-alert agent shape), or
+    `RICH_ALERT_NOTHING_TO_REPORT` when the caller must suppress
+    EVERYTHING alert-shaped for this fire — see that sentinel's own
+    docstring.
 
     `context` is the same dict run_cycle passed into the evaluator; we
     surface df_positions + alert_state from it so per-underlying
@@ -2470,9 +2619,23 @@ async def _v2_send_rich_alert(agent, matches, now, sim_mode: bool = False,
         tg_body    = scheduled_line
         email_html = f"<p>{html.escape(scheduled_line)}</p>"
     elif (reminder_line := _v2_reminder_only_line(agent, matches)):
-        tg_body, email_html = await _v2_reminder_line_with_expiry_breakdown(
+        _reminder_rb = await _v2_reminder_line_with_expiry_breakdown(
             agent, reminder_line, context,
         )
+        if _reminder_rb is None:
+            # Nothing needs closing for this exchange right now (the
+            # expiry pre-close alert's own "skip, don't send a
+            # harmless nothing-to-close alert" case — 2026-11-30
+            # operator redesign). Return the dedicated sentinel, NOT
+            # True — True would only skip telegram/email/ntfy in the
+            # caller's generic dispatch() call, while still letting it
+            # emit a log-channel "breach" record, an AgentEvent
+            # "triggered" row, and an `agent_alert` UI broadcast, which
+            # is the same noise moved to different surfaces, not
+            # eliminated. No `alert_event="rich_alert"` record is
+            # logged either way.
+            return RICH_ALERT_NOTHING_TO_REPORT
+        tg_body, email_html = _reminder_rb
     else:
         tg_body    = _tg_alert_body(rows)
         email_html = _email_alert_body(rows)
@@ -7324,57 +7487,74 @@ async def _ae_dispatch_survivor_entry(entry: dict, now, context: dict,
         and bool(agent.events)
     )
     if use_explicit_alert:
-        rich_sent = False
+        rich_result = False
     else:
-        rich_sent = await _v2_send_rich_alert(
+        rich_result = await _v2_send_rich_alert(
             agent, matches_, now, sim_mode=sim_mode_p, context=context,
             eval_result=result, replay_mode=replay_mode_p,
         )
-    # Rich alert (telegram+email+ntfy table) runs first via alert_utils._dispatch
-    # -> _alert_route, which already routes telegram/email/ntfy per
-    # alert_routing.agent_alert in backend_config.yaml. If it succeeded, skip
-    # all three of those channels in dispatch() below — sending them again
-    # there would duplicate every rich-alert fire (confirmed live incident:
-    # 4 duplicate ntfy pushes for one MCX pre-close event). log / websocket /
-    # inapp always run via dispatch() regardless — they have no rich-path
-    # equivalent. The explicit-alert path normally skips nothing here —
-    # there is no rich alert to duplicate against, so every channel in
-    # `agent.events` (including telegram/email/ntfy) fires through the
-    # one normal path.
-    #
-    # Defense-in-depth, not a confirmed leak: telegram/email/ntfy are
-    # `_RECORDED_CHANNELS` (events.py) — they never reach dispatch()'s
-    # own direct-send branch regardless of `skip_channels`; they're
-    # queued via `_emit_breach_record` into event_agents.py's log-tag
-    # pipeline, which has ITS OWN independent sim-notify gate
-    # (`dispatch_rows()`'s `extra["sim_mode"]`/`_sim_notify_allowed()`
-    # check, keyed off `_emit_breach_record`'s own `sim_mode` field —
-    # already correctly suppresses a sim-mode breach record there). This
-    # mirrors `_v2_send_rich_alert`'s own belt-and-suspenders double-gate
-    # (it ALSO checks `_ae_sim_notify_suppressed` even though the same
-    # downstream gate exists) rather than inventing a new pattern — same
-    # reasoning as the preamble `alert` entry's identical skip_channels
-    # computation in `_cycle_dispatch_preamble_entry`.
-    sim_notify_suppressed = use_explicit_alert and _ae_sim_notify_suppressed(agent, sim_mode_p)
-    skip = (
-        frozenset({'telegram', 'email', 'ntfy'})
-        if (rich_sent or sim_notify_suppressed) else frozenset()
-    )
-    await dispatch(agent, result, broadcast_fn, sim_mode=sim_mode_p, skip_channels=skip,
-                   context=context)
-    # The explicit-alert path still needs the UI "agent fired" websocket
-    # broadcast — dispatch() above only broadcasts a websocket/inapp
-    # event when `agent.events` itself names that channel; this is a
-    # SEPARATE, always-expected live-feed signal the rich-alert path
-    # already provided, which must not go dark just because the operator
-    # chose explicit alert config over the automatic table.
-    if (rich_sent or use_explicit_alert) and broadcast_fn:
-        broadcast_fn('agent_alert', {
-            'slug': agent.slug,
-            'message': result.condition_text,
-            'timestamp': now.isoformat(),
-            'sim_mode': sim_mode_p,
-        })
+    # 2026-11-30 fix — `RICH_ALERT_NOTHING_TO_REPORT` (the expiry
+    # pre-close alert's own empty-scan case) means there is genuinely
+    # nothing to report this cycle. Skip dispatch() AND the
+    # `agent_alert` broadcast entirely — treating this like `True`
+    # below would only skip telegram/email/ntfy, while dispatch()'s
+    # "log" channel (every pre-close agent's `events` includes it)
+    # would still emit a log-channel `alert_event="breach"` record via
+    # `_emit_breach_record`, `_log_event()` would still write an
+    # `AgentEvent` "triggered" row (visible on the Alerts tab), and the
+    # broadcast below would still push an `agent_alert` live-feed event
+    # — moving the exact noise this fix exists to eliminate onto three
+    # different surfaces instead of removing it. DB status/cooldown
+    # bookkeeping above is UNCHANGED either way, preserving today's
+    # re-check cadence (see `_v2_expiry_preclose_alert_section`'s own
+    # docstring).
+    if rich_result != RICH_ALERT_NOTHING_TO_REPORT:
+        rich_sent = bool(rich_result)
+        # Rich alert (telegram+email+ntfy table) runs first via alert_utils._dispatch
+        # -> _alert_route, which already routes telegram/email/ntfy per
+        # alert_routing.agent_alert in backend_config.yaml. If it succeeded, skip
+        # all three of those channels in dispatch() below — sending them again
+        # there would duplicate every rich-alert fire (confirmed live incident:
+        # 4 duplicate ntfy pushes for one MCX pre-close event). log / websocket /
+        # inapp always run via dispatch() regardless — they have no rich-path
+        # equivalent. The explicit-alert path normally skips nothing here —
+        # there is no rich alert to duplicate against, so every channel in
+        # `agent.events` (including telegram/email/ntfy) fires through the
+        # one normal path.
+        #
+        # Defense-in-depth, not a confirmed leak: telegram/email/ntfy are
+        # `_RECORDED_CHANNELS` (events.py) — they never reach dispatch()'s
+        # own direct-send branch regardless of `skip_channels`; they're
+        # queued via `_emit_breach_record` into event_agents.py's log-tag
+        # pipeline, which has ITS OWN independent sim-notify gate
+        # (`dispatch_rows()`'s `extra["sim_mode"]`/`_sim_notify_allowed()`
+        # check, keyed off `_emit_breach_record`'s own `sim_mode` field —
+        # already correctly suppresses a sim-mode breach record there). This
+        # mirrors `_v2_send_rich_alert`'s own belt-and-suspenders double-gate
+        # (it ALSO checks `_ae_sim_notify_suppressed` even though the same
+        # downstream gate exists) rather than inventing a new pattern — same
+        # reasoning as the preamble `alert` entry's identical skip_channels
+        # computation in `_cycle_dispatch_preamble_entry`.
+        sim_notify_suppressed = use_explicit_alert and _ae_sim_notify_suppressed(agent, sim_mode_p)
+        skip = (
+            frozenset({'telegram', 'email', 'ntfy'})
+            if (rich_sent or sim_notify_suppressed) else frozenset()
+        )
+        await dispatch(agent, result, broadcast_fn, sim_mode=sim_mode_p, skip_channels=skip,
+                       context=context)
+        # The explicit-alert path still needs the UI "agent fired" websocket
+        # broadcast — dispatch() above only broadcasts a websocket/inapp
+        # event when `agent.events` itself names that channel; this is a
+        # SEPARATE, always-expected live-feed signal the rich-alert path
+        # already provided, which must not go dark just because the operator
+        # chose explicit alert config over the automatic table.
+        if (rich_sent or use_explicit_alert) and broadcast_fn:
+            broadcast_fn('agent_alert', {
+                'slug': agent.slug,
+                'message': result.condition_text,
+                'timestamp': now.isoformat(),
+                'sim_mode': sim_mode_p,
+            })
     if agent.actions:
         await _ae_dispatch_actions(entry, agent, context, sim_mode_p)
 

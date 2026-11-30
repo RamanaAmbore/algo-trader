@@ -1,7 +1,19 @@
-"""Tests for `_v2_expiry_preclose_alert_section()` / `_v2_expiry_exchange_
-breakdown_or_empty()` (agent_engine.py) — the per-exchange account/symbol
-breakdown appended to the expiry-day pre-close alert. Covers the
-account-grouped rendering rules:
+"""Tests for `_v2_expiry_preclose_alert_section()` / `_v2_expiry_morning_
+preview()` (agent_engine.py) — the per-exchange account/symbol breakdown
+appended to the expiry-day pre-close alert and morning preview. Covers
+the account-grouped rendering rules:
+
+2026-11-30 (operator: "if there are no positions on expiry no more
+alerts on the subject on the same day") — `_v2_expiry_preclose_alert_
+section()` now returns `None`, not a "nothing to close" fallback
+string, whenever nothing needs closing (no expiring positions at all,
+OR every expiring leg is already netted/OTM) — the caller skips
+sending any alert on `None`. The morning-preview sibling, `_v2_expiry_
+morning_preview()`, is UNCHANGED: it still renders the explicit
+"nothing to close" line, because it is the operator's once-a-day
+"today is an expiry day" mention and must say so either way. Both
+share one scan+render core, `_v2_expiry_scan_and_render()` — see that
+function's own docstring for the full split.
   - A leg that genuinely needs closing (`needs_close=True`) renders under
     its masked account's "Close: SYM1, SYM2" line — plain tradingsymbol
     only, no side/qty/the engine's internal `close_reason` narrative.
@@ -18,14 +30,18 @@ account-grouped rendering rules:
 
 2026-11-26 split: `_v2_expiry_position_breakdown()` (which re-derived,
 internally, which exchange(s) were in-window) is DELETED. Its render
-core is extracted into `_v2_expiry_exchange_breakdown_or_empty(exchange)`,
-and `_v2_expiry_preclose_alert_section(context, exchange)` is its thin
-wrapper for the pre-close alert — the caller's own agent condition
-(now exchange-pure) already confirmed the window, so this function
-takes an EXPLICIT single exchange and never re-derives a set, mirroring
-`_v2_expiry_morning_preview(context, exchange)`'s own, already-proven
-shape exactly. See `agent_engine.py`'s history comment above
-`_EXPIRY_DAY_AWARENESS_AGENTS` for the live incident this fixes.
+core is extracted into `_v2_expiry_scan_and_render(exchange)` (2026-11-30
+redesign: now the sole shared scan+render primitive — the intermediate
+`_v2_expiry_exchange_breakdown_or_empty()` wrapper this paragraph used
+to name was itself deleted once both real callers started calling
+`_v2_expiry_scan_and_render()` directly), and `_v2_expiry_preclose_
+alert_section(context, exchange)` is its thin wrapper for the pre-close
+alert — the caller's own agent condition (now exchange-pure) already
+confirmed the window, so this function takes an EXPLICIT single
+exchange and never re-derives a set, mirroring `_v2_expiry_morning_
+preview(context, exchange)`'s own, already-proven shape exactly. See
+`agent_engine.py`'s history comment above `_EXPIRY_DAY_AWARENESS_AGENTS`
+for the live incident this fixes.
 
 2026-11-26, same-day follow-up (operator: "audit all the alerts for
 market expiry close and make them consistent. Only show the required
@@ -109,11 +125,15 @@ async def test_mcx_unnetted_leg_renders_under_masked_account_with_plain_symbol()
 
 
 @pytest.mark.asyncio
-async def test_mcx_fully_netted_root_renders_nothing_to_close_fallback():
-    """A fully-netted MCX root renders NOTHING — the section itself has
-    no content, so the caller's "nothing to close" fallback fires
-    instead, and it must never claim CRUDEOIL is not expiring (it
-    genuinely is — it just needs no action)."""
+async def test_mcx_fully_netted_root_returns_none_no_alert():
+    """SUPERSEDED 2026-11-30: a fully-netted MCX root used to fall back
+    to an explicit "nothing to close" line (the section itself has no
+    content). It now returns `None` instead — this exchange genuinely
+    needs no action right now, so the pre-close alert sends nothing at
+    all for this cycle, same as the "no positions expiring" case. The
+    morning-preview sibling (which still renders this fallback text
+    explicitly) is unaffected — see test_morning_preview_states_
+    nothing_to_close_explicitly below."""
     positions = [
         _pos(account="ZG0790", tradingsymbol="CRUDEOIL26OCT6000CE", underlying="CRUDEOIL",
              exchange="MCX", quantity=1, residual_qty=0, needs_close=False, moneyness="ITM"),
@@ -122,11 +142,7 @@ async def test_mcx_fully_netted_root_renders_nothing_to_close_fallback():
     ]
     with patch("backend.api.algo.expiry.ExpiryEngine", return_value=_mock_engine(positions)):
         text = await _v2_expiry_preclose_alert_section({}, "MCX")
-    assert text is not None
-    assert "nothing to close" in text.lower()
-    assert "MCX" in text
-    for banned in ("netted", "safe", "hedged, no action needed", "no action needed", "are expiring today"):
-        assert banned not in text.lower(), f"must never claim an assurance or contradiction: {banned!r} found"
+    assert text is None
 
 
 @pytest.mark.asyncio
@@ -320,16 +336,24 @@ async def test_scan_failure_renders_explicit_degraded_note_never_blank():
 
 
 @pytest.mark.asyncio
-async def test_no_expiring_positions_states_nothing_to_close_explicitly():
-    """2026-11-22 fix (operator: "if no positions to close, mention that
-    clearly") — a scan finding nothing must say so explicitly, never
-    return None (which used to make the caller fall back to the bare
-    one-line reminder with no real information)."""
+async def test_no_expiring_positions_returns_none_so_no_alert_is_sent():
+    """SUPERSEDED 2026-11-30 (operator: "if there are no positions on
+    expiry no more alerts on the subject on the same day") — this used
+    to assert the 2026-11-22 "say so explicitly" text; the pre-close
+    alert now returns `None` on an empty scan instead, so its caller
+    (`_v2_reminder_line_with_expiry_breakdown` / `_v2_send_rich_alert`)
+    can skip sending ANY alert — a re-fire of this "nothing to close"
+    line every 30 minutes through the whole pre-close window was
+    exactly the noise the operator asked to eliminate. The morning-
+    preview sibling (`_v2_expiry_morning_preview`, tested below) is
+    UNCHANGED and still renders the explicit "nothing to close" text,
+    because it is the once-a-day "today is an expiry day" mention and
+    must say so regardless. See `agent_engine.py:test_
+    PrecloseAlertDispatchSuppression` (test_expiry_day_and_preclose_
+    agents.py) for the end-to-end "no alert record at all" assertion."""
     with patch("backend.api.algo.expiry.ExpiryEngine", return_value=_mock_engine([])):
         text = await _v2_expiry_preclose_alert_section({}, "MCX")
-    assert text is not None
-    assert "nothing to close" in text.lower()
-    assert "MCX" in text
+    assert text is None
 
 
 # ---------------------------------------------------------------------------
@@ -339,8 +363,10 @@ async def test_no_expiring_positions_states_nothing_to_close_explicitly():
 # positions, and carries the "Tentative" framing line the pre-close
 # breakdown deliberately does not have. Unaffected by the 2026-11-26
 # split or the 2026-11-27 account-grouping simplification beyond sharing
-# the same `_v2_expiry_exchange_breakdown_or_empty()` core the pre-close
-# alert function above uses.
+# the same `_v2_expiry_scan_and_render()` core the pre-close alert
+# function above uses. 2026-11-30: also prepends an "Expiring today:
+# ..." underlyings line the pre-close sibling deliberately does not
+# have — see the dedicated tests further below.
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -431,3 +457,112 @@ async def test_morning_preview_states_nothing_to_close_when_only_other_exchange_
         "and must state explicitly (not return None) that its own "
         "exchange has nothing expiring"
     )
+
+
+@pytest.mark.asyncio
+async def test_morning_preview_names_held_underlying_even_when_fully_netted():
+    """2026-11-30 (operator: "exp day for specific underlyings if they
+    exists in positions") — a held-but-fully-netted MCX root must still
+    be NAMED in the morning preview, even though it is correctly absent
+    from the Close:/Check: breakdown (the pre-close alert's "omit,
+    don't demote" rule, UNCHANGED). Before this fix, a day where
+    everything held was netted/OTM rendered only the generic "nothing
+    to close" fallback with no underlying name at all."""
+    from backend.api.algo.agent_engine import _v2_expiry_morning_preview
+
+    positions = [
+        _pos(account="ZG0790", tradingsymbol="CRUDEOIL26NOV6000CE", underlying="CRUDEOIL",
+             exchange="MCX", quantity=1, residual_qty=0, needs_close=False, moneyness="ITM"),
+        _pos(account="ZG0790", tradingsymbol="CRUDEOIL26NOV6000PE", underlying="CRUDEOIL",
+             exchange="MCX", quantity=-1, residual_qty=0, needs_close=False, moneyness="ITM"),
+    ]
+    with patch("backend.api.algo.expiry.ExpiryEngine", return_value=_mock_engine(positions)):
+        text = await _v2_expiry_morning_preview({}, "MCX")
+    assert text is not None
+    assert "Expiring today: CRUDEOIL" in text, (
+        f"a held, fully-netted underlying must still be named in the "
+        f"morning preview's own summary line, got: {text!r}"
+    )
+    assert "nothing to close" in text.lower(), (
+        "the detailed Close:/Check: breakdown must still fall back to "
+        "the 'nothing to close' line, unaffected by the new naming line"
+    )
+
+
+@pytest.mark.asyncio
+async def test_morning_preview_names_multiple_underlyings_sorted_and_deduped():
+    from backend.api.algo.agent_engine import _v2_expiry_morning_preview
+
+    positions = [
+        _pos(account="ZG0790", tradingsymbol="SILVER26NOV95000CE", underlying="SILVER",
+             exchange="MCX", quantity=1, residual_qty=1, needs_close=True,
+             close_reason="MCX unhedged ITM"),
+        _pos(account="ZJ6294", tradingsymbol="GOLD26NOV75000CE", underlying="GOLD",
+             exchange="MCX", quantity=1, residual_qty=1, needs_close=True,
+             close_reason="MCX unhedged ITM"),
+        _pos(account="ZJ6294", tradingsymbol="GOLD26NOV80000CE", underlying="GOLD",
+             exchange="MCX", quantity=1, residual_qty=1, needs_close=True,
+             close_reason="MCX unhedged ITM"),
+    ]
+    with patch("backend.api.algo.expiry.ExpiryEngine", return_value=_mock_engine(positions)):
+        text = await _v2_expiry_morning_preview({}, "MCX")
+    assert text is not None
+    assert "Expiring today: GOLD, SILVER" in text, (
+        f"underlyings must be sorted and deduplicated (two GOLD legs -> "
+        f"one GOLD mention), got: {text!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_morning_preview_no_underlyings_line_when_nothing_expiring_at_all():
+    from backend.api.algo.agent_engine import _v2_expiry_morning_preview
+
+    with patch("backend.api.algo.expiry.ExpiryEngine", return_value=_mock_engine([])):
+        text = await _v2_expiry_morning_preview({}, "MCX")
+    assert text is not None
+    assert "Expiring today:" not in text, (
+        "no underlyings line must be added when nothing is held and "
+        "expiring at all -- the plain 'nothing to close' fallback "
+        "already covers this case correctly"
+    )
+
+
+class TestMorningPreviewPositionGatedLimitation:
+    """PINS a known, flagged-not-fixed limitation (2026-11-30 operator
+    redesign review): the morning-preview window metric
+    (`is_{mcx,nse}_expiry_morning_preview_window`, ultimately
+    `_is_exchange_expiring_exactly_today()`) walks HELD positions only
+    — there is no pure calendar signal anywhere in this codebase for
+    "is today genuinely this exchange's real expiry day" independent
+    of what the operator holds. On a day with ZERO held positions in
+    an exchange that genuinely has a listed contract expiring, this
+    agent's own condition never becomes true and the generic "today is
+    an expiry day" mention never fires. This is intentionally NOT
+    fixed here (a true calendar-only signal needs its own operator
+    decision on scope) — this test exists so a future change to this
+    gating can't silently regress the ALREADY-FIXED "name a held but
+    no-action underlying" behavior above without someone reading this
+    docstring first."""
+
+    def test_window_metric_returns_zero_with_no_held_positions_even_on_a_real_expiry_day(self):
+        from datetime import datetime, timezone
+
+        import pandas as pd
+
+        from backend.api.algo.agent_evaluator import Context
+        from backend.api.algo.grammar_tokens.metric_is_expiry_morning_preview_window import (
+            _metric_is_mcx_expiry_morning_preview_window,
+        )
+
+        ctx = Context(
+            sum_positions=pd.DataFrame(),
+            position_rows=[],  # nothing held at all
+            segment_flags={"mcx_open": True, "minutes_since_mcx_open": 10},
+            now=datetime(2026, 11, 30, 5, 0, 0, tzinfo=timezone.utc),
+        )
+        assert _metric_is_mcx_expiry_morning_preview_window(ctx, None) == 0.0, (
+            "with no held positions at all, the window metric reads 0.0 "
+            "regardless of whether MCX genuinely has a contract expiring "
+            "today -- confirming the position-gated limitation, not "
+            "testing a calendar fact this codebase has no way to assert"
+        )

@@ -27,6 +27,7 @@ test_bracket_agent_unification.py; here we only assert the registry side
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
 import pytest
@@ -705,3 +706,323 @@ class TestExpiryPrecloseExchangePurityAtTokenLevel:
         )
         assert _metric_is_mcx_expiry_preclose_alert_window(ctx, None) == 1.0
         assert _metric_is_nse_expiry_preclose_alert_window(ctx, None) == 0.0
+
+
+class TestPrecloseAlertDispatchSuppression:
+    """2026-11-30 operator redesign ("if there are no positions on
+    expiry no more alerts on the subject on the same day. if they are
+    regular alert and action mechanism should kick in for those
+    symbols") — `expiry-day-{mcx,nse}-preclose-alert` must send NO
+    alert at all when `ExpiryEngine.scan_positions()` finds nothing
+    that needs closing for its own exchange — not even the old
+    harmless-sounding "nothing to close" line, which used to re-fire
+    every 30 minutes (`cooldown_minutes=30`) through the whole 65-min
+    pre-close window. A real breach (something genuinely needs
+    closing) must still dispatch exactly as before this change —
+    regression guard.
+
+    Drives the REAL `_v2_send_rich_alert` (agent_engine.py), mocking
+    only `ExpiryEngine` itself (same fixture shape as
+    test_expiry_position_breakdown.py) and the module logger, so this
+    exercises the actual dispatch decision
+    (`_v2_reminder_line_with_expiry_breakdown` returning `None` ->
+    `_v2_send_rich_alert` returning `RICH_ALERT_NOTHING_TO_REPORT` with
+    no `alert_event="rich_alert"` log call), not a reimplementation of
+    it. The END-TO-END "no alert record anywhere, including log/
+    AgentEvent/websocket" assertion lives in
+    `TestPrecloseAlertFullDispatchSuppression` below, which drives the
+    real `_ae_dispatch_survivor_entry` through `_cycle_maybe_buffer_
+    fire`/`_cycle_dispatch_survivors`."""
+
+    @staticmethod
+    def _agent(slug: str, name: str) -> MagicMock:
+        agent = MagicMock()
+        agent.slug = slug
+        agent.name = name
+        agent.tier = "high"
+        agent.fire_at_time = None
+        agent.actions = []
+        agent.events = []
+        return agent
+
+    @staticmethod
+    def _window_matches(metric: str) -> list[dict]:
+        return [{
+            "metric": metric, "scope": "funds.total", "op": "==",
+            "threshold": 1.0, "value": 1.0, "row": {"account": "TOTAL"},
+        }]
+
+    @staticmethod
+    def _rich_alert_calls(mock_logger) -> list[dict]:
+        return [
+            c.kwargs.get("extra") or {}
+            for c in mock_logger.log.call_args_list
+            if (c.kwargs.get("extra") or {}).get("alert_event") == "rich_alert"
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("slug,metric", [
+        ("expiry-day-mcx-preclose-alert", "is_mcx_expiry_preclose_alert_window"),
+        ("expiry-day-nse-preclose-alert", "is_nse_expiry_preclose_alert_window"),
+    ])
+    async def test_empty_scan_dispatches_no_alert_record_at_all(self, slug, metric):
+        from backend.api.algo.agent_engine import RICH_ALERT_NOTHING_TO_REPORT, _v2_send_rich_alert
+
+        engine = MagicMock()
+        engine.scan_positions.return_value = []
+        engine.state.positions = []
+        agent = self._agent(slug, "expiry pre-close")
+
+        with patch("backend.api.algo.expiry.ExpiryEngine", return_value=engine), \
+             patch("backend.api.algo.agent_engine.logger") as mock_log:
+            sent = await _v2_send_rich_alert(
+                agent, self._window_matches(metric), datetime.now(timezone.utc), sim_mode=False,
+            )
+
+        assert sent == RICH_ALERT_NOTHING_TO_REPORT, (
+            "must report the dedicated 'nothing to report' sentinel, not plain "
+            "True -- the caller needs to distinguish this from a real send so "
+            "it can ALSO skip dispatch()'s log-channel breach record, the "
+            "AgentEvent 'triggered' row, and the agent_alert UI broadcast, not "
+            "just telegram/email/ntfy"
+        )
+        assert self._rich_alert_calls(mock_log) == [], (
+            "an empty scan must produce NO alert_event='rich_alert' record at "
+            "all -- not even a harmless-sounding 'nothing to close' one"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("slug,metric,exchange", [
+        ("expiry-day-mcx-preclose-alert", "is_mcx_expiry_preclose_alert_window", "MCX"),
+        ("expiry-day-nse-preclose-alert", "is_nse_expiry_preclose_alert_window", "NFO"),
+    ])
+    async def test_nonempty_scan_still_dispatches_exactly_as_before(self, slug, metric, exchange):
+        """Regression guard — the critical 'still works for real
+        positions' case. A genuinely unnetted/ITM leg must still
+        produce exactly one alert_event='rich_alert' record, carrying
+        the real symbol, same as before this change."""
+        from backend.api.algo.agent_engine import _v2_send_rich_alert
+        from backend.api.algo.expiry import OptionPosition
+
+        pos = OptionPosition(
+            account="ZG0790" if exchange == "MCX" else "ZJ6294",
+            tradingsymbol="GOLD26NOV75000CE" if exchange == "MCX" else "NIFTY26NOV22000CE",
+            exchange=exchange, instrument_type="CE",
+            underlying="GOLD" if exchange == "MCX" else "NIFTY",
+            strike=0.0, expiry=None, quantity=1, product="NRML",
+            residual_qty=1, needs_close=True, close_reason="unhedged",
+        )
+        engine = MagicMock()
+        engine.scan_positions.return_value = [pos]
+        engine.state.positions = [pos]
+        agent = self._agent(slug, "expiry pre-close")
+
+        with patch("backend.api.algo.expiry.ExpiryEngine", return_value=engine), \
+             patch("backend.api.algo.agent_engine.logger") as mock_log:
+            sent = await _v2_send_rich_alert(
+                agent, self._window_matches(metric), datetime.now(timezone.utc), sim_mode=False,
+            )
+
+        assert sent is True
+        calls = self._rich_alert_calls(mock_log)
+        assert len(calls) == 1, "a genuine breach must still dispatch exactly one rich-alert record"
+        assert pos.tradingsymbol in calls[0]["tg_table"]
+        assert "nothing to close" not in calls[0]["tg_table"].lower()
+
+    @pytest.mark.asyncio
+    async def test_scan_failure_still_dispatches_fail_loud(self):
+        """A scan exception must never be silently treated the same as
+        'nothing to close' — a real alert still goes out (fail loud,
+        never silent, on a genuine error)."""
+        from backend.api.algo.agent_engine import _v2_send_rich_alert
+
+        engine = MagicMock()
+        engine.scan_positions.side_effect = RuntimeError("broker unreachable")
+        agent = self._agent("expiry-day-mcx-preclose-alert", "expiry pre-close")
+
+        with patch("backend.api.algo.expiry.ExpiryEngine", return_value=engine), \
+             patch("backend.api.algo.agent_engine.logger") as mock_log:
+            sent = await _v2_send_rich_alert(
+                agent, self._window_matches("is_mcx_expiry_preclose_alert_window"),
+                datetime.now(timezone.utc), sim_mode=False,
+            )
+
+        assert sent is True
+        calls = self._rich_alert_calls(mock_log)
+        assert len(calls) == 1
+        assert "unavailable" in calls[0]["tg_table"].lower()
+
+    @pytest.mark.asyncio
+    async def test_fresh_rescan_not_sticky_position_appearing_mid_window_fires(self):
+        """Critical constraint from the operator's own wording: the
+        suppression must never cache a daily 'already quiet' flag. Two
+        consecutive calls against the SAME agent — first with nothing
+        to close, then (simulating a position entered mid-window) with
+        a real leg — must each re-evaluate scan_positions() fresh: the
+        first produces no alert, the second dispatches normally, at
+        the same cadence the agent's own 30-min cooldown already
+        provides (no new state machinery)."""
+        from backend.api.algo.agent_engine import RICH_ALERT_NOTHING_TO_REPORT, _v2_send_rich_alert
+        from backend.api.algo.expiry import OptionPosition
+
+        agent = self._agent("expiry-day-mcx-preclose-alert", "expiry pre-close")
+        matches = self._window_matches("is_mcx_expiry_preclose_alert_window")
+
+        empty_engine = MagicMock()
+        empty_engine.scan_positions.return_value = []
+        empty_engine.state.positions = []
+        with patch("backend.api.algo.expiry.ExpiryEngine", return_value=empty_engine), \
+             patch("backend.api.algo.agent_engine.logger") as mock_log_1:
+            sent_1 = await _v2_send_rich_alert(
+                agent, matches, datetime.now(timezone.utc), sim_mode=False,
+            )
+        assert sent_1 == RICH_ALERT_NOTHING_TO_REPORT
+        assert self._rich_alert_calls(mock_log_1) == []
+
+        pos = OptionPosition(
+            account="ZG0790", tradingsymbol="GOLD26NOV75000CE", exchange="MCX",
+            instrument_type="CE", underlying="GOLD", strike=0.0, expiry=None,
+            quantity=1, product="NRML", residual_qty=1, needs_close=True,
+            close_reason="unhedged",
+        )
+        filled_engine = MagicMock()
+        filled_engine.scan_positions.return_value = [pos]
+        filled_engine.state.positions = [pos]
+        with patch("backend.api.algo.expiry.ExpiryEngine", return_value=filled_engine), \
+             patch("backend.api.algo.agent_engine.logger") as mock_log_2:
+            sent_2 = await _v2_send_rich_alert(
+                agent, matches, datetime.now(timezone.utc), sim_mode=False,
+            )
+        assert sent_2 is True
+        calls_2 = self._rich_alert_calls(mock_log_2)
+        assert len(calls_2) == 1, (
+            "a position entered mid-window must fire normally on the next "
+            "scheduled check — the empty-scan skip must never be sticky"
+        )
+        assert "GOLD26NOV75000CE" in calls_2[0]["tg_table"]
+
+
+class TestPrecloseAlertFullDispatchSuppression:
+    """End-to-end companion to `TestPrecloseAlertDispatchSuppression`
+    above — drives the REAL `_ae_dispatch_survivor_entry` through the
+    REAL `_cycle_maybe_buffer_fire` / `_cycle_dispatch_survivors` gate,
+    with the REAL `_v2_send_rich_alert` (only `ExpiryEngine` and
+    `agent_engine.dispatch` are mocked), to prove the
+    `RICH_ALERT_NOTHING_TO_REPORT` sentinel actually suppresses EVERY
+    alert-shaped side effect for an empty scan — not just the
+    telegram/email/ntfy table `_v2_send_rich_alert` itself renders.
+    Returning plain `True` from `_v2_send_rich_alert` would still let
+    `dispatch()` emit a log-channel `alert_event="breach"` record
+    (this agent's own `events` includes `log`) and still broadcast
+    `agent_alert` — this class is the regression guard for exactly
+    that leak.
+
+    `bypass_schedule=True` skips the real DB write
+    (`update(Agent)...`), so no test DB session is needed — same
+    technique `test_agent_action_fanout.py`'s `_run_tick` helper uses."""
+
+    class _Agent:
+        def __init__(self, slug: str, name: str):
+            self.id = 1
+            self.slug = slug
+            self.name = name
+            self.tier = "high"
+            self.topic = f"{slug}-topic"
+            self.actions = []
+            self.events = [
+                {"channel": "telegram", "enabled": True},
+                {"channel": "email", "enabled": True},
+                {"channel": "log", "enabled": True},
+                {"channel": "ntfy", "enabled": True, "priority": "high"},
+            ]
+            self.cooldown_minutes = 30
+            self.fire_at_time = None
+            self.status = "active"
+            self.trigger_count = 0
+            self.has_explicit_alert = False
+
+    @staticmethod
+    def _window_matches(metric: str) -> list[dict]:
+        return [{
+            "metric": metric, "scope": "funds.total", "op": "==",
+            "threshold": 1.0, "value": 1.0, "row": {"account": "TOTAL"},
+        }]
+
+    @pytest.fixture(autouse=True)
+    def _clear_latch(self):
+        from backend.api.algo import agent_engine as ae_mod
+        ae_mod._V2_LATCH.clear()
+        yield
+        ae_mod._V2_LATCH.clear()
+
+    async def _run(self, agent, matches, engine):
+        """Drive the REAL dispatch gate end to end, mocking only
+        ExpiryEngine and agent_engine.dispatch. Returns
+        (dispatch_mock, broadcast_calls)."""
+        from backend.api.algo import agent_engine as ae_mod
+
+        pending: list = []
+        now = datetime.now(timezone.utc)
+        fired = ae_mod._cycle_maybe_buffer_fire(
+            agent, matches, now=now, bypass_suppression=True,
+            bypass_schedule=True, sim_mode=False, alert_state={},
+            cfg={'cooldown_min': 30}, broadcast_fn=None, debounce_min=0,
+            pending_dispatches=pending,
+        )
+        assert fired is True, (
+            "the window-metric match must buffer a fire for this test to "
+            "be meaningful"
+        )
+        broadcast_calls: list[tuple] = []
+
+        def _broadcast(event, payload):
+            broadcast_calls.append((event, payload))
+
+        with patch("backend.api.algo.expiry.ExpiryEngine", return_value=engine), \
+             patch.object(ae_mod, "dispatch", new=AsyncMock()) as dispatch_mock:
+            await ae_mod._cycle_dispatch_survivors(pending, now, {}, _broadcast)
+        return dispatch_mock, broadcast_calls
+
+    @pytest.mark.asyncio
+    async def test_empty_scan_skips_dispatch_and_broadcast_entirely(self):
+        engine = MagicMock()
+        engine.scan_positions.return_value = []
+        engine.state.positions = []
+        agent = self._Agent("expiry-day-mcx-preclose-alert", "MCX expiry pre-close")
+
+        dispatch_mock, broadcast_calls = await self._run(
+            agent, self._window_matches("is_mcx_expiry_preclose_alert_window"), engine,
+        )
+
+        dispatch_mock.assert_not_awaited()
+        assert broadcast_calls == [], (
+            "no agent_alert (or any other) websocket broadcast must fire "
+            "when there is nothing to report"
+        )
+
+    @pytest.mark.asyncio
+    async def test_nonempty_scan_still_dispatches_and_broadcasts(self):
+        """Regression guard — a genuine breach must still reach the
+        generic dispatch() call (for its log/websocket/inapp side) and
+        still broadcast agent_alert, exactly as before this change."""
+        from backend.api.algo.expiry import OptionPosition
+
+        pos = OptionPosition(
+            account="ZG0790", tradingsymbol="GOLD26NOV75000CE", exchange="MCX",
+            instrument_type="CE", underlying="GOLD", strike=0.0, expiry=None,
+            quantity=1, product="NRML", residual_qty=1, needs_close=True,
+            close_reason="unhedged",
+        )
+        engine = MagicMock()
+        engine.scan_positions.return_value = [pos]
+        engine.state.positions = [pos]
+        agent = self._Agent("expiry-day-mcx-preclose-alert", "MCX expiry pre-close")
+
+        dispatch_mock, broadcast_calls = await self._run(
+            agent, self._window_matches("is_mcx_expiry_preclose_alert_window"), engine,
+        )
+
+        dispatch_mock.assert_awaited_once()
+        assert any(event == 'agent_alert' for event, _ in broadcast_calls), (
+            "a genuine breach must still broadcast agent_alert"
+        )
