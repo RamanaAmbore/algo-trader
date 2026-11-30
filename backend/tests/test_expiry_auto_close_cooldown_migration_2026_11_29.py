@@ -128,3 +128,120 @@ class TestExpiryHoldReleasePolicyAfterMin:
         """Only `after_min` changed — `floor_tier` (which governs the
         close_time-minus-chase-worst-case clamp) is untouched by R2."""
         assert _EXPIRY_HOLD_RELEASE_POLICY["floor_tier"] == "high"
+
+
+# ---------------------------------------------------------------------------
+# R7 (2026-11-29 audit) — the morning-preview pair's shared-topic fix.
+#
+# Investigation (per the audit instruction to check for a reopened
+# dedup/double-alert interaction before shipping): grepped every literal
+# `topic="expiry_warning"` / `"topic": "expiry_warning"` in
+# agent_engine.py. Found exactly three readers/writers of the bare
+# "expiry_warning" topic: this pair, plus the legacy
+# `expiry-day-positions-alert` ("Ships INACTIVE" — force-synced back to
+# inactive on every restart, never actually participates in a live
+# run_cycle tick). `expiry-nfo-risk-alert`/`expiry-mcx-risk-alert` already
+# moved off this topic in their own 2026-11-26 split; the
+# `_EXPIRY_RISK_AGENT_DEFAULTS["topic"]` default is dead for topic
+# purposes since both entries set their own `"topic"` key explicitly.
+# Conclusion: this migration removes a live-but-narrow restart-race risk
+# (both conditions true on the FIRST post-restart tick, one agent's
+# matches silently merged into the other's alert body) and does not
+# reopen any existing, intentional same-topic dedup.
+# ---------------------------------------------------------------------------
+
+_MORNING_PREVIEW_SLUGS = ["expiry-day-mcx-morning-preview", "expiry-day-nse-morning-preview"]
+
+
+class TestExpiryMorningPreviewTopicMigration:
+    """Direct unit tests of `_ae_sync_expiry_morning_preview_topic`."""
+
+    @pytest.mark.parametrize("slug", _MORNING_PREVIEW_SLUGS)
+    def test_sync_force_upgrades_a_stale_shared_topic_row(self, slug):
+        from backend.api.algo.agent_engine import (
+            BUILTIN_AGENTS, _ae_sync_expiry_morning_preview_topic,
+        )
+
+        existing = _Row()
+        existing.topic = "expiry_warning"
+        agent_def = next(a for a in BUILTIN_AGENTS if a["slug"] == slug)
+
+        _ae_sync_expiry_morning_preview_topic(existing, agent_def)
+
+        assert existing.topic == agent_def["topic"]
+        assert existing.topic != "expiry_warning"
+
+    @pytest.mark.parametrize("slug", _MORNING_PREVIEW_SLUGS)
+    def test_sync_is_a_no_op_once_already_migrated(self, slug):
+        from backend.api.algo.agent_engine import (
+            BUILTIN_AGENTS, _ae_sync_expiry_morning_preview_topic,
+        )
+
+        agent_def = next(a for a in BUILTIN_AGENTS if a["slug"] == slug)
+        existing = _Row()
+        existing.topic = agent_def["topic"]
+
+        _ae_sync_expiry_morning_preview_topic(existing, agent_def)
+
+        assert existing.topic == agent_def["topic"]
+
+    @pytest.mark.parametrize("slug", _MORNING_PREVIEW_SLUGS)
+    def test_sync_leaves_an_operator_customized_topic_alone(self, slug):
+        from backend.api.algo.agent_engine import (
+            BUILTIN_AGENTS, _ae_sync_expiry_morning_preview_topic,
+        )
+
+        existing = _Row()
+        existing.topic = "my_custom_topic"  # operator's own choice
+        agent_def = next(a for a in BUILTIN_AGENTS if a["slug"] == slug)
+
+        _ae_sync_expiry_morning_preview_topic(existing, agent_def)
+
+        assert existing.topic == "my_custom_topic"
+
+    def test_sync_is_slug_gated_and_no_op_for_other_agents(self):
+        from backend.api.algo.agent_engine import (
+            BUILTIN_AGENTS, _ae_sync_expiry_morning_preview_topic,
+        )
+
+        existing = _Row()
+        existing.topic = "expiry_warning"
+        agent_def = next(a for a in BUILTIN_AGENTS if a["slug"] == "expiry-day-positions-alert")
+
+        _ae_sync_expiry_morning_preview_topic(existing, agent_def)
+
+        assert existing.topic == "expiry_warning", (
+            "the legacy, unrelated expiry-day-positions-alert agent must "
+            "never be touched by this morning-preview-only migration"
+        )
+
+    def test_wiring_present_in_sync_existing_builtin(self):
+        from backend.api.algo.agent_engine import _ae_sync_existing_builtin
+
+        src = inspect.getsource(_ae_sync_existing_builtin)
+        assert "_ae_sync_expiry_morning_preview_topic(existing, agent_def)" in src
+
+    def test_code_topics_are_distinct_mcx_vs_nse_and_not_the_shared_one(self):
+        """Guard against a future edit silently reverting this fix."""
+        from backend.api.algo.agent_engine import BUILTIN_AGENTS
+
+        mcx = next(a for a in BUILTIN_AGENTS if a["slug"] == "expiry-day-mcx-morning-preview")
+        nse = next(a for a in BUILTIN_AGENTS if a["slug"] == "expiry-day-nse-morning-preview")
+        assert mcx["topic"] == "expiry_warning_mcx_morning"
+        assert nse["topic"] == "expiry_warning_nse_morning"
+        assert mcx["topic"] != nse["topic"]
+        assert mcx["topic"] != "expiry_warning"
+        assert nse["topic"] != "expiry_warning"
+
+    def test_no_other_active_builtin_agent_shares_the_bare_expiry_warning_topic(self):
+        """Pin the investigation's own conclusion: after this fix, the
+        only BUILTIN_AGENTS row still carrying the bare "expiry_warning"
+        topic is the legacy, perpetually-inactive
+        expiry-day-positions-alert — confirming the migration does not
+        leave behind a different live collision."""
+        from backend.api.algo.agent_engine import BUILTIN_AGENTS
+
+        bare_topic_agents = [a for a in BUILTIN_AGENTS if a.get("topic") == "expiry_warning"]
+        slugs = {a["slug"] for a in bare_topic_agents}
+        assert slugs == {"expiry-day-positions-alert"}
+        assert all(a.get("status") == "inactive" for a in bare_topic_agents)

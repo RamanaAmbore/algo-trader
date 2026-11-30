@@ -3642,6 +3642,40 @@ _EXPIRY_DAY_AWARENESS_AGENTS = [
     # collision risk to design around, matching the exact precedent
     # `market-preclose-mcx-v2`/`market-preclose-nonmcx` already use
     # (two separate agents, each cooldown=1320) for the identical reason.
+    #
+    # R7 audit fix (2026-11-29) — these two agents shared the bare
+    # `topic="expiry_warning"` (now `expiry_warning_mcx_morning`/
+    # `expiry_warning_nse_morning`), the exact shared-topic merge risk
+    # `expiry-nfo-risk-alert`/`expiry-mcx-risk-alert`'s own split (see
+    # that block's own comment above, "Distinct topics...") was designed
+    # to avoid: `_compute_topic_suppression()` only collides two agents
+    # that BOTH buffer a fire in the SAME run_cycle tick. In normal
+    # operation that never happens here — MCX's window opens ~09:05,
+    # NSE's ~09:20, 15 minutes apart. The real risk is a RESTART race: a
+    # process down across both windows comes back up with BOTH
+    # conditions already true on its first tick, buffering both fires in
+    # the one tick — one would be suppressed and its unhedged-roots list
+    # silently merged into the OTHER exchange's alert body, the same
+    # mislabeling-risk class the NFO/MCX risk-alert split fixed for a
+    # different pair.
+    #
+    # Investigated before this fix (per the audit instruction to check
+    # for a reopened dedup/double-alert interaction first): grepped every
+    # `topic="expiry_warning"` / `"topic": "expiry_warning"` literal in
+    # this file. Three readers/writers found: this pair, plus the
+    # legacy `expiry-day-positions-alert` (`_EXPIRY_AGENTS`, "Ships
+    # INACTIVE" — status is force-synced back to inactive on every
+    # restart via `_ae_guard_seed_status`, so it never actually
+    # participates in a live `run_cycle` tick today). `expiry-nfo-risk-
+    # alert`/`expiry-mcx-risk-alert` already moved OFF the shared topic
+    # in their own 2026-11-26 split (`expiry_warning_nfo`/`_mcx`); the
+    # `topic="expiry_warning"` at `_EXPIRY_RISK_AGENT_DEFAULTS` is dead
+    # for topic purposes — both entries in `_EXPIRY_RISK_AGENTS` set
+    # their own `"topic"` key explicitly, so `setdefault()` never applies
+    # it. Conclusion: moving this pair off `expiry_warning` removes a
+    # live-but-narrow restart-race risk and does NOT reopen any
+    # EXISTING, intentional same-topic dedup — no other currently-active
+    # agent shares this topic with either of these two.
     {
         "slug": "expiry-day-mcx-morning-preview",
         "name": "MCX morning preview",
@@ -3660,7 +3694,7 @@ _EXPIRY_DAY_AWARENESS_AGENTS = [
         "schedule": "always",
         "cooldown_minutes": 1320,
         "tier": "high",
-        "topic": "expiry_warning",
+        "topic": "expiry_warning_mcx_morning",
         "status": "active",
         "actions": [],
         "conditions": {"op": "==", "scope": "funds.total",
@@ -3690,7 +3724,7 @@ _EXPIRY_DAY_AWARENESS_AGENTS = [
         "schedule": "always",
         "cooldown_minutes": 1320,
         "tier": "high",
-        "topic": "expiry_warning",
+        "topic": "expiry_warning_nse_morning",
         "status": "active",
         "actions": [],
         "conditions": {"op": "==", "scope": "funds.total",
@@ -4545,6 +4579,7 @@ def _ae_sync_existing_builtin(existing, agent_def: dict) -> None:
     _ae_sync_expiry_risk_alert_cooldown(existing, agent_def)
     _ae_sync_divergence_cooldown(existing, agent_def)
     _ae_sync_expiry_auto_close_cooldown(existing, agent_def)
+    _ae_sync_expiry_morning_preview_topic(existing, agent_def)
     # NOTE: `_ae_sync_expiry_awareness_cooldown()` (the 2026-11-22
     # 180->30 cooldown migration for the OLD combined `expiry-day-
     # preclose-alert`/`expiry-day-itm-auto-close` slugs) was removed
@@ -4644,6 +4679,28 @@ def _ae_sync_expiry_auto_close_cooldown(existing, agent_def: dict) -> None:
             and existing.cooldown_minutes == 30):
         existing.cooldown_minutes = agent_def.get(
             "cooldown_minutes", existing.cooldown_minutes)
+
+
+def _ae_sync_expiry_morning_preview_topic(existing, agent_def: dict) -> None:
+    """One-time topic migration for `expiry-day-{mcx,nse}-morning-preview`
+    — `topic` is never force-synced on an ordinary restart EXCEPT the
+    generic default-only path (`existing.topic == "general"`, see
+    `_ae_sync_existing_builtin`'s own comment), which does not apply
+    here since both rows carry the non-default stock value
+    `"expiry_warning"`. The R7 audit fix (2026-11-29) moving both off
+    that shared topic (see `_EXPIRY_DAY_AWARENESS_AGENTS`'s own comment,
+    just above the morning-preview pair, for the collision-risk
+    investigation this migration is paired with) was otherwise
+    structurally inert against an already-seeded row.
+
+    Value-gated to the exact stale value (`"expiry_warning"`), slug-
+    scoped to the two morning-preview agents only — same safety contract
+    as every other migration in this file — so an operator who already
+    customized either agent's topic is left alone."""
+    if (agent_def.get("slug") in ("expiry-day-mcx-morning-preview",
+                                   "expiry-day-nse-morning-preview")
+            and existing.topic == "expiry_warning"):
+        existing.topic = agent_def.get("topic", existing.topic)
 
 
 def _ae_sync_divergence_cooldown(existing, agent_def: dict) -> None:
