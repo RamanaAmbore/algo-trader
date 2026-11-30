@@ -412,7 +412,7 @@ class MarketLifecycle:
                     .order_by(MarketLifecycleEvent.fired_at.asc())
                 )
                 rows = result.all()
-            last_close, settled = _hydrate_lifecycle_from_rows(rows)
+            last_close, settled, open_pending = _hydrate_lifecycle_from_rows(rows)
 
             offset = timedelta(minutes=_settled_offset_minutes())
             for exch, ts in last_close.items():
@@ -427,11 +427,57 @@ class MarketLifecycle:
                 self._last_close_at[exch] = ts
             for exch, flag in settled.items():
                 self._settled_fired[exch] = flag
-            if last_close or settled:
+
+            # P1-A companion fix (2026-11-29 audit): an exchange whose last
+            # recorded transition in the lookback window was "open" with NO
+            # subsequent "close" row (process crashed mid-close-handler, or
+            # the close transition was simply never observed across the
+            # restart gap at all) must NOT be treated as "already closed,
+            # nothing to do" — that silently loses the whole close/
+            # close_settled episode (and the EOD snapshot write the default
+            # handlers trigger from it) for the rest of this process's
+            # lifetime, since `_last_close_at[exch]` is never set and the
+            # settled-window check requires it.
+            #
+            # Fix: seed `_open_state[exch] = True` so the VERY NEXT poll()
+            # tick runs through the EXISTING, already-tested transition-
+            # detection code path (the `elif (not is_open_now) and
+            # prev_open:` branch below) instead of the cold-start branch
+            # (`prev_open is None`), which seeds silently with no event.
+            # If the exchange is genuinely still open right now, this is a
+            # correct no-op (`is_open_now == prev_open == True`, matching
+            # today's existing cold-start outcome exactly). If it's
+            # genuinely closed, the real close transition fires exactly
+            # once — writing `_last_close_at = now_ist` (the recovery
+            # instant, not the lost original close time) and resetting
+            # `_settled_fired[exch] = False` via the SAME code the close
+            # branch already runs on every ordinary close — so the
+            # close_settled window proceeds on schedule from here, and no
+            # second, independent close-detection path is introduced.
+            #
+            # Naturally bounded, with no extra cutoff needed: (a) the 26h
+            # SQL lookback above already excludes anything older; (b) once
+            # the NEXT session's real open has already happened by the time
+            # this poll runs, `is_open_now` is already True too, so this
+            # seeds a correct no-op rather than a stale/duplicate fire —
+            # recovering that narrower gap is left to the existing 08:00
+            # IST catch-up job (`fix_daily_book_prev_close`), unchanged by
+            # this fix, matching SessionGuard's own established pattern of
+            # deferring very-late recovery to that job rather than widening
+            # a live-transition detector to cover it. This fix does NOT
+            # touch `_settled_fired`'s reset semantics at all (still reset
+            # ONLY by a genuine open/close transition — 2026-10-20's fix is
+            # unaffected), so it cannot reopen the close_settled double-fire
+            # incident.
+            for exch in open_pending:
+                self._open_state[exch] = True
+
+            if last_close or settled or open_pending:
                 logger.info(
                     "market_lifecycle: hydrated from audit — "
-                    "last_close_at=%s settled_fired=%s",
+                    "last_close_at=%s settled_fired=%s open_pending=%s",
                     {k: v.isoformat() for k, v in last_close.items()}, settled,
+                    sorted(open_pending),
                 )
         except Exception as e:
             logger.warning(
@@ -582,39 +628,60 @@ def _enumerate_exchanges(today=None) -> dict[str, dict]:
 
 def _hydrate_lifecycle_from_rows(
     rows: "list[tuple[str, str, datetime]]",
-) -> "tuple[dict[str, datetime], dict[str, bool]]":
+) -> "tuple[dict[str, datetime], dict[str, bool], set[str]]":
     """Pure helper — replay ``(exchange, event_type, fired_at)`` rows in
     ASCENDING ``fired_at`` order and reconstruct ``(last_close_at,
-    settled_fired)`` dicts. Split out from ``_hydrate_from_audit`` (the
-    DB-querying wrapper) so this can be unit-tested with plain tuples —
-    no DB session needed, mirroring ``agent_engine.py``'s
+    settled_fired, open_pending)``. Split out from ``_hydrate_from_audit``
+    (the DB-querying wrapper) so this can be unit-tested with plain
+    tuples — no DB session needed, mirroring ``agent_engine.py``'s
     ``_hydrate_latch_from_rows`` convention.
 
     Replay semantics per exchange:
-      - ``"open"``          — clears both (a fresh cycle begins; the
-                               close episode before it is over).
+      - ``"open"``          — clears ``last_close_at``/``settled_fired``
+                               (a fresh cycle begins; the close episode
+                               before it is over) and marks the exchange
+                               ``open_pending`` (its last-known transition
+                               in this window is "open", with no close
+                               seen yet).
       - ``"close"``         — sets ``last_close_at``, clears
-                               ``settled_fired`` (a new close episode).
+                               ``settled_fired`` (a new close episode),
+                               and clears ``open_pending`` (a close WAS
+                               recorded for this open).
       - ``"close_settled"`` — sets ``settled_fired = True`` for the
-                               CURRENT close episode.
+                               CURRENT close episode and clears
+                               ``open_pending`` defensively (implies a
+                               close already happened).
+
+    ``open_pending`` (P1-A companion fix, 2026-11-29 audit) — the set of
+    exchanges whose LAST recorded event in the window is "open" with no
+    subsequent "close"/"close_settled". The caller uses this to seed
+    in-memory state so the real close transition — missed across a
+    restart where the process crashed mid-close-handler, or never
+    observed the transition at all — fires for real on the next poll,
+    instead of being silently swallowed by the cold-start seeding path.
+    See `_hydrate_from_audit`'s own comment for the full rationale.
 
     Rows must already be filtered to a bounded lookback window by the
     caller (no date/time logic here — purely the state-machine replay).
     """
     last_close: dict[str, datetime] = {}
     settled: dict[str, bool] = {}
+    open_pending: set[str] = set()
     for exch, event_type, fired_at in rows:
         if not exch or fired_at is None:
             continue
         if event_type == "open":
             last_close.pop(exch, None)
             settled[exch] = False
+            open_pending.add(exch)
         elif event_type == "close":
             last_close[exch] = fired_at
             settled[exch] = False
+            open_pending.discard(exch)
         elif event_type == "close_settled":
             settled[exch] = True
-    return last_close, settled
+            open_pending.discard(exch)
+    return last_close, settled, open_pending
 
 
 def _exchange_is_open(segment: dict, now_ist: datetime) -> bool:

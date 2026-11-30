@@ -606,11 +606,13 @@ def test_hydrate_lifecycle_from_rows_replay():
         ("mcx", "close", t0),
         ("nse", "open", t2),
     ]
-    last_close, settled = _hydrate_lifecycle_from_rows(rows)
+    last_close, settled, open_pending = _hydrate_lifecycle_from_rows(rows)
     assert "nse" not in last_close, "a later open must clear the superseded close cycle"
     assert settled.get("nse") is False
     assert last_close["mcx"] == t0
     assert settled.get("mcx") is False
+    assert "nse" in open_pending, "nse's last event in the window is its own open"
+    assert "mcx" not in open_pending, "mcx has a recorded close — not open_pending"
 
 
 def test_hydrate_lifecycle_from_rows_skips_malformed():
@@ -619,8 +621,106 @@ def test_hydrate_lifecycle_from_rows_skips_malformed():
 
     t0 = datetime(2026, 6, 28, 15, 30, tzinfo=timezone.utc)
     rows = [("", "close", t0), ("nse", "close", None), ("mcx", "close", t0)]
-    last_close, settled = _hydrate_lifecycle_from_rows(rows)
+    last_close, settled, open_pending = _hydrate_lifecycle_from_rows(rows)
     assert last_close == {"mcx": t0}
+    assert open_pending == set()
+
+
+# ---------------------------------------------------------------------------
+# P1-A companion fix (2026-11-29 audit) — "open seen, no close, now past
+# close" must hydrate as UNFIRED (fires once recovered on the next real
+# poll), never as "already closed, nothing to do".
+# ---------------------------------------------------------------------------
+
+def test_hydrate_lifecycle_from_rows_open_with_no_close_is_open_pending():
+    """The exact P1-A scenario: an "open" row with NO subsequent "close"
+    anywhere in the lookback window (process crashed mid-close-handler,
+    or the transition was simply never observed across the restart) must
+    be reported as open_pending — not silently dropped."""
+    from backend.api.algo.market_lifecycle import _hydrate_lifecycle_from_rows
+
+    t0 = datetime(2026, 6, 28, 9, 15, tzinfo=timezone.utc)
+    rows = [("mcx", "open", t0)]
+    last_close, settled, open_pending = _hydrate_lifecycle_from_rows(rows)
+    assert "mcx" not in last_close
+    assert open_pending == {"mcx"}
+
+
+@pytest.mark.asyncio
+async def test_hydrate_from_audit_open_pending_fires_real_close_on_next_poll(
+    lifecycle, stub_segments, stub_holidays, freeze_audit, freeze_now,
+):
+    """THE P1-A regression, end to end. The audit trail shows MCX opened
+    this morning with no recorded close row at all (crash scenario), and
+    "now" (the restart instant) is well past MCX's real close time —
+    i.e. the exchange is genuinely closed right now. Pre-fix, hydration
+    only ever populated `last_close`/`settled` from rows that recorded a
+    "close" — an open-with-no-close exchange was silently invisible to
+    hydration, `_open_state["mcx"]` stayed a cold `None`, and the FIRST
+    poll's cold-start branch (`prev_open is None`) would seed
+    `_open_state["mcx"] = False` with NO `mcx:close` event firing at all
+    — permanently losing that close/close_settled episode (and the EOD
+    snapshot write the default handlers trigger from it) for the rest of
+    the process's lifetime.
+
+    Post-fix: hydration seeds `_open_state["mcx"] = True` from the
+    confirmed morning open, so this SAME poll's real transition-detection
+    code (`elif (not is_open_now) and prev_open:`) fires `mcx:close` for
+    real — exactly as if the process had been running continuously."""
+    from backend.api.algo import market_lifecycle as ml_mod
+
+    freeze_now["now"] = freeze_now["now"].replace(hour=23, minute=50)  # MCX closed by now
+    open_ts = freeze_now["now"].replace(hour=9, minute=0)  # this morning's open, no close recorded
+    rows = [("mcx", "open", open_ts)]
+
+    close_called = []
+    async def cb(e, t): close_called.append((e, t))
+    lifecycle.register("mcx:close", cb)
+
+    with patch("backend.api.database.async_session", _FakeHydrateSession(rows)):
+        ml_mod._test_state_fn = lambda exch, now: False  # everything closed right now
+        await lifecycle.poll()  # cold-start poll — triggers hydration + the real transition
+
+    assert ("mcx", "close") in close_called, (
+        "the missed close transition must fire for real on the hydrating "
+        "poll, not be silently swallowed by the cold-start seeding path"
+    )
+    state = lifecycle.get_state()
+    assert state["last_close_at"]["mcx"] is not None, (
+        "the real close branch must set last_close_at to the recovery "
+        "instant so close_settled still proceeds on schedule from here"
+    )
+    assert state["settled_fired"]["mcx"] is False, (
+        "a fresh close episode must not be pre-marked settled"
+    )
+
+
+@pytest.mark.asyncio
+async def test_hydrate_from_audit_open_pending_still_open_is_a_correct_noop(
+    lifecycle, stub_segments, stub_holidays, freeze_audit, freeze_now,
+):
+    """Negative control: when the exchange genuinely IS still open right
+    now (a totally ordinary restart mid-session with no close yet today),
+    seeding `_open_state=True` from the open_pending set must be a
+    correct no-op — no spurious close transition, matching the existing
+    cold-start outcome exactly."""
+    from backend.api.algo import market_lifecycle as ml_mod
+
+    freeze_now["now"] = freeze_now["now"].replace(hour=11, minute=0)  # mid-session
+    open_ts = freeze_now["now"].replace(hour=9, minute=0)
+    rows = [("mcx", "open", open_ts)]
+
+    close_called = []
+    async def cb(e, t): close_called.append((e, t))
+    lifecycle.register("mcx:close", cb)
+
+    with patch("backend.api.database.async_session", _FakeHydrateSession(rows)):
+        ml_mod._test_state_fn = lambda exch, now: True  # still open
+        await lifecycle.poll()
+
+    assert close_called == [], "still genuinely open — must not fire a spurious close"
+    state = lifecycle.get_state()
+    assert state["open"]["mcx"] is True
 
 
 @pytest.mark.asyncio
