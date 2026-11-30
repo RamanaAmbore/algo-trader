@@ -389,6 +389,48 @@
     } catch (_) { /* grid destroyed mid-transition */ }
   }
 
+  // Holdings Breakdown height cap (2026-11-29) — operator: "reduce the
+  // height of the holdings breakdown ... you have to scroll the page so
+  // much to view historical performance". Up to this many rows the grid
+  // keeps the page's shared `autoHeight` convention (grows with its
+  // content, no dead space for a narrow per-account filter); beyond it,
+  // a capped, internally-scrolling layout keeps a large holdings book
+  // from pushing Historical Performance far below the fold.
+  const _HOLDINGS_BREAKDOWN_CAP_ROWS = 8;
+
+  /** Switches holdingsAllGrid between the page's default `autoHeight`
+   *  (<= _HOLDINGS_BREAKDOWN_CAP_ROWS rows — identical to every other
+   *  Breakdown/Summary grid here) and a capped `normal` layout with an
+   *  explicit inline height once the row count exceeds that. Toggling at
+   *  RUNTIME (never fixed at grid creation) means a small fixture/filtered
+   *  view never engages the capped layout — only a genuinely large
+   *  holdings book does.
+   *
+   *  `domLayout: 'normal'` + an explicit height (not `autoHeight` + a
+   *  wrapper `max-height`) — see dashboard's dash-wl-grid comment
+   *  (`.dash-wl-grid`) for why that combination mis-measures ag-Grid
+   *  (renders an invisible header). The height itself is derived from
+   *  the SAME `--ag-row-height`/`--ag-header-height` vars `makeGrid()`
+   *  already writes inline per theme/breakpoint — never a hardcoded rem
+   *  guess that could drift from this grid's real per-breakpoint row
+   *  height. `_HOLDINGS_BREAKDOWN_CAP_ROWS` scrollable body rows + 1 for
+   *  the pinned TOTAL row (always fully visible, outside the scroll
+   *  area) + a 2px border allowance.
+   *  @param {number} rowCount */
+  function _capHoldingsBreakdownHeight(rowCount) {
+    if (!holdingsAllGrid || !holdingsAllEl) return;
+    try {
+      const capped = rowCount > _HOLDINGS_BREAKDOWN_CAP_ROWS;
+      const nextLayout = capped ? 'normal' : 'autoHeight';
+      if (holdingsAllGrid.getGridOption('domLayout') !== nextLayout) {
+        holdingsAllGrid.setGridOption('domLayout', nextLayout);
+      }
+      holdingsAllEl.style.height = capped
+        ? `calc(var(--ag-header-height) + var(--ag-row-height) * ${_HOLDINGS_BREAKDOWN_CAP_ROWS + 1} + 2px)`
+        : '';
+    } catch (_) { /* grid destroyed mid-transition */ }
+  }
+
   // NAV and Funds card — NAV (per-account wealth) is the default tab;
   // Funds flips to the existing per-account margin/cash grid.
   let fundsNavTab = $state(/** @type {'nav' | 'funds'} */ ('nav'));
@@ -1287,6 +1329,7 @@
     _applyPinnedTotal(holdingsAllGrid, _lastHoldingsTotal);
     // refreshCells so pnlClsFlash callbacks pick up the new flash state.
     _refreshFlashCells(holdingsAllGrid);
+    _capHoldingsBreakdownHeight(hRows.length);
     _enrichPositionRows(pRows);
     updateGrid(positionsAllGrid, pRows);
     _lastPositionsTotal = pTotals ? [pTotals] : [];
@@ -1434,7 +1477,13 @@
       // Pinned TOTAL row bypass fix — re-apply on every filter change
       // (quick filter via the header symbol search, or a column/floating
       // filter), not just on the next data poll.
-      onFilterChanged: () => _applyPinnedTotal(holdingsAllGrid, _lastHoldingsTotal),
+      onFilterChanged: () => {
+        _applyPinnedTotal(holdingsAllGrid, _lastHoldingsTotal);
+        // A quick/column filter can narrow the displayed row count below
+        // (or back above) the cap independently of the next data poll —
+        // re-derive the layout from what's actually displayed right now.
+        _capHoldingsBreakdownHeight(holdingsAllGrid.getDisplayedRowCount());
+      },
     });
     positionsSummaryGrid = makeGrid(positionsSummaryEl, positionsSummaryCols, [], null, {
       onFilterChanged: () => _applyPinnedTotal(positionsSummaryGrid, _lastPositionsSummaryTotal),
@@ -2131,7 +2180,7 @@
     showControls={showGridControls}
     onDownload={() => holdingsAllGrid?.exportDataAsCsv({ fileName: 'holdings.csv' })}
   />
-  <div bind:this={holdingsAllEl} class="ag-theme-quartz {theme} w-full"></div>
+  <div bind:this={holdingsAllEl} class="ag-theme-quartz {theme} w-full" data-testid="holdings-breakdown-grid"></div>
 </section>
 
 <!-- Historical Performance — flat Account×Month realized-P&L table

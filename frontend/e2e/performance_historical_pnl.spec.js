@@ -209,6 +209,39 @@ function referenceBreakdownGrid(page) {
   return page.locator('[data-testid="positions-breakdown-grid"]');
 }
 
+/** The Holdings tab's own "Breakdown" card — holdingsAllEl, the grid this
+ *  file's height-cap fix (2026-11-29) targets. */
+function holdingsBreakdownGrid(page) {
+  return page.locator('[data-testid="holdings-breakdown-grid"]');
+}
+
+/** Switches the public page from its default Positions tab to Holdings
+ *  (`.tabs-row`'s 2nd role="tab" button — same convention as
+ *  public-performance-tabs.spec.js). */
+async function switchToHoldingsTab(page) {
+  await page.locator('.tabs-row').locator('button[role="tab"]').nth(1).click();
+}
+
+/** A deterministic N-row holdings fixture — unique tradingsymbol per row
+ *  (getRowId keys on `${tradingsymbol}|${account}`) so ag-Grid renders N
+ *  distinct rows, not N updates to one row. */
+function makeHoldingsFixture(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    tradingsymbol: `STOCK${String(i + 1).padStart(2, '0')}`,
+    account: 'Z1####',
+    quantity: 10,
+    average_price: 100,
+    close_price: 99,
+    last_price: 101,
+    day_change_val: 20,
+    day_change_percentage: 2.02,
+    pnl: 10,
+    pnl_percentage: 1.0,
+    inv_val: 1000,
+    cur_val: 1010,
+  }));
+}
+
 /** One specific cell, by its logical row id (`${account}|${month}`, or
  *  'TOTAL|' for the pinned Totals row) and its column id. The grid has
  *  NO pinned columns in the new flat design, so (unlike the old pivot)
@@ -896,13 +929,12 @@ test.describe('PerformancePage — public-page Account/Symbol column-width consi
 
     const tabsRow = page.locator('.tabs-row');
     await tabsRow.locator('button[role="tab"]').nth(1).click();
-    // Holdings Breakdown carries no data-testid — it's the 4th <section>
-    // in document order (Positions Summary, Holdings Summary, Positions
-    // Breakdown, Holdings Breakdown; see public-performance-tabs.spec.js
-    // for the same section-index convention). Scoping to it, rather than
-    // a bare page-wide selector, avoids a strict-mode multi-match against
-    // the still-mounted (hidden, not removed) Positions Breakdown header.
-    const holdSym = page.locator('section').nth(3).locator('.ag-header-cell[col-id="tradingsymbol"]');
+    // Holdings Breakdown now carries `data-testid="holdings-breakdown-grid"`
+    // (added 2026-11-29 alongside the height-cap fix — see
+    // holdingsBreakdownGrid() / the describe block further down) — scoped
+    // the same way Positions Breakdown's own testid avoids a strict-mode
+    // multi-match against the still-mounted (hidden, not removed) sibling.
+    const holdSym = holdingsBreakdownGrid(page).locator('.ag-header-cell[col-id="tradingsymbol"]');
     await expect(holdSym).toBeVisible({ timeout: 10_000 });
     expect((await holdSym.boundingBox()).width).toBe(186);
   });
@@ -919,5 +951,287 @@ test.describe('PerformancePage — public-page Account/Symbol column-width consi
     // viewport — only asserting it's NOT pinned-fixed at 65, not a
     // specific pixel value (that number depends on viewport width).
     expect(posBox.width).toBeGreaterThan(65);
+  });
+});
+
+// ── Holdings Breakdown height cap (2026-11-29) ───────────────────────────
+//
+// Operator, verbatim: "reduce the height of the holdings breakdown in
+// performance page and add vertical scroll bars to it. You have to
+// scroll the page so much to view historical performance grid."
+//
+// holdingsAllGrid previously used the page's shared `domLayout: 'autoHeight'`
+// unconditionally (same as every other grid here), so a large holdings
+// book grew the grid — and the page — by one row's worth of height per
+// holding, pushing the standalone Historical Performance card far below
+// the fold. `_capHoldingsBreakdownHeight()` (PerformancePage.svelte) now
+// toggles the grid to a capped `domLayout: 'normal'` + an explicit inline
+// height once the row count exceeds `_HOLDINGS_BREAKDOWN_CAP_ROWS` (8),
+// so ag-Grid's own `.ag-body-viewport` scrolls internally instead — at or
+// below that threshold the grid is untouched (stays `autoHeight`, no dead
+// space for a small or per-account-filtered book). The pinned TOTAL row
+// (`.ag-floating-bottom`) is unaffected either way — it is never part of
+// the scrollable body.
+//
+// Five quality dimensions:
+//  1. SSOT   — the capped height is read back from the SAME
+//              `--ag-row-height`/`--ag-header-height` CSS vars
+//              `makeGrid()` writes inline, never a hardcoded pixel/rem
+//              literal that could silently drift from the real
+//              per-breakpoint row height.
+//  2. Perf   — fully mocked (`mockEverything` + a holdings-specific
+//              override); no live-backend round trips.
+//  3. Stale  — the pre-fix "unbounded autoHeight" shape is asserted ABSENT
+//              above threshold (`.ag-layout-normal`, not
+//              `.ag-layout-auto-height`).
+//  4. Reuse  — exercises the real CardHeader/tab-switch/ag-Grid plumbing;
+//              no bespoke scroll container is introduced.
+//  5. UX     — the pinned TOTAL row stays reachable with zero scrolling,
+//              a later row becomes reachable by scrolling the GRID (not
+//              the page), and a small/filtered holdings book keeps the
+//              page's existing no-dead-space autoHeight behaviour.
+test.describe('PerformancePage — Holdings Breakdown height cap', () => {
+
+  test.beforeEach(async ({ page }) => {
+    await mockEverything(page);
+    await loginAsAdmin(page);
+  });
+
+  /** Registers a holdings-specific override AFTER mockEverything() so it
+   *  wins (Playwright tries the most-recently-registered handler first). */
+  async function mockHoldings(page, rows) {
+    await page.route('**/api/holdings**', (route) => {
+      route.fulfill({
+        status: 200, contentType: 'application/json',
+        body: JSON.stringify({ rows, summary: [] }),
+      });
+    });
+  }
+
+  test('5 rows (at/below the 8-row cap): stays autoHeight, no internal scroll, no dead space', async ({ page }) => {
+    await mockHoldings(page, makeHoldingsFixture(5));
+    await navigateToPerformanceViaShortcut(page);
+    await expect(referenceBreakdownGrid(page)).toBeVisible({ timeout: 10_000 });
+    await switchToHoldingsTab(page);
+
+    const grid = holdingsBreakdownGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+    // 5 real rows + the pinned TOTAL row — confirms the fixture actually
+    // landed before asserting anything about layout mode.
+    await expect(grid.locator('.ag-center-cols-container .ag-row')).toHaveCount(5, { timeout: 10_000 });
+
+    await expect(grid.locator('.ag-root-wrapper')).toHaveClass(/ag-layout-auto-height/);
+    await expect(grid.locator('.ag-root-wrapper')).not.toHaveClass(/ag-layout-normal/);
+
+    // No internal scroll — autoHeight sizes the body viewport to its
+    // content, so scrollHeight and clientHeight agree (within rounding).
+    const [sh, ch] = await grid.locator('.ag-body-viewport').evaluate(
+      (el) => [el.scrollHeight, el.clientHeight]);
+    expect(sh - ch).toBeLessThanOrEqual(2);
+  });
+
+  test('15 rows (above the 8-row cap): switches to a capped, internally-scrolling layout', async ({ page }) => {
+    await mockHoldings(page, makeHoldingsFixture(15));
+    await navigateToPerformanceViaShortcut(page);
+    await expect(referenceBreakdownGrid(page)).toBeVisible({ timeout: 10_000 });
+    await switchToHoldingsTab(page);
+
+    const grid = holdingsBreakdownGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+
+    await expect(grid.locator('.ag-root-wrapper')).toHaveClass(/ag-layout-normal/);
+    await expect(grid.locator('.ag-root-wrapper')).not.toHaveClass(/ag-layout-auto-height/);
+
+    // Height matches header + 9 rows (8 scrollable + 1 pinned TOTAL) + 2px
+    // border allowance, read back from the SAME inline CSS vars makeGrid()
+    // writes — never a hardcoded pixel/rem guess (this spec runs across
+    // 3 viewport projects with 2 different row heights).
+    const metrics = await grid.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        rowH: parseFloat(cs.getPropertyValue('--ag-row-height')),
+        headerH: parseFloat(cs.getPropertyValue('--ag-header-height')),
+        height: el.getBoundingClientRect().height,
+      };
+    });
+    const expectedHeight = metrics.headerH + metrics.rowH * 9 + 2;
+    expect(Math.abs(metrics.height - expectedHeight)).toBeLessThanOrEqual(2);
+
+    // Internal scroll IS present now — the body viewport has more
+    // scrollHeight than it can show in its clientHeight.
+    const [sh, ch] = await grid.locator('.ag-body-viewport').evaluate(
+      (el) => [el.scrollHeight, el.clientHeight]);
+    expect(sh).toBeGreaterThan(ch);
+  });
+
+  test('capped height does not grow with row count — 15 rows and 30 rows render the same height', async ({ page }) => {
+    await mockHoldings(page, makeHoldingsFixture(15));
+    await navigateToPerformanceViaShortcut(page);
+    await expect(referenceBreakdownGrid(page)).toBeVisible({ timeout: 10_000 });
+    await switchToHoldingsTab(page);
+    const grid15 = holdingsBreakdownGrid(page);
+    await expect(grid15).toBeVisible({ timeout: 10_000 });
+    const h15 = (await grid15.boundingBox()).height;
+
+    await mockHoldings(page, makeHoldingsFixture(30));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    // activeTab is URL-driven (`?tab=holdings`, set by the earlier click),
+    // so the reload may already land back on Holdings — wait for ANY
+    // grid to be ready rather than assuming Positions is still active.
+    await expect(page.locator('.ag-theme-quartz').first()).toBeAttached({ timeout: 10_000 });
+    await switchToHoldingsTab(page);
+    const grid30 = holdingsBreakdownGrid(page);
+    await expect(grid30).toBeVisible({ timeout: 10_000 });
+    await expect(grid30.locator('.ag-root-wrapper')).toHaveClass(/ag-layout-normal/);
+    const h30 = (await grid30.boundingBox()).height;
+
+    // This is the operator's actual complaint, proven directly: tripling
+    // the holdings row count (15 -> 30) must NOT triple the grid's (and
+    // so the page's) height — it stays capped at the same value.
+    expect(Math.abs(h30 - h15)).toBeLessThanOrEqual(2);
+  });
+
+  test('grid built while the Holdings tab is hidden still renders real rows once shown (ResizeObserver recovery)', async ({ page }) => {
+    // Positions is the default tab — holdingsAllEl is `display:none`
+    // (class:hidden) while applyAccountFilter()/_capHoldingsBreakdownHeight()
+    // runs against it during the initial load. This is the scenario a
+    // domLayout:'normal' + a fixed-but-currently-collapsed container
+    // could plausibly mis-measure.
+    await mockHoldings(page, makeHoldingsFixture(15));
+    await navigateToPerformanceViaShortcut(page);
+    await expect(referenceBreakdownGrid(page)).toBeVisible({ timeout: 10_000 });
+    // Confirm we're still on the default Positions tab before switching.
+    await expect(page.locator('section').nth(3)).toHaveClass(/hidden/);
+
+    await switchToHoldingsTab(page);
+    const grid = holdingsBreakdownGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+    // Row virtualization (domLayout: 'normal') only guarantees visible +
+    // buffered rows in the DOM, never necessarily all 15 — assert real
+    // rows are actually painted, not an exact count.
+    await expect(grid.locator('.ag-center-cols-container .ag-row').first()).toBeVisible({ timeout: 10_000 });
+    const rowCount = await grid.locator('.ag-center-cols-container .ag-row').count();
+    expect(rowCount).toBeGreaterThan(0);
+    // Not just attached — actually painted with a non-zero box.
+    const box = await grid.boundingBox();
+    expect(box.height).toBeGreaterThan(50);
+  });
+
+  test('pinned TOTAL row stays visible with zero scrolling; a later row is reachable by scrolling the GRID', async ({ page }) => {
+    await mockHoldings(page, makeHoldingsFixture(15));
+    await navigateToPerformanceViaShortcut(page);
+    await expect(referenceBreakdownGrid(page)).toBeVisible({ timeout: 10_000 });
+    await switchToHoldingsTab(page);
+
+    const grid = holdingsBreakdownGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+    // `toBeVisible` doesn't require the element be within the browser's
+    // visible window — on a short viewport (mobile-landscape, 360px
+    // tall) the grid can be genuinely below the fold at this point. Bring
+    // it fully into the PAGE's own viewport first so every box measured
+    // below is comparable in the same coordinate space.
+    await grid.scrollIntoViewIfNeeded();
+
+    // TOTAL row — pinned, outside the scrollable body, must already be
+    // fully inside the grid's own (capped) box with no scroll needed.
+    // ag-Grid renders one row-DOM-fragment per column section (pinned-
+    // left Symbol column + the center columns both get their own
+    // `.ag-row` with the same row-id) — `.first()` picks one; they share
+    // the same Y position/height, so either is representative here.
+    const totalRow = grid.locator('.ag-floating-bottom .ag-row').first();
+    await expect(totalRow).toBeVisible({ timeout: 10_000 });
+    const gridBox = await grid.boundingBox();
+    const totalBox = await totalRow.boundingBox();
+    expect(totalBox.y + totalBox.height).toBeLessThanOrEqual(gridBox.y + gridBox.height + 1);
+
+    // STOCK15 is the last of 15 rows. Row virtualization means it may
+    // still be attached to the DOM (ag-Grid buffers rows beyond the
+    // visible window), so the real signal isn't attached-vs-not — it's
+    // GEOMETRY: its own box must sit below the scrollable viewport's
+    // visible band before scrolling (clipped by `.ag-body-viewport`'s
+    // own overflow, which IntersectionObserver-based matchers like
+    // `toBeInViewport` don't account for against a NESTED scroll
+    // ancestor — a direct bounding-box comparison against the
+    // viewport's own box is the robust check here).
+    const viewport = grid.locator('.ag-body-viewport');
+    const vpBox = await viewport.boundingBox();
+    // Same pinned-left/center row-DOM-fragment split as the TOTAL row
+    // above — `.first()` for the same reason.
+    const lastRow = grid.locator('[row-id="STOCK15|Z1####"]').first();
+    const lastRowBoxBefore = await lastRow.boundingBox();
+    expect(lastRowBoxBefore).not.toBeNull();
+    expect(lastRowBoxBefore.y).toBeGreaterThanOrEqual(vpBox.y + vpBox.height - 2);
+
+    await page.mouse.move(vpBox.x + vpBox.width / 2, vpBox.y + vpBox.height / 2);
+    // Wheel repeatedly — one large delta can outrun ag-Grid's virtual
+    // scroll recalculation inside a single animation frame.
+    for (let i = 0; i < 6; i++) {
+      await page.mouse.wheel(0, 200);
+      await page.waitForTimeout(50);
+    }
+
+    await expect(lastRow).toBeVisible({ timeout: 10_000 });
+    const lastRowBoxAfter = await lastRow.boundingBox();
+    // Re-measure both boxes AFTER scrolling (not reuse the pre-scroll
+    // `vpBox`/`gridBox`) — on a very short viewport (mobile-landscape,
+    // 800x360) ag-Grid's own scroll can bottom out and chain into a
+    // page-level scroll too, moving the grid's on-screen position; the
+    // "is it inside the viewport's visible band" check must compare
+    // against where things are NOW, not where they started.
+    const vpBoxAfter = await viewport.boundingBox();
+    const gridBoxAfter = await grid.boundingBox();
+    // Now genuinely inside the viewport's own visible band — proof the
+    // grid's internal scroll, not the page, revealed it.
+    expect(lastRowBoxAfter.y).toBeGreaterThanOrEqual(vpBoxAfter.y - 2);
+    expect(lastRowBoxAfter.y).toBeLessThan(vpBoxAfter.y + vpBoxAfter.height);
+
+    // TOTAL row is still fully inside the grid's own box after scrolling
+    // — it never scrolled away with the body.
+    const totalBoxAfter = await totalRow.boundingBox();
+    expect(totalBoxAfter.y + totalBoxAfter.height).toBeLessThanOrEqual(gridBoxAfter.y + gridBoxAfter.height + 1);
+  });
+
+  test('Historical Performance sits directly below the capped Holdings Breakdown, not pushed down by its row count', async ({ page }) => {
+    await mockHoldings(page, makeHoldingsFixture(15));
+    await navigateToPerformanceViaShortcut(page);
+    await expect(referenceBreakdownGrid(page)).toBeVisible({ timeout: 10_000 });
+    await switchToHoldingsTab(page);
+
+    const grid = holdingsBreakdownGrid(page);
+    await expect(grid).toBeVisible({ timeout: 10_000 });
+    const gridBox = await grid.boundingBox();
+
+    const histSection = page.locator('.perf-hist-pnl');
+    await expect(histSection).toBeVisible({ timeout: 10_000 });
+    const histBox = await histSection.boundingBox();
+
+    // Historical Performance starts a normal card-gap below the capped
+    // grid's bottom edge — never 15 rows' worth further down. A loose
+    // (but real) bound: well under half a row height times the row
+    // count would have to be true for the OLD unbounded behaviour.
+    expect(histBox.y - (gridBox.y + gridBox.height)).toBeLessThan(120);
+  });
+});
+
+test.describe('PerformancePage — Holdings Breakdown height cap (static SSOT guard)', () => {
+  const src = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/PerformancePage.svelte'), 'utf-8');
+
+  test('threshold constant exists and both call sites re-derive the layout from live row counts', () => {
+    expect(src).toMatch(/const _HOLDINGS_BREAKDOWN_CAP_ROWS = 8;/);
+    // applyAccountFilter()'s call site — the full filtered row count.
+    expect(src).toMatch(/_capHoldingsBreakdownHeight\(hRows\.length\);/);
+    // onFilterChanged's call site — the currently DISPLAYED count (a
+    // quick/column filter can narrow below, or restore above, the cap
+    // independently of the next data poll).
+    expect(src).toMatch(/_capHoldingsBreakdownHeight\(holdingsAllGrid\.getDisplayedRowCount\(\)\);/);
+  });
+
+  test('height is derived from the inline --ag-row-height/--ag-header-height vars, never a hardcoded px/rem literal', () => {
+    expect(src).toMatch(/calc\(var\(--ag-header-height\) \+ var\(--ag-row-height\) \* \$\{_HOLDINGS_BREAKDOWN_CAP_ROWS \+ 1\} \+ 2px\)/);
+  });
+
+  test('Positions Breakdown is untouched by this fix — still the page-default autoHeight, no cap logic referencing it', () => {
+    expect(src).not.toMatch(/_capPositionsBreakdownHeight/);
+    expect(src).not.toMatch(/positionsAllGrid\.setGridOption\('domLayout'/);
   });
 });

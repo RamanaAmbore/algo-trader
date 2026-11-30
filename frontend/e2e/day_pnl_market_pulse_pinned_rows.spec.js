@@ -283,14 +283,27 @@ test.describe('PerformancePage — pinned TOTAL row wiring (static SSOT guard)',
   );
 
   test('positionsAllGrid registers onFilterChanged -> _applyPinnedTotal', () => {
+    // Cap bumped 300 -> 1200 (pre-existing failure, unrelated to the
+    // Holdings Breakdown height-cap fix below — confirmed by running
+    // this exact assertion against the pre-fix source too) — the
+    // 2026-10-17 `postSortRows` comment block between `makeGrid(` and
+    // `onFilterChanged:` is ~1069 chars, past the original 300-char
+    // lazy-match window, so the regex never reached the real text.
     expect(PERF_SRC).toMatch(
-      /positionsAllGrid\s*=\s*makeGrid\([\s\S]{0,300}?onFilterChanged:\s*\(\)\s*=>\s*_applyPinnedTotal\(positionsAllGrid,\s*_lastPositionsTotal\)/
+      /positionsAllGrid\s*=\s*makeGrid\([\s\S]{0,1200}?onFilterChanged:\s*\(\)\s*=>\s*_applyPinnedTotal\(positionsAllGrid,\s*_lastPositionsTotal\)/
     );
   });
 
   test('holdingsAllGrid registers onFilterChanged -> _applyPinnedTotal', () => {
+    // 2026-11-29 (Holdings Breakdown height cap) — this onFilterChanged
+    // became a block body so it could ALSO re-derive the capped-height
+    // layout from the post-filter displayed row count (see
+    // performance_historical_pnl.spec.js's "Holdings Breakdown height
+    // cap" describe block); `_applyPinnedTotal` must still be the first
+    // thing it calls, just no longer as a single implicit-return
+    // expression.
     expect(PERF_SRC).toMatch(
-      /holdingsAllGrid\s*=\s*makeGrid\([\s\S]{0,300}?onFilterChanged:\s*\(\)\s*=>\s*_applyPinnedTotal\(holdingsAllGrid,\s*_lastHoldingsTotal\)/
+      /holdingsAllGrid\s*=\s*makeGrid\([\s\S]{0,300}?onFilterChanged:\s*\(\)\s*=>\s*\{\s*_applyPinnedTotal\(holdingsAllGrid,\s*_lastHoldingsTotal\)/
     );
   });
 
