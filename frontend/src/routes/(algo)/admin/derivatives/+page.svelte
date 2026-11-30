@@ -4650,7 +4650,11 @@
   // a backend redeploy, slow first response on a cold connection,
   // etc.) — only escalates after 2+ failures in a row so the user
   // sees the chart appear cleanly when the next poll succeeds.
-  let _stratFails = 0;
+  // $state (P2-A fix, 2026-11-29 audit follow-up): a plain `let` here
+  // left `_payoffStaleReason`'s `_stratFails > 0` (LAST-KNOWN-GOOD)
+  // branch non-reactive — it would compute once at declaration and
+  // never recompute when a refetch later failed or recovered.
+  let _stratFails = $state(0);
   // Generation counter — incremented at the start of every fetch so
   // a stale (slower) response that resolves after a newer request
   // has already started can detect itself as stale and discard its

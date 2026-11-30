@@ -211,5 +211,13 @@ test.describe('Payoff chart — strategy-wipe-while-cached (P1, 2026-11-29)', ()
       `never the stale cached curve's own flat value (₹${STALE_CURVE_VALUE}) or that stale ` +
       `curve mis-evaluated against the new live spot`
     ).toBe(FROZEN_VALUE);
+
+    // P2-A tie-in (2026-11-29 audit follow-up): the degraded-data badge
+    // (`_payoffStaleReason`, +page.svelte) must read FROZEN in this
+    // exact transition — ties the badge to the real P1 live-to-frozen
+    // transition this spec drives, not just to a synthetic fixture.
+    const staleBadge = page.locator('.payoff-stale-badge');
+    await expect(staleBadge).toBeVisible({ timeout: 10_000 });
+    await expect(staleBadge).toHaveText('FROZEN');
   });
 });
