@@ -382,6 +382,21 @@ async def release_held_order(order_id: int, actor: str) -> dict:
             logger.error(f"[RELEASE] check failed for order {order_id}: {e}")
             return {"ok": False, "reason": f"broker check failed: {e}", "status": "HELD"}
 
+        # 2026-11-29 fix (audit finding R4): mark chase-active BEFORE
+        # committing status="OPEN" — the exact same race
+        # `release_repeated_rejection_hold` already guards against (see
+        # that function's own comment, a few lines below in this file):
+        # without this, the row sits OPEN with its old (already-cleared)
+        # broker_order_id, visible to the ~3s `/chases/active` reconcile
+        # sweep, for the window between THIS commit and `_chase_released`'s
+        # own `chase_order()` call actually starting (which is what
+        # normally marks it active). If that sweep runs in the gap it can
+        # flip the row back to a final REJECTED, and the resumed chase's
+        # own `_sync_algo_order_id` then aborts with a false CRITICAL this
+        # mechanism exists to prevent.
+        from backend.api.algo.chase import _ch_mark_chase_active
+        _ch_mark_chase_active(row.id)
+
         row.status = "OPEN"
         # Clear hold_json alongside the status change, matching the sibling
         # release path (release_repeated_rejection_hold) — release_template_exit
@@ -420,7 +435,7 @@ async def release_held_order(order_id: int, actor: str) -> dict:
 
 async def _chase_released(row_id, account, symbol, exchange, side, qty, product,
                           level: str = "med", agent_id: "int | None" = None) -> None:
-    from backend.api.algo.chase import chase_order
+    from backend.api.algo.chase import chase_order, _ch_mark_chase_inactive
     from backend.api.routes.orders_helpers import _live_chase_config
     # P1 fix (2026-10): was a hardcoded MED tuple regardless of `level` —
     # now goes through the SAME single source of truth every other
@@ -434,6 +449,22 @@ async def _chase_released(row_id, account, symbol, exchange, side, qty, product,
                           agent_id=agent_id)
     except Exception as e:
         logger.error(f"[RELEASE] chase failed for order {row_id}: {e}")
+    finally:
+        # 2026-11-29 fix (audit finding R4): releases the pre-emptive mark
+        # `release_held_order` takes BEFORE this task starts (see that
+        # function's own comment) — mirrors `_resume_chase_after_hold`'s
+        # identical `finally` below. `chase_order()` itself also marks/
+        # unmarks active around its own body (refcounted, so the two marks
+        # stack correctly and this one's release here is independent of
+        # that). Without this, the pre-emptive mark above would leak
+        # forever: `is_chase_active(row_id)` would stay True after this
+        # task ends, permanently hiding the row from
+        # `_recover_stuck_open_agent_close_rows`'s stuck-OPEN sweep and
+        # suppressing its CANCEL_FAILED-stale alert. Safe for the OTHER
+        # caller of this function (`background.py:_recover_stuck_open_
+        # agent_close_rows`, which does not pre-mark) — `_ch_mark_chase_
+        # inactive` on a key with no prior mark is a documented no-op.
+        _ch_mark_chase_inactive(row_id)
 
 
 async def release_repeated_rejection_hold(order_id: int, actor: str) -> dict:

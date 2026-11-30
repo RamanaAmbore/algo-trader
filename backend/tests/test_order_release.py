@@ -438,3 +438,79 @@ async def test_release_held_order_resumes_real_agent_order_with_agent_id_preserv
     assert result["ok"] is True
     mock_chase_order.assert_called_once()
     assert mock_chase_order.call_args.kwargs["agent_id"] == 7
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# R4 (2026-11-29 audit fix): release_held_order must mark chase-active
+# BEFORE the OPEN-status commit, matching release_repeated_rejection_
+# hold's already-correct ordering — and the spawned _chase_released task
+# must release that mark in a `finally`, mirroring _resume_chase_after_hold.
+# ─────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_release_held_order_marks_chase_active_before_commit():
+    """Without the fix, the row commits status='OPEN' with no active-chase
+    marker set — leaving a window where the ~3s /chases/active reconcile
+    sweep could see an OPEN row with a stale broker_order_id and flip it
+    to REJECTED before the resumed chase_order() call ever starts."""
+    from backend.api.algo import order_release as m
+    from backend.api.algo.chase import is_chase_active
+
+    row = _held_expiry_row()
+    mock_session = _mock_session(row)
+    frame = _mcx_positions_frame(quantity_lots=1, multiplier=100)
+    mock_broker = MagicMock()
+    mock_broker.quote.return_value = {
+        "MCX:CRUDEOIL26OCT8600CE": {
+            "depth": {"buy": [{"price": 100.0}], "sell": [{"price": 100.2}]},
+            "last_price": 100.1,
+            "lower_circuit_limit": 50.0,
+            "upper_circuit_limit": 200.0,
+        }
+    }
+    observed = {}
+
+    async def _snapshot_at_commit():
+        observed["active_at_commit"] = is_chase_active(row.id)
+
+    mock_session.commit.side_effect = _snapshot_at_commit
+
+    with patch("backend.api.database.async_session", return_value=mock_session), \
+         patch("backend.brokers.get_broker", return_value=mock_broker), \
+         patch("backend.brokers.broker_apis.fetch_positions", return_value=[frame]), \
+         patch("backend.api.routes.orders_helpers._ensure_tick_index", new_callable=AsyncMock), \
+         patch.dict("backend.api.routes.orders_helpers._TICK_INDEX",
+                    {("MCX", "CRUDEOIL26OCT8600CE"): 0.1}, clear=True), \
+         patch("backend.api.algo.order_events.write_event", new_callable=AsyncMock), \
+         patch("backend.api.algo.chase.chase_order", new_callable=AsyncMock):
+        result = await m.release_held_order(row.id, actor="operator")
+        # Mark must already be set by the time status="OPEN" is committed.
+        assert observed.get("active_at_commit") is True
+        await asyncio.sleep(0)
+
+    assert result["ok"] is True
+    # The spawned _chase_released task's `finally` must release the mark
+    # once chase_order() (mocked, returns instantly) has run.
+    assert is_chase_active(row.id) is False
+
+
+@pytest.mark.asyncio
+async def test_chase_released_unmarks_active_even_when_chase_order_raises():
+    """`_chase_released`'s own `finally` must call `_ch_mark_chase_
+    inactive` even when `chase_order()` itself raises — otherwise the
+    pre-emptive mark `release_held_order` takes leaks forever, hiding the
+    row from `_recover_stuck_open_agent_close_rows`'s stuck-OPEN sweep."""
+    from backend.api.algo import order_release as m
+    from backend.api.algo.chase import _ch_mark_chase_active, is_chase_active
+
+    _ch_mark_chase_active(90210)
+    assert is_chase_active(90210) is True
+
+    with patch("backend.api.algo.chase.chase_order",
+               new_callable=AsyncMock, side_effect=RuntimeError("boom")):
+        await m._chase_released(
+            90210, "ZG0790", "CRUDEOIL26OCT8600CE", "MCX", "SELL", 100,
+            "NRML", level="high",
+        )
+
+    assert is_chase_active(90210) is False
