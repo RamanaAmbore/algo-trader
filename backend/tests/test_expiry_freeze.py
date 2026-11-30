@@ -509,3 +509,149 @@ def test_live_row_crudeoil_future_unaffected_by_fix_when_approximation_matches()
     with _patch_instruments_cache(items), _patch_holidays(set()), _patch_no_special_sessions():
         result = asyncio.run(is_live_row_past_freeze_window(sym, "MCX", now_ist))
     assert result is True
+
+
+# ---------------------------------------------------------------------------
+# P1-B (2026-11-29 audit) — options (not just futures) must resolve the REAL
+# per-contract expiry via `grammar._real_expiry_date_for_symbol`, the same
+# shared instruments-cache lookup D1 wired into the condition-gate resolvers.
+#
+# Fixture (same confirmed-live divergence D1's own test file uses):
+#   GOLD26DEC125000CE real expiry  = 2026-12-31
+#   parse_tradingsymbol approximation ("last Friday of Dec") = 2026-12-25
+# ---------------------------------------------------------------------------
+
+_GOLD_OPT_SYMBOL = "GOLD26DEC125000CE"
+_GOLD_OPT_APPROX_EXPIRY = date(2026, 12, 25)
+_GOLD_OPT_REAL_EXPIRY = date(2026, 12, 31)
+
+
+def _patch_peek_stale_instruments(items):
+    """Patch `backend.api.cache.peek_stale("instruments")` — the pure,
+    never-fetching lookup `grammar._real_expiry_date_for_symbol` uses —
+    distinct from `_patch_instruments_cache` above, which patches
+    `get_or_fetch` for `_mcx_future_real_expiry`'s cache-warming path."""
+    fake = MagicMock()
+    fake.items = items
+
+    def _fake_peek(key):
+        return fake if key == "instruments" else None
+
+    return patch("backend.api.cache.peek_stale", side_effect=_fake_peek)
+
+
+def test_fixture_confirms_gold_option_divergence_exists():
+    from backend.api.algo.derivatives import parse_tradingsymbol
+
+    parsed = parse_tradingsymbol(_GOLD_OPT_SYMBOL)
+    assert parsed["expiry"] == _GOLD_OPT_APPROX_EXPIRY
+    assert parsed["expiry"] != _GOLD_OPT_REAL_EXPIRY
+
+
+def test_live_row_gold_option_kept_live_between_approx_and_real_expiry():
+    """THE P1-B regression. 'now' is 2026-12-28 10:00 IST — AFTER the
+    parser's wrong approximate expiry (2026-12-25) but BEFORE the real
+    listed expiry (2026-12-31). Pre-fix, `is_live_row_past_freeze_window`
+    only consulted the approximation for an OPTIONS symbol (the real-
+    expiry re-check only ran on the FUT branch), so it believed GOLD had
+    already expired on 12-25 and — once the freeze-window boundary (next
+    market open after 12-25) also elapsed — would drop this still-
+    genuinely-tradeable option from every live-fetch consumer for the
+    remaining real trading days. Post-fix: the real expiry (2026-12-31)
+    is resolved from the instruments cache via
+    `grammar._real_expiry_date_for_symbol`, `expiry >= now_ist.date()`
+    is True, and the row stays live (False)."""
+    from backend.api.algo.expiry_freeze import is_live_row_past_freeze_window
+
+    now_ist = datetime(2026, 12, 28, 10, 0, tzinfo=_IST)
+    items = [_make_inst(_GOLD_OPT_SYMBOL, "MCX", "CE", _GOLD_OPT_REAL_EXPIRY.isoformat())]
+    with _patch_peek_stale_instruments(items):
+        result = asyncio.run(
+            is_live_row_past_freeze_window(_GOLD_OPT_SYMBOL, "MCX", now_ist)
+        )
+    assert result is False, (
+        "a GOLD option between its approximate (wrong) and real expiry "
+        "dates must stay live — the approximation alone must never drop "
+        "a still-genuinely-tradeable option"
+    )
+
+
+def test_live_row_gold_option_dropped_after_real_expiry_and_boundary():
+    """Negative control: once the REAL expiry (2026-12-31) has passed and
+    the next market-open boundary has also elapsed, the row is correctly
+    dropped — the fix must not make options immortal."""
+    from backend.api.algo.expiry_freeze import is_live_row_past_freeze_window
+
+    now_ist = datetime(2027, 1, 2, 8, 0, 1, tzinfo=_IST)
+    items = [_make_inst(_GOLD_OPT_SYMBOL, "MCX", "CE", _GOLD_OPT_REAL_EXPIRY.isoformat())]
+    with _patch_peek_stale_instruments(items), _patch_holidays(set()), _patch_no_special_sessions():
+        result = asyncio.run(
+            is_live_row_past_freeze_window(_GOLD_OPT_SYMBOL, "MCX", now_ist)
+        )
+    assert result is True
+
+
+def test_live_row_gold_option_cache_miss_falls_back_to_approximation():
+    """On a genuine cache miss (peek_stale has nothing cached, e.g. a
+    cold process), the function falls back to the pre-existing
+    symbol-text approximation unchanged — same fail-safe posture as the
+    FUT branch's `_mcx_future_real_expiry` fallback."""
+    from backend.api.algo.expiry_freeze import is_live_row_past_freeze_window
+
+    now_ist = datetime(2026, 12, 29, 8, 0, 1, tzinfo=_IST)  # past approx + boundary
+    with patch("backend.api.cache.peek_stale", return_value=None), \
+         _patch_holidays(set()), _patch_no_special_sessions():
+        result = asyncio.run(
+            is_live_row_past_freeze_window(_GOLD_OPT_SYMBOL, "MCX", now_ist)
+        )
+    assert result is True, (
+        "on a cold instruments cache this must fall back to the "
+        "approximate expiry, matching pre-fix behaviour exactly"
+    )
+
+
+def test_expiry_if_closed_on_own_expiry_day_uses_real_expiry_for_options():
+    """`expiry_if_closed_on_own_expiry_day` (feeds `expiry_status`, which
+    both the orphan-sweep protection in daily_snapshot.py and the
+    per-account snapshot union/exclusion checks in positions.py rely on)
+    must also classify a row captured during the REAL expiry-day
+    session (2026-12-31) as the frozen candidate — not the approximate
+    one (2026-12-25), which this contract was still ordinarily trading
+    through."""
+    from backend.api.algo.expiry_freeze import expiry_if_closed_on_own_expiry_day
+
+    # captured_at just before midnight IST on the real expiry day — IST
+    # 23:50 2026-12-31 is still inside the [08:00, next 08:00) session
+    # that session_date_of() attributes to 2026-12-31.
+    captured_at = datetime(2026, 12, 31, 18, 20, tzinfo=timezone.utc)  # 23:50 IST
+    items = [_make_inst(_GOLD_OPT_SYMBOL, "MCX", "CE", _GOLD_OPT_REAL_EXPIRY.isoformat())]
+    with _patch_peek_stale_instruments(items):
+        result = expiry_if_closed_on_own_expiry_day(_GOLD_OPT_SYMBOL, captured_at)
+    assert result == _GOLD_OPT_REAL_EXPIRY
+
+
+def test_expiry_if_closed_on_own_expiry_day_approx_day_is_not_frozen_with_real_cache():
+    """On the approximate (wrong) expiry day, with the real instruments
+    cache available, a capture is NOT treated as the expiry-day-final
+    snapshot — the contract was still ordinarily trading that day with
+    real expiry days still ahead, so it must fall through to the
+    ordinary (non-frozen) sweep/serve path, exactly like any other
+    regular trading day."""
+    from backend.api.algo.expiry_freeze import expiry_if_closed_on_own_expiry_day
+
+    captured_at = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+    items = [_make_inst(_GOLD_OPT_SYMBOL, "MCX", "CE", _GOLD_OPT_REAL_EXPIRY.isoformat())]
+    with _patch_peek_stale_instruments(items):
+        result = expiry_if_closed_on_own_expiry_day(_GOLD_OPT_SYMBOL, captured_at)
+    assert result is None
+
+
+def test_expiry_if_closed_on_own_expiry_day_falls_back_on_cache_miss():
+    """On a cold cache, falls back to the pre-existing approximate-date
+    behaviour unchanged."""
+    from backend.api.algo.expiry_freeze import expiry_if_closed_on_own_expiry_day
+
+    captured_at = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+    with patch("backend.api.cache.peek_stale", return_value=None):
+        result = expiry_if_closed_on_own_expiry_day(_GOLD_OPT_SYMBOL, captured_at)
+    assert result == _GOLD_OPT_APPROX_EXPIRY

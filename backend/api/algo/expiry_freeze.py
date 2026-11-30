@@ -219,19 +219,31 @@ def expiry_if_closed_on_own_expiry_day(symbol: str, captured_at: datetime) -> Op
         rather than raising, since a parse mismatch here must never block
         the surrounding prune/serve logic.
 
-    Expiry-date accuracy note: delegates to the codebase's existing
-    symbol-expiry SSOT, `backend.api.algo.derivatives.parse_tradingsymbol`.
-    Its MCX/CDS OPTIONS branch (CE/PE) resolves the correct last-Friday
-    commodity-options convention via `_monthly_expiry`/`is_mcx_underlying`
-    — GOLD/GOLDM contracts in the 2026-09 incident are options, so this is
-    the accurate branch. Its FUTURES branch is a known, already-documented
-    approximation (`_last_thursday`) since Kite's per-commodity futures
-    expiry day varies and isn't derivable from the symbol text alone; a
-    futures row that happens to hit this approximate boundary incorrectly
-    fails safe toward "not frozen" (ordinary sweep), never toward
-    "frozen forever" — under-protecting a handful of futures rows is a far
-    smaller risk than over-protecting and permanently masking a real
-    closed position.
+    Expiry-date accuracy note: prefers the REAL per-contract expiry from
+    the instruments cache (`grammar._real_expiry_date_for_symbol`, the
+    same shared O(1) lookup `_is_exchange_expiring_exactly_today` and
+    `_scope_positions_expiring_today` already use — D1, 2026-11-29),
+    falling back to `backend.api.algo.derivatives.parse_tradingsymbol`'s
+    approximate monthly-expiry guess only on a genuine cache miss.
+
+    2026-11-29 fix (P1-B — audit): the OPTIONS branch of the approximate
+    parser is only a best-effort guess (last Friday for MCX commodity
+    options, last Tuesday/Thursday for NSE/NFO) and can diverge from the
+    REAL listed expiry by several days in either direction (confirmed:
+    GOLD's real December 2026 option expiry is 2026-12-31; the parser's
+    approximation is 2026-12-25). Using the approximation here let this
+    function disagree with `ExpiryEngine.scan_positions()`'s own
+    `expiry == today` real-date filter about which day is this
+    contract's genuine expiry-day-final session — on the real expiry day
+    the row could already be (wrongly) classified "not_expiry" and swept
+    by the ordinary 7-day orphan prune before its freeze window even
+    started, or the reverse: frozen on a day that was never the real
+    expiry at all. Resolving the real expiry first closes that gap for
+    BOTH options and futures. A cache miss (cold process, symbol not
+    currently listed) falls back to the approximation unchanged — under-
+    protecting a handful of rows on a cold cache is a far smaller risk
+    than over-protecting and permanently masking a real closed position,
+    matching this module's existing fail-safe posture.
     """
     if not symbol or symbol == EMPTY_MARKER_SYMBOL:
         return None
@@ -239,7 +251,8 @@ def expiry_if_closed_on_own_expiry_day(symbol: str, captured_at: datetime) -> Op
     parsed = parse_tradingsymbol(symbol)
     if not parsed or not parsed.get("expiry"):
         return None
-    expiry: date = parsed["expiry"]
+    from backend.api.algo.grammar import _real_expiry_date_for_symbol
+    expiry: date = _real_expiry_date_for_symbol(symbol) or parsed["expiry"]
     if session_date_of(captured_at) == expiry:
         return expiry
     return None
@@ -463,6 +476,27 @@ async def is_live_row_past_freeze_window(
     reimplemented) to determine whether the freeze window has actually
     ended yet.
 
+    2026-11-29 fix (P1-B — audit): the "is this expiry already in the
+    past" decision itself used to read ONLY `parse_tradingsymbol()`'s
+    approximate monthly-expiry guess for options, and re-checked the real
+    expiry (`_mcx_future_real_expiry`) only on the FUTURES branch. For an
+    MCX option whose real listed expiry falls LATER than the parser's
+    approximation (confirmed: GOLD December 2026 real expiry 2026-12-31
+    vs. approximated 2026-12-25), this function wrongly believed the
+    contract had already expired and dropped a genuinely still-trading
+    position from `/api/positions` and every rollup fed by it (NavStrip,
+    the derivatives Legs grid, MarketPulse, the LKG preload) for the
+    remaining real trading days. Fixed by preferring the real per-
+    contract expiry (`grammar._real_expiry_date_for_symbol` — the same
+    shared instruments-cache lookup D1 already wired into the condition-
+    gate resolvers) over the approximation, for BOTH options and futures,
+    before the "already in the past" test runs at all. `_mcx_future_real_expiry`
+    is kept as the MCX-FUT-only cold-cache fallback (it actively WARMS the
+    cache via `get_or_fetch`, unlike the pure, never-fetching
+    `peek_stale`-based lookup above) so the pre-existing 2026-10-23
+    base-metal fix is unaffected when the instruments cache hasn't been
+    touched yet in this process.
+
     Fail-safe posture matches the rest of this module (see its docstring,
     "under-protecting is far safer than over-protecting" re: the futures-
     expiry approximation): on any parse ambiguity, returns False — never
@@ -474,17 +508,20 @@ async def is_live_row_past_freeze_window(
     parsed = parse_tradingsymbol(symbol)
     if not parsed or not parsed.get("expiry"):
         return False
-    expiry: date = parsed["expiry"]
+    from backend.api.algo.grammar import _real_expiry_date_for_symbol
+    real_expiry_iso = _real_expiry_date_for_symbol(symbol)
+    expiry: date = real_expiry_iso or parsed["expiry"]
     if expiry >= now_ist.date():
         return False
     # Only reached when the (possibly-approximate) expiry already looks
     # like it's in the past — i.e. only on the branch that can actually
     # drop a row. Every currently-valid contract keeps the no-I/O fast
-    # path above unchanged. For an MCX future specifically, the
-    # approximation above can be wrong (see `_mcx_future_real_expiry`'s
-    # docstring) — re-check against the instruments cache's real expiry
-    # before trusting the approximate one.
-    if parsed.get("kind") == "fut" and (exchange or "").upper() == "MCX":
+    # path above unchanged. When the cache-based lookup above already
+    # resolved the real expiry, it's authoritative — no further lookup
+    # needed. Only on a genuine cache MISS (real_expiry_iso is None), for
+    # an MCX future specifically, warm the cache via `_mcx_future_real_expiry`
+    # before trusting the approximate one (see docstring above).
+    if real_expiry_iso is None and parsed.get("kind") == "fut" and (exchange or "").upper() == "MCX":
         real_x = await _mcx_future_real_expiry(symbol)
         if real_x is not None:
             return not await is_mcx_future_still_current(real_x, now_ist)
