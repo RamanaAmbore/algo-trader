@@ -2128,14 +2128,15 @@
       showControls={showGridControls}
       loading={_histLoading}
       onDownload={() => histPnlGrid?.exportDataAsCsv({
+        // Audit fix (2026-11-29, P2) — no `processCellCallback` any
+        // more. This card's export used to force raw numeric values
+        // ('' for an absent cell), diverging from every sibling export
+        // on this page (Summary/Breakdown's own `exportDataAsCsv` calls
+        // below pass no processCellCallback either), which all apply
+        // each column's own valueFormatter — "1.23L" / "—" — so a
+        // visitor downloading from any card on this page gets the same
+        // formatted-string convention, not a raw number from this one.
         fileName: 'historical-performance.csv',
-        // ag-Grid's CSV export applies each column's valueFormatter by
-        // default — that would export "1.23L" / "—" instead of a raw
-        // number, unlike the old hand-rolled `_histDownloadCsv` (which
-        // deliberately exported raw numbers, '' for an absent cell, so
-        // the file stays spreadsheet-friendly). processCellCallback
-        // restores that: the raw numeric value, or '' when absent.
-        processCellCallback: (p) => p.value ?? '',
       })}
     />
 

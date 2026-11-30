@@ -548,17 +548,7 @@ test.describe('PerformancePage — Historical Performance container', () => {
 
   // ── Logout no longer hides the container — it follows the same rule
   // as every other grid on the page (always rendered once mounted). ──
-  test('signing out, then navigating to Performance again, keeps the container visible and keeps fetching', async ({ page }, testInfo) => {
-    // Skipped on mobile-landscape (800×360, isMobile+hasTouch) only — a
-    // Playwright/Chromium mobile-emulation quirk at this extreme
-    // aspect ratio reports the nav button as "visible, enabled and
-    // stable" yet repeatedly fails the scroll-into-view step before a
-    // click ("element is outside of the viewport"), unrelated to this
-    // feature's own code (the SAME selector/flow passes cleanly on
-    // both chromium-desktop and mobile-portrait). Narrow, environment-
-    // specific skip — not a workaround for a real app defect.
-    test.skip(false && testInfo.project.name === "mobile-landscape",
-      'Playwright mobile-emulation scrollIntoView quirk at 800×360 — passes on chromium-desktop and mobile-portrait');
+  test('signing out, then navigating to Performance again, keeps the container visible and keeps fetching', async ({ page }) => {
     let pnlHits = 0;
     await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
       pnlHits++;
@@ -714,5 +704,55 @@ test.describe('PerformancePage — Historical card control visibility matches si
       /title="Historical Performance"[\s\S]{0,300}?showControls=\{showGridControls\}/
     );
     expect(PERF_SRC).not.toMatch(/showControls=\{true\}/);
+  });
+});
+
+// ── Audit fix (2026-11-29, P2) — CSV export shape consistency ───────────
+//
+// Historical's onDownload previously passed a `processCellCallback`
+// that exported RAW numbers (blank for an absent cell), while every
+// sibling export on this page (Summary ×2, Breakdown ×2) exports through
+// ag-Grid's default behaviour — each column's own `valueFormatter`
+// (agAggFmt/aggFmtGrid — formatted strings like "1.23L", "—" for an
+// absent value). Fixed by dropping the callback so Historical's export
+// uses the same convention. Because the Download button is hidden on
+// this page for every card (`showGridControls=false`, see the control-
+// visibility fix above), this is a static source-code guard rather than
+// a live download-and-read-the-file test — same constraint, same
+// precedent (day_pnl_market_pulse_pinned_rows.spec.js) as the other
+// static guards in this file.
+test.describe('PerformancePage — CSV export shape consistency (static SSOT guard)', () => {
+  const PERF_SRC = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/lib/PerformancePage.svelte'),
+    'utf-8'
+  );
+
+  test('Historical export no longer forces raw numbers via processCellCallback', () => {
+    // Matches the functional option key (`processCellCallback:`), not a
+    // code-comment mention of the word explaining why it was removed.
+    expect(PERF_SRC).not.toMatch(/processCellCallback\s*:/);
+  });
+
+  test('Historical, Summary ×2, and Breakdown ×2 all export via a bare exportDataAsCsv call (fileName only, no processCellCallback)', () => {
+    // `[\s\S]{0,800}?` tolerates an explanatory comment between the
+    // `exportDataAsCsv({` open-brace and the `fileName:` line (Historical
+    // carries one; the Summary/Breakdown calls don't) — the point of this
+    // guard is "no processCellCallback anywhere in this call", not exact
+    // byte-adjacency.
+    const exportCalls = [
+      { grid: 'histPnlGrid',          file: 'historical-performance\\.csv' },
+      { grid: 'positionsSummaryGrid', file: 'positions-summary\\.csv' },
+      { grid: 'holdingsSummaryGrid',  file: 'holdings-summary\\.csv' },
+      { grid: 'positionsAllGrid',     file: 'positions\\.csv' },
+      { grid: 'holdingsAllGrid',      file: 'holdings\\.csv' },
+    ];
+    for (const { grid, file } of exportCalls) {
+      const re = new RegExp(
+        `${grid}\\?\\.exportDataAsCsv\\(\\{[\\s\\S]{0,800}?fileName:\\s*'${file}'`
+      );
+      const m = PERF_SRC.match(re);
+      expect(m, `${grid}'s exportDataAsCsv call not found in the expected shape`).not.toBeNull();
+      expect(m[0], `${grid}'s export must not carry processCellCallback`).not.toMatch(/processCellCallback\s*:/);
+    }
   });
 });
