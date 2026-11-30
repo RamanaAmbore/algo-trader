@@ -649,3 +649,18 @@ test.describe('Fix 9 (P2) — Exp Close band header pill is pinned, header has a
     expect(hit, 'band pill must win hit-testing at its own coordinates after scrolling').toBe(true);
   });
 });
+
+test.describe('Fix 10 (P3) — dead rootOfLabel() virtual-root branch removed from the symbol cell', () => {
+  // Full live coverage (the real "held GOLD future + GOLD option" scenario
+  // this branch was added for, plus a negative control) lives in
+  // derivatives_legs_gold_anchor_collision_and_color.spec.js, which this
+  // commit also updates. This is just the source-level pin, kept here too
+  // so every audit item has a block in this file.
+  test('source: no rootOfLabel import or call remains in the symbol cell; formatSymbol(c.symbol) always renders', () => {
+    const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
+    expect(legSrc).not.toMatch(/import\s*\{\s*rootOfLabel\s*\}/);
+    expect(legSrc).not.toMatch(/\{#if c\.kind !== 'fut'/);
+    expect(legSrc).not.toMatch(/rootOfLabel\(c\.symbol/);
+    expect(legSrc).toMatch(/<span class="sym-main \{_optClass\}">\{formatSymbol\(c\.symbol\)\}<\/span>/);
+  });
+});

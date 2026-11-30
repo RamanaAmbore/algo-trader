@@ -29,7 +29,7 @@
  * DELIBERATE, confirmed divergence from MarketPulse (checked live against
  * dev.ramboq.com before this fix): MarketPulse's own Positions grid still
  * shows a directly-held front-month future as bare "GOLD" — this change
- * was NOT also applied there. See this fix's own CLAUDE.md entry.
+ * was NOT also applied there.
  *
  * The within-row color mismatch (second part of the report) was a
  * separate, independent defect: `.cand-row-underlying-anchor`'s own
@@ -201,9 +201,31 @@ test.describe('Derivatives Legs grid — GOLD anchor/real-future-leg disambiguat
     expect(await _bareGoldLabelCount(page)).toBe(1);
   });
 
-  test('source: the symbol cell\'s virtual-root branch explicitly excludes kind==="fut"', () => {
+  // SUPERSEDED 2026-11-29 (audit finding #10): the `c.kind !== 'fut'`
+  // guard + `rootOfLabel()` virtual-root branch this test pinned was
+  // found to be DEAD CODE, not merely a guard — `rootOfLabel()` only
+  // ever differs from `c.symbol` for a futures-shaped tradingsymbol in
+  // the first place (rootOf.js's `_FUT_RE`), and every candidate's
+  // `c.kind` is derived from that same symbol via `decomposeSymbol()`,
+  // which sets `kind: 'fut'` for exactly that shape. So `c.kind !==
+  // 'fut'` and `rootOfLabel(...) !== c.symbol` could never both be
+  // true for the same row — the branch was unreachable for every row,
+  // not merely redundant for futures rows. Removed; the symbol cell
+  // now unconditionally renders `formatSymbol(c.symbol)`, which was
+  // already the only branch that could ever execute. The operator-
+  // facing invariant this test protects — a held future always shows
+  // its own full symbol, never the virtual root — still holds,
+  // unconditionally now, covered by this file's own live tests above
+  // (e.g. "a real held GOLD future + a GOLD option on the same
+  // underlying/account" and the negative control).
+  test('source: the symbol cell always renders formatSymbol(c.symbol) — no virtual-root branch remains', () => {
     const src = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
-    expect(src).toMatch(/\{#if c\.kind !== 'fut' && \(\(\) => \{ const rl = rootOfLabel/);
+    // The word may still appear in an explanatory comment (why it was
+    // removed) — check the actual import and call sites are gone.
+    expect(src).not.toMatch(/import\s*\{\s*rootOfLabel\s*\}/);
+    expect(src).not.toMatch(/\{#if c\.kind !== 'fut'/);
+    expect(src).not.toMatch(/rootOfLabel\(c\.symbol/);
+    expect(src).toMatch(/<span class="sym-main \{_optClass\}">\{formatSymbol\(c\.symbol\)\}<\/span>/);
   });
 
   test('every cell in the (still-rendered) anchor row resolves to the IDENTICAL composited background — pinned and non-pinned alike', async ({ page }) => {

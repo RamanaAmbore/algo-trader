@@ -32,7 +32,6 @@
   //   onContextMenu(c, ev)  — parent sets _ctxMenu from right-click / long-press
 
   import { liveSnap } from '$lib/data/symbolStore.svelte.js';
-  import { rootOfLabel }            from '$lib/data/rootOf.js';
   import { formatSymbol }           from '$lib/data/decomposeSymbol';
   import { getOptionUnderlyingLot } from '$lib/data/instruments';
   import { acctColor }              from '$lib/account';
@@ -482,22 +481,27 @@
          visually indistinguishable from the anchor directly above it.
          Operator correction: a row that genuinely represents a held
          FUTURES contract must show its OWN full real symbol (e.g.
-         "GOLD-27NOV26-FUT" via `formatSymbol`), never the virtual root,
-         so it never collides with the anchor's label. `rootOfLabel()`
-         only ever differs from `c.symbol` for a futures contract in the
-         first place (`rootOf()` passes options/equities through
-         unchanged — see rootOf.js) — so `c.kind !== 'fut'` here is a
-         belt-and-suspenders guard, not the thing doing the real work.
+         "GOLD-27NOV26-FUT" via `formatSymbol`), never the virtual root.
          DELIBERATE, confirmed divergence from MarketPulse: Pulse's own
          Positions grid still shows a held front-month future as bare
          "GOLD" (confirmed live, dev.ramboq.com) — this derivatives-only
-         change was NOT also applied to Pulse; see this fix's own
-         CLAUDE.md entry for why. -->
-    {#if c.kind !== 'fut' && (() => { const rl = rootOfLabel(c.symbol, c.exchange || ''); return rl !== c.symbol; })()}
-      <span class="sym-main {_optClass}" title={c.symbol}>{rootOfLabel(c.symbol, c.exchange || '')}</span>
-    {:else}
-      <span class="sym-main {_optClass}">{formatSymbol(c.symbol)}</span>
-    {/if}
+         change was NOT also applied to Pulse.
+         SIMPLIFIED (2026-11-29 audit finding #10): the original fix
+         added a `c.kind !== 'fut'` guard alongside the `rootOfLabel()`
+         branch, believing it needed both. `rootOfLabel()` only ever
+         differs from `c.symbol` for a futures contract in the first
+         place (`rootOf()` passes options/equities through unchanged —
+         see rootOf.js's own `_FUT_RE`, which only matches a futures-
+         shaped tradingsymbol), and every candidate's `c.kind` is
+         derived from the SAME symbol via `decomposeSymbol()`, which
+         sets `kind: 'fut'` for exactly that shape — so `c.kind !==
+         'fut'` and `rootOfLabel(...) !== c.symbol` can never BOTH be
+         true for the same row. The guard made the `rootOfLabel()`
+         branch structurally unreachable for every row, not merely
+         redundant for futures rows — this cell now always renders the
+         row's own real symbol via `formatSymbol()`, which was already
+         the only branch that could ever execute. -->
+    <span class="sym-main {_optClass}">{formatSymbol(c.symbol)}</span>
     {#if c.kind === 'eq'}
       <!-- Equity-holding leg tag — operator scanning the
            Candidates panel sees at a glance which row is
