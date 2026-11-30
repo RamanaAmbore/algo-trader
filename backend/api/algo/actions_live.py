@@ -2770,7 +2770,8 @@ async def _action_live_expiry_auto_close(agent, context: dict, params: dict):
             f"a later cycle succeeds"
         )
 
-    engine = ExpiryEngine(agent_id=getattr(agent, "id", None))
+    engine = ExpiryEngine(agent_id=getattr(agent, "id", None),
+                          agent_slug=getattr(agent, "slug", None))
     try:
         to_close = await asyncio.to_thread(engine.scan_positions)
     except Exception as e:

@@ -1901,14 +1901,26 @@ async def _ch_hold_on_repeated_rejection(
     resumed every release at a hardcoded MED tuple.
 
     2026-10-23 chase robustness (item 5, deviation from the literal plan
-    text) — `expiry.py`'s expiry-close chase call site has NO AlgoOrder
-    row to pass as `algo_order_id` (an `OptionPosition` carries no row
-    id; expiry-close chases have never created one). Pre-persisting a
-    row just for this would make `recover_live_chases()` start resuming
-    expiry-close chases on restart — a materially bigger change than
-    this fix, and not requested. Instead, the alert text below is now
-    conditional on `algo_order_id`: when `None`, it does NOT promise an
-    `/orders/held` entry that will never exist.
+    text) — the alert text below is conditional on `algo_order_id`: when
+    `None`, it does NOT promise an `/orders/held` entry that will never
+    exist.
+
+    2026-11-29 correction (audit finding D2): the paragraph this replaces
+    claimed `expiry.py`'s direct (non-held) expiry-close chase call site
+    had NO AlgoOrder row to pass as `algo_order_id`, and that pre-
+    persisting one just for this "would make `recover_live_chases()`
+    start resuming expiry-close chases on restart — a materially bigger
+    change ... and not requested." That was true at the time, but was
+    also the exact bug D2 fixes: without a row, `_exp_leg_in_flight_
+    this_session()` (expiry.py's own double-close guard) could never see
+    an in-progress direct-chase, letting a re-fire ~30 minutes later
+    place a second close. `expiry.py:_prepare_direct_chase()` now
+    persists a real row before every direct-chase `chase_order()` call,
+    mirroring `actions_live._chase_build_tasks`'s own pattern — so this
+    chase now DOES resume on restart via `recover_live_chases()`, the
+    SAME way every other live chase already does. The `algo_order_id is
+    None` branch below is kept as a defensive fallback for any future
+    caller that omits it, not because expiry-close chases still do.
     """
     from backend.api.algo.order_hold import HoldCategory, hold_record
 

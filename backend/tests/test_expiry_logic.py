@@ -895,6 +895,8 @@ async def test_expiry_auto_close_chases_when_operator_releases_the_hold():
                new=AsyncMock()) as held_mock, \
          patch("backend.api.algo.expiry.chase_order",
                new=AsyncMock(return_value=fake_result)) as chase_mock, \
+         patch("backend.api.algo.actions._write_live_order",
+               new=AsyncMock(return_value=991)) as write_order_mock, \
          patch(
              "backend.api.algo.grammar_tokens.metric_is_expiry_preclose_alert_window."
              "_expiry_preclose_exchanges",
@@ -902,7 +904,12 @@ async def test_expiry_auto_close_chases_when_operator_releases_the_hold():
          ):
         await _action_live_expiry_auto_close(agent, {}, {})
 
+    # D2 fix (2026-11-29): the direct-chase branch must persist a real
+    # AlgoOrder row BEFORE calling chase_order(), so the double-close
+    # guard can see this chase on a later re-scan.
+    write_order_mock.assert_awaited_once()
     chase_mock.assert_awaited_once()
+    assert chase_mock.call_args.kwargs["algo_order_id"] == 991
     held_mock.assert_not_awaited()
 
 
@@ -1363,3 +1370,104 @@ def test_fetch_underlying_ltps_returns_empty_dict_on_no_broker():
         result = engine._fetch_underlying_ltps([pos])
 
     assert result == {}
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# D2 (2026-11-29 audit fix) — the direct (non-held) expiry-close chase
+# branch must persist a real AlgoOrder row BEFORE chase_order(), so
+# `_exp_leg_in_flight_this_session()` can see it on a later re-scan.
+# ─────────────────────────────────────────────────────────────────────────
+
+def _direct_chase_pos(**extra) -> "OptionPosition":
+    from datetime import date
+    from backend.api.algo.expiry import OptionPosition
+    base = dict(
+        account="ZG0790", tradingsymbol="CRUDEOIL26NOV5500CE", exchange="MCX",
+        instrument_type="CE", underlying="CRUDEOIL", strike=5500.0,
+        expiry=date.today(), quantity=1, product="MIS", ltp=120.0,
+    )
+    base.update(extra)
+    return OptionPosition(**base)
+
+
+@pytest.mark.asyncio
+async def test_prepare_direct_chase_persists_row_and_builds_high_tier_cfg():
+    """Success path: a real AlgoOrder row id is returned, the built cfg
+    is the HIGH tier (matching the released-hold path's own default
+    price_policy), and the row's real product (MIS, not the "NRML"
+    default) plus intent="close" are persisted via the follow-up update."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.api.algo.expiry import ExpiryEngine
+    from backend.api.algo.chase_tiers import CHASE_TIERS
+
+    engine = ExpiryEngine(agent_id=42, agent_slug="expiry-day-mcx-itm-auto-close")
+    pos = _direct_chase_pos()
+
+    mock_session = MagicMock()
+    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session.__aexit__ = AsyncMock(return_value=False)
+    mock_session.execute = AsyncMock()
+    mock_session.commit = AsyncMock()
+
+    with patch("backend.api.algo.actions._write_live_order",
+               new=AsyncMock(return_value=777)) as write_mock, \
+         patch("backend.api.database.async_session", return_value=mock_session):
+        result = await engine._prepare_direct_chase(pos, "SELL", 1)
+
+    assert result is not None
+    cfg, oid = result
+    assert oid == 777
+    assert cfg.exchange == "MCX"
+    assert cfg.product == "MIS"
+    assert cfg.intent == "close"
+    assert cfg.level == "high"
+    assert cfg.interval_seconds == CHASE_TIERS["high"]["interval_seconds"]
+    assert cfg.max_attempts == CHASE_TIERS["high"]["max_attempts"]
+
+    # Real agent id/slug threaded into the write, not a fabricated shim.
+    write_mock.assert_awaited_once()
+    shim_arg = write_mock.call_args.args[0]
+    assert shim_arg.id == 42
+    assert shim_arg.slug == "expiry-day-mcx-itm-auto-close"
+
+    # Follow-up product/intent update ran against the right row.
+    mock_session.execute.assert_awaited_once()
+    update_stmt = mock_session.execute.call_args.args[0]
+    compiled_values = {col.key: bind.value for col, bind in update_stmt._values.items()}
+    assert compiled_values["product"] == "MIS"
+    assert compiled_values["intent"] == "close"
+
+
+@pytest.mark.asyncio
+async def test_prepare_direct_chase_fails_closed_on_algo_order_write_failure():
+    """A DB write failure (e.g. a transient outage) must return `None`,
+    never a cfg/id pair — the caller's contract is to `continue` rather
+    than ever call `chase_order()` with no tracking row."""
+    from unittest.mock import AsyncMock, patch
+    from backend.api.algo.expiry import ExpiryEngine
+
+    engine = ExpiryEngine(agent_id=42)
+    pos = _direct_chase_pos()
+
+    with patch("backend.api.algo.actions._write_live_order",
+               new=AsyncMock(return_value=None)), \
+         patch("backend.api.algo.actions_live._on_algo_order_write_failure",
+               new=AsyncMock()) as fail_mock:
+        result = await engine._prepare_direct_chase(pos, "SELL", 1)
+
+    assert result is None
+    fail_mock.assert_awaited_once()
+
+
+def test_agent_shim_never_renders_source_as_agent_none():
+    """Regression guard: `getattr(agent, 'slug', default)` returns `None`
+    (not the default) when the attribute EXISTS with value `None` — a
+    bare `SimpleNamespace(slug=None)` shim would render
+    `source="agent:None"`. `ExpiryEngine._agent_slug` must always carry
+    a real, non-None string."""
+    from backend.api.algo.expiry import ExpiryEngine
+
+    assert ExpiryEngine()._agent_slug == "expiry-close"
+    assert ExpiryEngine(agent_slug="expiry-day-nse-itm-auto-close")._agent_slug \
+        == "expiry-day-nse-itm-auto-close"
+    assert ExpiryEngine(agent_slug=None)._agent_slug == "expiry-close"

@@ -431,7 +431,8 @@ from backend.api.algo.order_inflight import (  # noqa: E402
 
 
 class ExpiryEngine:
-    def __init__(self, on_event: Callable | None = None, agent_id: "int | None" = None):
+    def __init__(self, on_event: Callable | None = None, agent_id: "int | None" = None,
+                 agent_slug: "str | None" = None):
         self.state = ExpiryState()
         self.on_event = on_event
         # The firing agent's row id (expiry-day-*-itm-auto-close), when known
@@ -439,6 +440,18 @@ class ExpiryEngine:
         # engine makes so failure/hold alerts correctly label "Agent"/
         # "Agent Bracket" instead of defaulting to "Manual".
         self._agent_id = agent_id
+        # 2026-11-29 fix (audit finding D2): the real firing agent's own
+        # slug, when known — threaded into the AlgoOrder row this engine's
+        # direct-chase branch now persists (see close_positions()'s own
+        # comment). Without a real slug, `_write_live_order`'s
+        # `source=f"agent:{getattr(agent, 'slug', action_type)}"` reads
+        # "agent:None" for a bare `SimpleNamespace(slug=None)` shim —
+        # `getattr()` only falls back to its default when the attribute is
+        # MISSING, never when it exists with value `None`. Falls back to a
+        # descriptive literal (not `None`) when the one production caller
+        # (`_action_live_expiry_auto_close`) omits it or an older caller
+        # doesn't pass it at all.
+        self._agent_slug = agent_slug or "expiry-close"
         # Settings live in DB now (algo.*); YAML `algo:` block is the
         # boot-time fallback. Re-read on every engine construction so a
         # tweak via /admin/settings takes effect on the next chase run
@@ -1060,6 +1073,101 @@ class ExpiryEngine:
                 f"staged leg(s): {e}"
             )
 
+    async def _prepare_direct_chase(
+        self, pos: "OptionPosition", txn: str, qty: int,
+    ) -> "tuple[ChaseConfig, int] | None":
+        """Persist a real AlgoOrder row for a direct (non-held) expiry
+        close, BEFORE the caller schedules its `chase_order()` task.
+
+        2026-11-29 fix (audit finding D2, P1) — this branch of
+        `close_positions()` only runs when `hold.expiry_close_released`
+        is ON (an operator setting, never the default — the default
+        stages a HELD row via `record_held_order` instead, which already
+        creates its own AlgoOrder row and so was never affected by this
+        bug). It used to call `chase_order()` directly with no
+        `algo_order_id` at all: `_exp_leg_in_flight_this_session()` (the
+        double-close guard in `close_positions()`'s own loop, just above
+        this call) queries `AlgoOrder` rows to decide whether a leg is
+        already being worked — with no row, a re-fire ~30 minutes later
+        could never see this chase, risking a SECOND close that flips the
+        position. These chases were also invisible to
+        `recover_live_chases()`, the FIFO fill ledger, and `/orders`.
+        Mirrors `actions_live._chase_build_tasks`'s own persist-then-
+        chase pattern for the sibling `chase_close_positions` action —
+        same shape: preflight is NOT re-run here (this engine's own
+        `scan_positions()`/netting pass already decided this leg needs
+        closing; `chase_order(intent="close")` still carries the G2
+        5-lot-cap bypass for a close, same as every other close path).
+
+        Returns `(cfg, algo_order_id)` on success. Returns `None` when
+        the AlgoOrder write failed (DB exception) — the caller MUST
+        `continue` to the next leg rather than ever call `chase_order()`
+        untracked (the exact AlgoOrder #1088 incident class this same
+        fail-closed pattern already guards against elsewhere in this
+        codebase — see `_on_algo_order_write_failure`'s own docstring).
+
+        Tier aligned to HIGH, matching the released-hold path immediately
+        above in `close_positions()` (`price_policy` defaults to
+        `"CHASE_HIGH"` there) — both represent the SAME time-pressured
+        expiry-day close, so this path has no reason to run at the
+        slower `algo.*`-configured tier `self._chase_cfg` (effectively
+        MED) it used before this fix. Built via `_live_chase_config`
+        (not hand-copied tier constants) so `cfg.level` is also set,
+        which stamps `price_policy="CHASE_HIGH"` into any SECONDARY
+        repeated-rejection hold this chase later falls into (see R3's
+        own fix, chase.py's `_ch_hold_on_repeated_rejection`).
+
+        Also sets `product`/`intent="close"` on the row (a narrow
+        follow-up UPDATE, same two-step shape
+        `_place_order_set_product_template` already uses for the
+        place_order path) — `_write_live_order` itself never sets either
+        column. `intent="close"` additionally lets
+        `release_repeated_rejection_hold()`'s own close-safety
+        re-verification (`_verify_close_still_valid`) recognise this row
+        if it is ever rejection-held and later released, instead of
+        silently skipping that check. A failure in this follow-up update
+        only logs a warning — degraded (wrong `product`/missing
+        `intent`) but non-fatal, the same tolerance
+        `_place_order_set_product_template` already accepts.
+        """
+        from types import SimpleNamespace
+        from backend.api.algo.actions import _write_live_order
+        from backend.api.algo.actions_live import _on_algo_order_write_failure
+        from backend.api.routes.orders_helpers import _live_chase_config
+
+        agent_shim = SimpleNamespace(id=self._agent_id, slug=self._agent_slug, name=None)
+        price = pos.ltp or None
+        oid = await _write_live_order(agent_shim, "expiry_close", {
+            "account": pos.account, "symbol": pos.tradingsymbol,
+            "exchange": pos.exchange, "side": txn, "qty": qty, "price": price,
+        })
+        if oid is None:
+            await _on_algo_order_write_failure(
+                agent_shim, "expiry_close", pos.account, pos.tradingsymbol,
+                pos.exchange, txn, qty, price,
+            )
+            return None
+
+        try:
+            from backend.api.database import async_session
+            from backend.api.models import AlgoOrder
+            from sqlalchemy import update as sa_update
+            async with async_session() as s:
+                await s.execute(
+                    sa_update(AlgoOrder).where(AlgoOrder.id == oid)
+                    .values(product=str(pos.product or "NRML"), intent="close")
+                )
+                await s.commit()
+        except Exception as e:
+            logger.warning(
+                f"Expiry: product/intent follow-up update failed for "
+                f"AlgoOrder {oid} ({pos.tradingsymbol}): {e}"
+            )
+
+        cfg = _live_chase_config("high", intent="close", product=pos.product)
+        cfg.exchange = pos.exchange
+        return cfg, oid
+
     async def close_positions(self, positions: list[OptionPosition],
                               release_policy: "dict | None" = None):
         """Chase-close all flagged positions concurrently. Uses the
@@ -1250,16 +1358,16 @@ class ExpiryEngine:
                         })
                     continue
 
-                cfg = ChaseConfig(
-                    interval_seconds=self._chase_cfg.interval_seconds,
-                    aggression_step=self._chase_cfg.aggression_step,
-                    max_attempts=self._chase_cfg.max_attempts,
-                    exchange=pos.exchange,
-                    product=pos.product,
-                    intent="close",
-                )
+                built = await self._prepare_direct_chase(pos, txn, qty)
+                if built is None:
+                    # AlgoOrder pre-persist failed (DB exception) — fail
+                    # closed. Never call chase_order() without a tracking
+                    # row behind it (see `_prepare_direct_chase`'s own
+                    # docstring). Other legs in this same pass proceed.
+                    continue
+                cfg, oid = built
 
-                async def _chase_one(p=pos, t=txn, q=qty, c=cfg):
+                async def _chase_one(p=pos, t=txn, q=qty, c=cfg, algo_order_id=oid):
                     result = await chase_order(
                         account=p.account,
                         symbol=p.tradingsymbol,
@@ -1268,6 +1376,7 @@ class ExpiryEngine:
                         cfg=c,
                         on_event=self.on_event,
                         agent_id=self._agent_id,
+                        algo_order_id=algo_order_id,
                     )
                     if result.status == ChaseStatus.FILLED:
                         self.state.closed.append(result)
