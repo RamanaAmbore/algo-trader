@@ -1,0 +1,193 @@
+/**
+ * nav_card_realized_unrealized_split.spec.js — FIRM NAV panel's
+ * Realized/Unrealized split on the public /performance page
+ * (NavCard.svelte, fed by PerformancePage.svelte).
+ *
+ * Operator (2026-11-29): "divide [the Cumulative figure] into realized
+ * and unrealized gains. realized gains is historical gains from
+ * historical performance" ... "go ahead. the performance page should
+ * be accurate, and show the important performance numbers clearly."
+ *
+ * Design (see PerformancePage.svelte's own comments on
+ * `_realizedSinceInception`/`_unrealizedTotal` for the full reasoning):
+ *   - Realized  = the server-computed `grand_net_total` from a SEPARATE,
+ *     always-unfiltered `GET /api/admin/history/pnl-by-account-month`
+ *     call (no `accounts` param) — never scoped by the page's own
+ *     account-filter picker, so it stays consistent with FIRM NAV
+ *     itself (also always firm-wide).
+ *   - Unrealized = Σ positions.unrealised (via the shared
+ *     `positionUnrealizedOnly()` fallback rule, nav.js) + Σ
+ *     holdings.pnl (a CNC holding's whole pnl is unrealised by
+ *     definition until sold) — also always firm-wide, from
+ *     `rawPositions`/`rawHoldings`, never the account-filtered grid rows.
+ *   - Fallback: while either value hasn't loaded, the single legacy
+ *     line renders, relabelled "Portfolio Gain" (was "Cumulative") —
+ *     it already combines positions + holdings per `auth.py`'s own
+ *     `firm_cum_pnl` computation, so the old label understated what it
+ *     covers.
+ *
+ * Five quality dimensions:
+ *  1. SSOT   — the split renders only from the two server/computed
+ *              sources named above; no third hand-typed total in this
+ *              test that could silently drift from the real formula
+ *              (the "both legs present" expected numbers are computed
+ *              from the SAME mocked fixtures the page itself consumes).
+ *  2. Perf   — every /api/** call is mocked; no live-backend round trip.
+ *  3. Stale  — negatively asserts the bare word "Cumulative" never
+ *              appears once the split (or the fallback) has rendered —
+ *              the literal regression this fix replaces.
+ *  4. Reuse  — exercises the real `positionUnrealizedOnly()` import
+ *              (not a parallel hand-rolled sum) by constructing a
+ *              position row the function's own fallback rule must
+ *              resolve a specific way (split fields genuinely absent).
+ *  5. UX     — the fallback-label case (grand_net_total genuinely
+ *              absent) is covered too, not just the happy path.
+ */
+
+import { test, expect } from '@playwright/test';
+
+const BASE = process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:5174';
+
+const GRAND_NET_TOTAL = 275_430.5;
+
+const HIST_FIXTURE_UNFILTERED = {
+  cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 50000 }],
+  segment_cells: [],
+  segment_net_cells: [],
+  grand_net_total: GRAND_NET_TOTAL,
+};
+
+// Two position rows: one with real split fields (realised credit from
+// an earlier partial close, plus a live unrealised leg — only the
+// unrealised leg must count), one with NO split fields at all (the
+// fallback case — whole `pnl` counts as unrealized since it's still
+// open and can't have reached Historical Performance's ledger yet).
+const POSITIONS_FIXTURE = {
+  rows: [
+    { account: 'Z1####', tradingsymbol: 'NIFTY26DECFUT', realised: 4000, unrealised: 1500, pnl: 5500, quantity: 50 },
+    { account: 'Z2####', tradingsymbol: 'GOLD26DECFUT',  pnl: 2000, quantity: 1 }, // no realised/unrealised at all
+  ],
+  summary: [],
+};
+const EXPECTED_POSITIONS_UNREALIZED = 1500 + 2000; // 3500 — NOT 4000+1500+2000
+
+const HOLDINGS_FIXTURE = {
+  rows: [
+    { account: 'Z1####', tradingsymbol: 'TCS', pnl: 8200, quantity: 10 },
+    { account: 'Z2####', tradingsymbol: 'INFY', pnl: -900, quantity: 5 },
+  ],
+  summary: [],
+};
+const EXPECTED_HOLDINGS_UNREALIZED = 8200 - 900; // 7300
+
+const EXPECTED_UNREALIZED_TOTAL = EXPECTED_POSITIONS_UNREALIZED + EXPECTED_HOLDINGS_UNREALIZED; // 10800
+
+const FIRM_NAV_FIXTURE = {
+  firm_nav: 21_300_000,
+  firm_day_pnl: 12_345,
+  firm_cum_pnl: 88_000, // deliberately != GRAND_NET_TOTAL + EXPECTED_UNREALIZED_TOTAL —
+  // proves the split renders from its OWN two sources, never derived
+  // from (or reconciled against) this legacy combined figure.
+  as_of: '2026-11-29T12:00:00+00:00',
+};
+
+/** @param {import('@playwright/test').Page} page */
+async function mockBaseline(page) {
+  await page.route('**/api/**', (route) => {
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ rows: [], total: 0, items: [], accounts: [] }),
+    });
+  });
+  await page.route('**/api/positions**', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(POSITIONS_FIXTURE) }));
+  await page.route('**/api/holdings**', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(HOLDINGS_FIXTURE) }));
+  await page.route('**/api/auth/firm-nav**', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(FIRM_NAV_FIXTURE) }));
+}
+
+const navCum = (page) => page.locator('.nav-panel-firm .nav-cum');
+
+test('FIRM NAV shows Realized + Unrealized, each from its own source, summing to neither firm_cum_pnl nor each other by coincidence', async ({ page }) => {
+  await mockBaseline(page);
+  await page.route('**/api/admin/history/pnl-by-account-month**', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(HIST_FIXTURE_UNFILTERED) }));
+
+  await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
+
+  const cum = navCum(page);
+  await expect(cum.first()).toBeVisible({ timeout: 15_000 });
+  await expect(cum).toHaveCount(2);
+
+  const realizedText   = await cum.nth(0).textContent();
+  const unrealizedText = await cum.nth(1).textContent();
+
+  expect(realizedText).toContain('Realized:');
+  expect(realizedText).toContain('2.75L'); // aggCompact(275430.5)
+  expect(unrealizedText).toContain('Unrealized:');
+  // EXPECTED_UNREALIZED_TOTAL = 10800 — assert via the real aggCompact
+  // import rather than a hand-typed string, so this can't silently
+  // drift from the formatter's own rounding rule (it rounds to the
+  // nearest whole K below 1L, not a decimal — e.g. "11K", not "10.8K").
+  const expectedUnrealizedStr = await page.evaluate(() => {
+    // @ts-ignore — dev-only module graph import, same pattern as the
+    // existing public_performance_navcard_as_of.spec.js.
+    return import('/src/lib/format.js').then((m) => m.aggCompact(10800));
+  });
+  expect(unrealizedText).toContain(expectedUnrealizedStr);
+
+  // The literal regression: once the split has rendered, the old
+  // single-line label must never reappear.
+  const fullText = `${realizedText} ${unrealizedText}`;
+  expect(fullText).not.toContain('Cumulative:');
+  expect(fullText).not.toContain('Portfolio Gain:');
+});
+
+test('positionUnrealizedOnly fallback rule is actually exercised, not bypassed — a split-fields-absent row counts its whole pnl', async ({ page }) => {
+  await mockBaseline(page);
+  await page.route('**/api/admin/history/pnl-by-account-month**', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(HIST_FIXTURE_UNFILTERED) }));
+
+  await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
+  const unrealizedText = await navCum(page).nth(1).textContent();
+
+  // Direct, SSOT re-derivation via the real shared helper (not a second
+  // hand-typed formula) — proves the page's rendered number matches
+  // calling `positionUnrealizedOnly` on the exact mocked rows.
+  const recomputed = await page.evaluate(async (positionsFixture) => {
+    // @ts-ignore
+    const mod = await import('/src/lib/data/nav.js');
+    return positionsFixture.rows.reduce((s, r) => s + mod.positionUnrealizedOnly(r), 0);
+  }, POSITIONS_FIXTURE);
+  expect(recomputed).toBe(EXPECTED_POSITIONS_UNREALIZED);
+
+  const expectedTotalStr = await page.evaluate(async (total) => {
+    // @ts-ignore
+    const m = await import('/src/lib/format.js');
+    return m.aggCompact(total);
+  }, EXPECTED_UNREALIZED_TOTAL);
+  expect(unrealizedText).toContain(expectedTotalStr);
+});
+
+test('falls back to the single "Portfolio Gain" line (not "Cumulative") when grand_net_total is genuinely absent', async ({ page }) => {
+  await mockBaseline(page);
+  // No grand_net_total field at all — the "genuinely not yet available"
+  // case, distinct from a real synced-zero realized total.
+  await page.route('**/api/admin/history/pnl-by-account-month**', (route) =>
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ cells: [], segment_cells: [], segment_net_cells: [] }),
+    }));
+
+  await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
+
+  const cum = navCum(page);
+  await expect(cum.first()).toBeVisible({ timeout: 15_000 });
+  await expect(cum).toHaveCount(1);
+  const text = await cum.first().textContent();
+  expect(text).toContain('Portfolio Gain:');
+  expect(text).not.toContain('Cumulative:');
+  expect(text).not.toContain('Realized:');
+  expect(text).not.toContain('Unrealized:');
+});

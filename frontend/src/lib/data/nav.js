@@ -64,6 +64,36 @@ export function currentTotalProfit(p) {
 }
 
 /**
+ * Unrealized-only leg of a position row — the same missing-vs-zero
+ * fallback rule as `currentTotalProfit` above (only fall back when
+ * BOTH realised and unrealised are exactly 0), but returns just the
+ * unrealized leg instead of the total.
+ *
+ * 2026-11-29 — built for PerformancePage.svelte's NAV card
+ * Realized/Unrealized split: Historical Performance's own firm-wide
+ * grand total already covers every REALIZED rupee the firm has ever
+ * booked (per account+month, synced from the broker P&L ledger). Using
+ * `currentTotalProfit` (realised+unrealised) here would double-count a
+ * currently-open position's own `realised` leg (e.g. from an earlier
+ * partial close) against that same figure once its trade date syncs
+ * into Historical Performance. Only in the fallback case (split fields
+ * genuinely unpopulated for this row/broker) is the whole `pnl` treated
+ * as unrealized — the position is still open, so none of it can have
+ * reached Historical Performance's ledger yet.
+ *
+ * @param {{ realised?: number|null, unrealised?: number|null, pnl?: number|null }} p
+ * @returns {number}
+ */
+export function positionUnrealizedOnly(p) {
+  const realised   = Number(p?.realised) || 0;
+  const unrealised = Number(p?.unrealised) || 0;
+  if (realised || unrealised) {
+    return unrealised;
+  }
+  return Number(p?.pnl) || 0;
+}
+
+/**
  * True when a position row's `prev_settlement_pnl` is null NOT because the
  * position genuinely opened today, but because of a `daily_book` snapshot-
  * writer gap — the backend (`pnl_math.is_baseline_gap`) sets

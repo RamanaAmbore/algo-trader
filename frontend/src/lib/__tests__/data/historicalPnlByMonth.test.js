@@ -66,7 +66,7 @@ describe('buildPnlByAccountMonthParams', () => {
 });
 
 describe('normalizePnlByAccountMonthResponse', () => {
-  const EMPTY_SHAPE = { cells: [], segment_cells: [], segment_net_cells: [] };
+  const EMPTY_SHAPE = { cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: null };
 
   it('degrades to the empty shape for null/undefined input', () => {
     expect(normalizePnlByAccountMonthResponse(null)).toEqual(EMPTY_SHAPE);
@@ -95,6 +95,7 @@ describe('normalizePnlByAccountMonthResponse', () => {
       cells: [{ account: 'Z1####', month: '2026-10', realized_pnl: 50000 }],
       segment_cells: [{ account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 50000 }],
       segment_net_cells: [{ account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 48500 }],
+      grand_net_total: 48500,
     };
     expect(normalizePnlByAccountMonthResponse(resp)).toEqual(resp);
   });
@@ -105,9 +106,34 @@ describe('normalizePnlByAccountMonthResponse', () => {
       // Pre-redesign fields — must not resurrect anything.
       available_accounts: ['Z1####'], available_months: ['2026-10'],
       month_totals: { '2026-10': 1 }, grand_total: 1,
-      net_month_totals: { '2026-10': 1 }, grand_net_total: 1,
+      net_month_totals: { '2026-10': 1 },
     });
-    expect(out).toEqual({ cells: [], segment_cells: [], segment_net_cells: [] });
+    expect(out).toEqual({ cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: null });
+  });
+
+  // 2026-11-29 — grand_net_total (the server-computed firm-wide realized
+  // total, across every account+month the query matched) is kept, not
+  // discarded — the NAV card's new Realized/Unrealized split depends on
+  // this field surviving normalization. See PerformancePage.svelte's
+  // `_loadRealizedSinceInception()`.
+  it('keeps a numeric grand_net_total', () => {
+    const out = normalizePnlByAccountMonthResponse({
+      cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: -12345.67,
+    });
+    expect(out.grand_net_total).toBe(-12345.67);
+  });
+
+  it('keeps a genuine zero grand_net_total — never confused with absent', () => {
+    const out = normalizePnlByAccountMonthResponse({
+      cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: 0,
+    });
+    expect(out.grand_net_total).toBe(0);
+  });
+
+  it('degrades a missing/non-numeric grand_net_total to null, never 0', () => {
+    expect(normalizePnlByAccountMonthResponse({ cells: [] }).grand_net_total).toBeNull();
+    expect(normalizePnlByAccountMonthResponse({ cells: [], grand_net_total: 'nope' }).grand_net_total).toBeNull();
+    expect(normalizePnlByAccountMonthResponse({ cells: [], grand_net_total: null }).grand_net_total).toBeNull();
   });
 });
 

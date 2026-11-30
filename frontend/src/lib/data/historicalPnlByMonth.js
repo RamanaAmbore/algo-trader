@@ -94,6 +94,7 @@
  *   cells: PnlByAccountMonthCell[],
  *   segment_cells: PnlBySegmentCell[],
  *   segment_net_cells: PnlBySegmentCell[],
+ *   grand_net_total: number|null,
  * }} PnlByAccountMonthResponse
  */
 
@@ -108,7 +109,7 @@ export const HIST_PNL_SEGMENTS = ['commodities', 'derivatives', 'equity'];
  *  missing, malformed, or hasn't landed yet. Every array field is
  *  present (never undefined) so a caller never has to null-guard twice. */
 function _emptyResponse() {
-  return { cells: [], segment_cells: [], segment_net_cells: [] };
+  return { cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: null };
 }
 
 /**
@@ -150,6 +151,12 @@ export function normalizePnlByAccountMonthResponse(response) {
     cells:             Array.isArray(r.cells) ? r.cells : empty.cells,
     segment_cells:     Array.isArray(r.segment_cells) ? r.segment_cells : empty.segment_cells,
     segment_net_cells: Array.isArray(r.segment_net_cells) ? r.segment_net_cells : empty.segment_net_cells,
+    // Server-computed grand total, across every account+month the
+    // query matched — NOT re-derived from `cells`/`segment_net_cells`
+    // client-side, so it can never silently disagree with the backend's
+    // own figure. `null` (not 0) when absent/malformed — this is the
+    // "genuinely unknown" case, never a confirmed-zero realized total.
+    grand_net_total: typeof r.grand_net_total === 'number' ? r.grand_net_total : empty.grand_net_total,
   };
 }
 

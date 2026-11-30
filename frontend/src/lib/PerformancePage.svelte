@@ -89,6 +89,7 @@
     buildPnlByAccountMonthParams, normalizePnlByAccountMonthResponse,
     buildFlatRows, buildTotalsRow, formatMonthLabel, HIST_PNL_SEGMENTS,
   } from '$lib/data/historicalPnlByMonth.js';
+  import { positionUnrealizedOnly } from '$lib/data/nav.js';
   // agAggFmt is the theme-agnostic '—'-for-null / aggCompact valueFormatter
   // (pure function, no DOM/theme coupling) already used by NavBreakdown —
   // reused here verbatim instead of duplicating it, so the historical
@@ -1755,6 +1756,49 @@
   const _histRows = $derived(buildFlatRows(_histNorm));
   const _histTotalsRow = $derived(buildTotalsRow(_histRows));
 
+  // 2026-11-29 (operator: "divide [cumulative] into realized and
+  // unrealized gains. realized gains can is historical gains from
+  // historical performance") — a SEPARATE, always-unfiltered fetch of
+  // the exact same endpoint, deliberately independent of
+  // `_loadHistoricalPnl()` above (which passes `accounts: selectedAccounts`
+  // and would shrink `grand_net_total` to just the filtered account(s)).
+  // FIRM NAV's own Realized/Unrealized split must stay firm-wide,
+  // matching FIRM NAV itself, which is never scoped by the grid's
+  // account-filter picker. `null` until the first fetch resolves or on
+  // any failure — never a fabricated 0 for "genuinely unknown" (same
+  // missing-vs-zero convention this codebase uses everywhere else).
+  let _realizedSinceInception = $state(/** @type {number|null} */ (null));
+
+  async function _loadRealizedSinceInception() {
+    try {
+      const resp = await fetchHistoryPnlByAccountMonth({});
+      const norm = normalizePnlByAccountMonthResponse(resp);
+      _realizedSinceInception = norm.grand_net_total;
+    } catch (_e) {
+      // Keep the last good value — a transient failure must not blank
+      // an already-shown figure (Staleness indicator freeze rule).
+    }
+  }
+
+  $effect(() => {
+    _loadRealizedSinceInception();
+  });
+
+  // Unrealized side of the same split — today's mark-to-market on
+  // everything still open, firm-wide (deliberately NOT filtered by
+  // `selectedAccounts`, same reasoning as `_realizedSinceInception`
+  // above). Holdings carry no separate realised/unrealised fields at
+  // all (a CNC holding's whole `pnl` is unrealised by definition until
+  // sold, at which point the sold qty becomes a positions row — see
+  // "Holdings sold -> P&L splits between holdings and positions" in
+  // CLAUDE.md), so every holdings row's full `pnl` counts. Positions
+  // use the shared `positionUnrealizedOnly()` (nav.js) — see its own
+  // docstring for why `unrealised` alone, never `pnl`.
+  const _unrealizedTotal = $derived(
+    rawPositions.reduce((s, r) => s + positionUnrealizedOnly(r), 0)
+    + rawHoldings.reduce((s, r) => s + (Number(r.pnl) || 0), 0)
+  );
+
   async function _loadHistoricalPnl() {
     const gen = ++_histReqGen;
     _histLoading = true;
@@ -2044,7 +2088,7 @@
        the visitor is authenticated as partner, designated, or admin. Hidden
        silently for anonymous / demo sessions (fetchMyNav → 401 → swallowed).
        Not rendered on the algo dashboard (compactHeader=true). -->
-  <NavCard />
+  <NavCard realizedSinceInception={_realizedSinceInception} unrealizedTotal={_unrealizedTotal} />
 {/if}
 
 {#if !compactHeader}

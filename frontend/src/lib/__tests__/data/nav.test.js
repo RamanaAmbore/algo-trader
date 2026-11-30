@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   currentTotalProfit,
+  positionUnrealizedOnly,
   baseDayPnlForPosition,
   isBaselineGap,
   baselineGapDayPnlSubstitute,
@@ -50,6 +51,49 @@ describe('currentTotalProfit', () => {
   it('no fields at all → 0', () => {
     expect(currentTotalProfit({})).toBe(0);
     expect(currentTotalProfit(null)).toBe(0);
+  });
+});
+
+// ── positionUnrealizedOnly ───────────────────────────────────────────────────
+// 2026-11-29 — built for the NAV card's Realized/Unrealized split
+// (PerformancePage.svelte). Same missing-vs-zero fallback rule as
+// currentTotalProfit, but returns ONLY the unrealized leg — never
+// realised+unrealised, and never pnl in the real-split case (pnl also
+// carries a same-position partial-close's realised leg, which would
+// double-count against Historical Performance's own realized total).
+
+describe('positionUnrealizedOnly', () => {
+  it('returns unrealised alone when both legs are present and finite — never realised+unrealised', () => {
+    expect(positionUnrealizedOnly({ realised: 200, unrealised: 300, pnl: 999 })).toBe(300);
+  });
+
+  it('does not fall back to pnl when only unrealised is present (realised missing→0)', () => {
+    expect(positionUnrealizedOnly({ unrealised: 300, pnl: 150 })).toBe(300);
+  });
+
+  it('returns 0 (not pnl) when only realised is present — the whole row is realised, not unrealized', () => {
+    expect(positionUnrealizedOnly({ realised: 200, pnl: 150 })).toBe(0);
+  });
+
+  it('falls back to the whole pnl when both legs are absent (cached/closed-hours row, still open)', () => {
+    expect(positionUnrealizedOnly({ pnl: 750 })).toBe(750);
+  });
+
+  it('falls back to pnl when realised=0 and unrealised=0 (not split / not populated)', () => {
+    expect(positionUnrealizedOnly({ realised: 0, unrealised: 0, pnl: 999 })).toBe(999);
+  });
+
+  it('no fields at all → 0', () => {
+    expect(positionUnrealizedOnly({})).toBe(0);
+    expect(positionUnrealizedOnly(null)).toBe(0);
+  });
+
+  it('a fully realised closed-out leg (unrealised=0, realised nonzero) contributes 0 unrealized', () => {
+    // e.g. a same-day full exit: realised carries the whole gain,
+    // unrealised correctly drops to 0 once flat — must not leak into
+    // the Unrealized bucket (Historical Performance will pick this up
+    // as realized once synced).
+    expect(positionUnrealizedOnly({ realised: 5000, unrealised: 0, pnl: 5000 })).toBe(0);
   });
 });
 

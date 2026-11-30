@@ -20,6 +20,20 @@
   import { holdingsDayPnlStore } from '$lib/data/holdingsDayPnlStore.svelte.js';
   import { combineFirmDayPnlLegs } from '$lib/data/nav.js';
 
+  /**
+   * 2026-11-29 (operator: "divide [cumulative] into realized and
+   * unrealized gains... realized gains is historical gains from
+   * historical performance") — FIRM NAV's "Cumulative" line splits into
+   * two, sourced from PerformancePage.svelte (which already holds both
+   * the firm-wide Historical Performance total and the firm-wide live
+   * positions/holdings data this card has no access to on its own).
+   * Both `null` means "not yet available" — render the single legacy
+   * "Cumulative" line in that case rather than a confusing two-line
+   * split with half-unknown numbers.
+   * @type {{ realizedSinceInception?: number|null, unrealizedTotal?: number|null }}
+   */
+  let { realizedSinceInception = null, unrealizedTotal = null } = $props();
+
   // Reactive auth state — bridged through $state so reactivity is stable
   // across CSR hydration (avoids the stale-derived $store.x pattern).
   let _auth = $state({ token: null, user: null });
@@ -59,6 +73,7 @@
   // as fundsAggregate.js's sumMarginAvail/sumMarginTotal/sumLiveCashTotal).
   const firmDayPnl  = $derived(combineFirmDayPnlLegs(positionsDayPnlStore.total, holdingsDayPnlStore.total));
   const firmCumPnl  = $derived(nav ? Number(nav.firm_cum_pnl ?? 0) : 0);
+  const _hasRealizedSplit = $derived(realizedSinceInception != null && unrealizedTotal != null);
   const partnerCount= $derived(nav ? (nav.partner_count ?? 0) : 0);
   // `nav.as_of` arrives as a raw Python isoformat() string (e.g.
   // "2026-09-25T18:30:18.700965+00:00"). Render through the same
@@ -222,9 +237,28 @@
         {#if partnerCount > 0}
           <div class="nav-meta">{partnerCount} partner{partnerCount === 1 ? '' : 's'}</div>
         {/if}
-        {#if firmCumPnl !== 0}
+        {#if _hasRealizedSplit}
+          <!-- 2026-11-29 — "Cumulative" split into Realized (Historical
+               Performance's own firm-wide grand total, since inception)
+               and Unrealized (today's live mark-to-market on everything
+               still open). Both firm-wide, never scoped by the page's
+               account-filter picker — see PerformancePage.svelte's own
+               comment on `_realizedSinceInception`/`_unrealizedTotal`
+               for why. -->
+          <div class="nav-cum {pnlClass(realizedSinceInception)} tabular-nums">
+            Realized: {signLabel(realizedSinceInception)}₹{aggCompact(Math.abs(realizedSinceInception))}
+          </div>
+          <div class="nav-cum {pnlClass(unrealizedTotal)} tabular-nums">
+            Unrealized: {signLabel(unrealizedTotal)}₹{aggCompact(Math.abs(unrealizedTotal))}
+          </div>
+        {:else if firmCumPnl !== 0}
+          <!-- Fallback while the Realized/Unrealized split hasn't loaded
+               yet (or failed) — the combined figure, relabelled from
+               "Cumulative" to "Portfolio Gain" since it already
+               genuinely combines positions + holdings (per auth.py's
+               own firm_cum_pnl computation), not holdings alone. -->
           <div class="nav-cum {pnlClass(firmCumPnl)} tabular-nums">
-            Cumulative: {signLabel(firmCumPnl)}₹{aggCompact(Math.abs(firmCumPnl))}
+            Portfolio Gain: {signLabel(firmCumPnl)}₹{aggCompact(Math.abs(firmCumPnl))}
           </div>
         {/if}
       </div>
