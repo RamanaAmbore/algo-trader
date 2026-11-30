@@ -2969,6 +2969,33 @@ _LOSS_AGENTS = [
              "on a short-premium book, with no theta/spot move, fires "
              "nothing here)."
          ),
+         # 2026-11-29 audit finding, reviewed and confirmed NOT a bug — the
+         # 9d4dadc6c floor bump (-100000 -> -200000) silently doubled two
+         # downstream numbers derived from this leaf's own |threshold|:
+         # the in-session re-fire (escalation) step in
+         # `_v2_leaf_should_fire` (`step = abs(thr)`, so a second fire now
+         # needs the value to move a further -200000, not -100000 — the
+         # last-fired value plus another |thr|, not a fixed -400000) and
+         # the hysteresis recovery band in `_v2_recovered_past_band`
+         # (`rearm_at = thr - worse_dir * 0.2 * abs(thr)`, now ~-160000
+         # instead of ~-80000 before the value recovers enough to clear
+         # the latch). Neither function takes an independently-settable
+         # step/band — every ordered-op leaf on EVERY agent in
+         # `_LOSS_AGENTS` (loss-positions-acct, loss-rate-acct, etc.) and
+         # every other agent in the codebase derives both from the SAME
+         # leaf's own raw threshold; `test_agent_latch.py`'s escalation
+         # tests exercise this generically (agent_slug="agent", not
+         # scoped to this agent). This is the system-wide, intentional
+         # design — coupling escalation/recovery magnitude to a leaf's
+         # own threshold is how the whole re-alert mechanism works, not
+         # something this floor bump introduced. Any future change to
+         # this leaf's threshold moves its own re-fire distance and
+         # recovery band in lockstep, by design — see
+         # `test_loss_positions_total_escalation_and_recovery_scale_with_threshold`
+         # in test_loss_agents.py, which pins the exact -400000 re-fire
+         # distance and -160000 recovery point for the CURRENT -200000
+         # floor so a future silent floor change can't drift these
+         # numbers without the test catching it.
          conditions={"any": [
              {"metric": "theoretical_total_loss", "scope": "positions.total",
               "op": "<=", "value": -200000},

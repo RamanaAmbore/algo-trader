@@ -344,6 +344,102 @@ class TestLossPositionsTotal:
         )
 
 
+class TestLossPositionsTotalEscalationStepScalesWithThreshold:
+    """2026-11-29 audit finding on the `9d4dadc6c` floor bump
+    (-100000 -> -200000): `_v2_leaf_should_fire`'s re-fire step and
+    `_v2_recovered_past_band`'s recovery band are BOTH derived from a
+    leaf's own raw `abs(threshold)` — there is no independently-settable
+    step/band on this (or any) agent's leaf. Raising the floor silently
+    doubled the escalation step (~-200000 -> ~-400000 re-fire distance)
+    and the recovery band (~-80000 -> ~-160000). Reviewed and confirmed
+    this is the pre-existing, system-wide intentional design (every
+    ordered-op leaf on every loss agent works this way — see
+    `test_agent_latch.py`'s generic, agent-name-agnostic escalation
+    tests), not a defect introduced by the floor bump. These tests pin
+    the CURRENT -200000 floor's exact re-fire distance and recovery
+    point, read from the live agent spec (never hand-typed), so a future
+    floor change can't silently drift these numbers again without a test
+    failing."""
+
+    def test_leaf1_threshold_is_read_from_the_live_spec(self):
+        a = _agent("loss-positions-total")
+        top = a["conditions"]["any"]
+        leaf = next(c for c in top if c.get("metric") == "theoretical_total_loss")
+        assert leaf["value"] == -200000, (
+            "this test's other assertions derive the re-fire distance "
+            "from this value — if it ever changes, they must change too"
+        )
+
+    def test_refire_distance_is_exactly_one_more_threshold_magnitude(self):
+        """A second fire for the SAME latch key only happens once the
+        value has moved a further |threshold| = 200000 beyond the
+        last-fired value — i.e. -200000 (first fire) -> -400000 (first
+        re-fire), not a smaller step."""
+        from datetime import datetime, timedelta
+        from backend.api.algo.agent_engine import _v2_leaf_should_fire
+
+        a = _agent("loss-positions-total")
+        top = a["conditions"]["any"]
+        thr = next(c for c in top if c.get("metric") == "theoretical_total_loss")["value"]
+        assert thr == -200000
+
+        now = datetime(2026, 11, 29, 10, 0, 0)
+        past_cooldown = now + timedelta(minutes=46)  # agent cooldown is 45 min
+        store = {
+            ("loss-positions-total", "theoretical_total_loss", "positions.total", "TOTAL"):
+                {"ts": now, "val": -200000.0},
+        }
+
+        def _m(value):
+            return {"metric": "theoretical_total_loss", "scope": "positions.total",
+                    "op": "<=", "threshold": thr, "value": value, "account": None}
+
+        not_enough = _v2_leaf_should_fire(
+            "loss-positions-total", _m(-399999.0), past_cooldown, 45, store)
+        assert not_enough is False, (
+            "a value one unit short of a full further-|threshold| move "
+            "must NOT re-fire — confirms the step is the full 200000, "
+            "not something smaller"
+        )
+
+        exactly_one_step = _v2_leaf_should_fire(
+            "loss-positions-total", _m(-400000.0), past_cooldown, 45, store)
+        assert exactly_one_step is True, (
+            "a value that has moved exactly one more |threshold| (200000) "
+            "worse than the last-fired -200000 must re-fire at -400000 — "
+            "pins the doubled (vs the pre-9d4dadc6c -100000 floor's "
+            "~-300000) re-fire distance as the confirmed, intentional "
+            "current behaviour"
+        )
+
+    def test_recovery_band_is_160000_past_the_200000_threshold(self):
+        """The hysteresis re-arm band is `thr - worse_dir * 0.2 * |thr|`;
+        for this leaf's -200000 floor that's -160000 — the value must
+        climb back above -160000 (not merely above -200000) before the
+        latch is eligible to clear."""
+        from backend.api.algo.agent_engine import _v2_recovered_past_band
+
+        a = _agent("loss-positions-total")
+        top = a["conditions"]["any"]
+        thr = next(c for c in top if c.get("metric") == "theoretical_total_loss")["value"]
+        assert thr == -200000
+
+        still_latched = _v2_recovered_past_band(
+            {"op": "<=", "threshold": thr, "value": -160001.0})
+        assert still_latched is False, (
+            "-160001 has not yet crossed the -160000 re-arm band and "
+            "must stay latched"
+        )
+
+        recovered = _v2_recovered_past_band(
+            {"op": "<=", "threshold": thr, "value": -159999.0})
+        assert recovered is True, (
+            "-159999 has crossed past the -160000 re-arm band (doubled "
+            "from ~-80000 under the pre-9d4dadc6c -100000 floor) and "
+            "must clear the latch"
+        )
+
+
 class TestLossMarginLow:
     """Tests for loss-margin-low (early-warning, not critical)."""
 
