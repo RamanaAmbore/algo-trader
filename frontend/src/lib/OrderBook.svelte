@@ -60,6 +60,7 @@
   import { groupPropFor } from '$lib/data/pulseDetached.svelte.js';
   import { isSymbolInWatchlist } from '$lib/data/watchlistContextActions.js';
   import { isSharedContextAction, dispatchSharedContextAction } from '$lib/data/symbolContextDispatch.js';
+  import { exportRowsToCsv } from '$lib/utils/csvExport.js';
 
   /** @type {{
    *   orderId?: string | null,
@@ -162,27 +163,39 @@
     }
   }
 
+  // 2026-11-29 audit fix: was hand-rolled `JSON.stringify`-per-field
+  // escaping (gives `\"` for an embedded quote, not the RFC 4180 `""`
+  // standard every spreadsheet app expects) + no `URL.revokeObjectURL`
+  // (leaked one blob URL per export). `exportRowsToCsv` (already used
+  // correctly by NavBreakdown + derivatives) owns both the escaping and
+  // the revoke now. `exportRowsToCsv` reads `row[c.key]` directly (no
+  // per-field `??` fallback chain of its own), so the fallback chains the
+  // old inline CSV builder had (order_id ?? id, price ?? fill_price ??
+  // initial_price, ...) are resolved here, into a flat normalized-row
+  // shape, BEFORE calling it.
   function _downloadCsv() {
     const rows = filteredOrderRows;
     if (!rows.length) return;
-    const headers = ['order_id','symbol','exchange','transaction_type','quantity','price','status','timestamp'];
-    const csv = [
-      headers.join(','),
-      ...rows.map(r => [
-        JSON.stringify(r.order_id    ?? r.id           ?? ''),
-        JSON.stringify(r.tradingsymbol ?? r.symbol     ?? ''),
-        JSON.stringify(r.exchange    ?? ''),
-        JSON.stringify(r.transaction_type ?? ''),
-        JSON.stringify(r.quantity    ?? ''),
-        JSON.stringify(r.price       ?? r.fill_price   ?? r.initial_price ?? ''),
-        JSON.stringify(r.status      ?? ''),
-        JSON.stringify(r.order_timestamp ?? r.created_at ?? ''),
-      ].join(','))
-    ].join('\n');
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-    a.download = 'orders.csv';
-    a.click();
+    const normalized = rows.map(r => ({
+      order_id:         r.order_id ?? r.id ?? '',
+      symbol:           r.tradingsymbol ?? r.symbol ?? '',
+      exchange:         r.exchange ?? '',
+      transaction_type: r.transaction_type ?? '',
+      quantity:         r.quantity ?? '',
+      price:            r.price ?? r.fill_price ?? r.initial_price ?? '',
+      status:           r.status ?? '',
+      timestamp:        r.order_timestamp ?? r.created_at ?? '',
+    }));
+    exportRowsToCsv(normalized, [
+      { header: 'order_id',         key: 'order_id' },
+      { header: 'symbol',           key: 'symbol' },
+      { header: 'exchange',         key: 'exchange' },
+      { header: 'transaction_type', key: 'transaction_type' },
+      { header: 'quantity',         key: 'quantity' },
+      { header: 'price',            key: 'price' },
+      { header: 'status',           key: 'status' },
+      { header: 'timestamp',        key: 'timestamp' },
+    ], 'orders.csv');
   }
 
   // ── Interval management ───────────────────────────────────────────────

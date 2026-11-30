@@ -24,6 +24,7 @@
   import CardHeader from '$lib/CardHeader.svelte';
   import { accountDisplayOrder, sortAccountsBy } from '$lib/data/accountSort.js';
   import { noteOrderPollFills } from '$lib/data/orderFillDetector.js';
+  import { csvEscape, downloadCsv } from '$lib/utils/csvExport.js';
   import { userRole, userCaps, hasCap } from '$lib/rbac';
   import { groupPropFor } from '$lib/data/pulseDetached.svelte.js';
   import { isSymbolInWatchlist } from '$lib/data/watchlistContextActions.js';
@@ -1963,17 +1964,11 @@
   }
 
   // ── Download CSV helper ───────────────────────────────────────────────
-  /**
-   * Escape a CSV field: wrap in quotes and escape internal quotes.
-   * @param {any} v
-   */
-  function _csvEscape(v) {
-    const s = String(v ?? '');
-    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
-      return `"${s.replace(/"/g, '""')}"`;
-    }
-    return s;
-  }
+  // `_csvEscape` used to be a hand-rolled local copy of the SAME escaping
+  // rule `$lib/utils/csvExport.js` exports as `csvEscape` — removed
+  // 2026-11-29 audit fix in favour of the shared one (byte-identical
+  // logic, just no longer duplicated).
+  const _csvEscape = csvEscape;
   /** Build and trigger a CSV download for the current visible rows. */
   function _downloadCsv() {
     const date = new Date().toISOString().slice(0, 10);
@@ -2078,13 +2073,14 @@
     const csvLines = [header, ...rows]
       .map(row => row.map(_csvEscape).join(','))
       .join('\r\n');
-    const blob = new Blob([csvLines], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
+    // 2026-11-29 audit fix: the hand-rolled blob/anchor/revoke block here
+    // never called `URL.revokeObjectURL`, leaking one blob URL per
+    // export. `downloadCsv` (shared with `exportRowsToCsv` in
+    // `$lib/utils/csvExport.js`) owns that now — LogPanel keeps building
+    // its own `\r\n`-joined CSV text (its row shape, built per-tab above,
+    // doesn't fit `exportRowsToCsv`'s `{header,key,format}` column
+    // shape), it just stops hand-rolling the download mechanics.
+    downloadCsv(csvLines, filename);
   }
 
 </script>
