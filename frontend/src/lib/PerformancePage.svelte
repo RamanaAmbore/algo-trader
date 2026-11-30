@@ -1893,17 +1893,22 @@
   const _histColDefs = $derived.by(() => pinColumnsThrough([
     {
       // 2026-11-29 (operator: "there are two vertical borders or lines
-      // between account and month... remove both") — `symFill` ('ag-col-fill
-      // ag-col-acct' + 'ag-col-sym') was wrong here: `ag-col-sym` exists
+      // between account and month... remove both", then "keep similar
+      // color format for account [as] in other grids") — `symFill`
+      // ('ag-col-fill ag-col-sym') was wrong here: `ag-col-sym` exists
       // ONLY to paint a left+right direction-tinted border on real Symbol
-      // columns (app.css's `.ag-theme-ramboq .ag-col-sym` box-shadow rules),
-      // not to affect background fill — that's `ag-col-fill` alone. With
-      // BOTH Account and Month carrying `ag-col-sym`, each painted its own
-      // border, producing two adjacent lines at the Account/Month seam.
-      // Plain `ag-col-fill` keeps the Positions-Breakdown-Symbol-matching
-      // background with no border.
+      // columns (app.css's `.ag-theme-ramboq .ag-col-sym` box-shadow
+      // rules) — with BOTH Account and Month carrying it, each painted
+      // its own border, producing two adjacent lines at the seam. The
+      // fix restores `ag-col-acct` (NOT `ag-col-sym`) — this file's own
+      // scoped `:global(.ag-col-acct)` rule (~line 2695) paints a SINGLE
+      // 3px left border from `--acct-stripe` (set by `acctCellStyle`
+      // below), the same per-account colour-identity stripe every other
+      // grid on this page (NAV/Funds/Summary/Breakdown) already shows —
+      // one border, not a pair, so Month (plain `ag-col-fill`, no
+      // border) stays unaffected.
       field: 'account', headerName: 'Account', width: 65, minWidth: 56,
-      cellClass: 'ag-col-fill', headerClass: 'ag-col-fill',
+      cellClass: acctFill, headerClass: acctFill,
       cellRenderer: acctCellRenderer, cellStyle: acctCellStyle,
     },
     {
