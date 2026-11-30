@@ -228,3 +228,64 @@ test.describe('Fix 1 (P1) — pinned checkbox cell is a full-width wrapper, not 
     expect(hit.right).toBe(true);
   });
 });
+
+test.describe('Fix 2 (P1) — St badge composite never drops the opaque floor beneath its own colour', () => {
+  test('source: leg-row and anchor-row St cell background composes the badge colour as a TOP layer, never a bare style:background replacement', () => {
+    const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
+    const pageSrc = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+
+    // Leg row: no longer a bare `style:background={... _stateBadge.bg ...}`
+    // — the markup now reads a pre-composed `_stateCellBg` derived value.
+    expect(legSrc).not.toMatch(/style:background=\{legsTab === 'expiry' \? null : \(_stateBadge\.bg/);
+    expect(legSrc).toMatch(/style:background=\{_stateCellBg\}/);
+    // The derived composite itself must layer badge-tint over --row-bg
+    // over an opaque floor — the same 3-term shape `.cand-sym-acct` uses.
+    expect(legSrc).toMatch(/_stateCellBg = \$derived\(/);
+    expect(legSrc).toContain('linear-gradient(${_stateBadge.bg}, ${_stateBadge.bg}),');
+    expect(legSrc).toMatch(/var\(--row-bg, transparent\), var\(--row-bg, transparent\)\)/);
+    expect(legSrc).toMatch(/var\(--grid-pin-bg-base, #1d2a44\)/);
+
+    // Anchor row (+page.svelte): same fix, same shape.
+    expect(pageSrc).not.toMatch(/style:background=\{_anchorBadge\.bg\}/);
+    expect(pageSrc).toMatch(/style:background=\{_anchorStateCellBg\}/);
+    expect(pageSrc).toMatch(/_anchorStateCellBg = `linear-gradient\(\$\{_anchorBadge\.bg\}, \$\{_anchorBadge\.bg\}\),/);
+  });
+
+  test('live: leg-row St badge cell (Paired view) is fully opaque and its own colour is still visible', async ({ page }) => {
+    await setupDerivativesPage(page, { paired: true });
+    const scrollEl = page.locator('.cand-scroll').first();
+    await scrollEl.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    const stateCell = page.locator('.cand-state-cell[style*="background"]').first();
+    await expect(stateCell).toBeVisible({ timeout: 10_000 });
+    const d = await stateCell.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { bgImage: cs.backgroundImage, bgColor: cs.backgroundColor };
+    });
+    expect(_isOpaqueBackground(d), `St badge cell not opaque: ${JSON.stringify(d)}`).toBe(true);
+    // Two gradient layers (badge tint + row-bg) are both present in the
+    // computed background-image stack — i.e. the badge's own colour is
+    // genuinely still showing, not silently dropped by the opacity fix.
+    const layerCount = (d.bgImage.match(/linear-gradient\(/g) || []).length;
+    expect(layerCount, `expected 2 gradient layers (badge tint + row-bg), got: ${d.bgImage}`).toBe(2);
+  });
+
+  test('live: underlying-anchor row St badge cell is fully opaque', async ({ page }) => {
+    await setupDerivativesPage(page, { paired: true });
+    const scrollEl = page.locator('.cand-scroll').first();
+    await scrollEl.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    const anchorStateCell = page.locator('.cand-row-underlying-anchor > .cand-state-cell').first();
+    const count = await anchorStateCell.count();
+    if (count === 0) {
+      test.skip(true, 'no underlying-anchor row rendered for this fixture');
+    }
+    const d = await anchorStateCell.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { bgImage: cs.backgroundImage, bgColor: cs.backgroundColor };
+    });
+    expect(_isOpaqueBackground(d), `anchor St badge cell not opaque: ${JSON.stringify(d)}`).toBe(true);
+  });
+});

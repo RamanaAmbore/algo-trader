@@ -6260,6 +6260,16 @@
                  `legsUnderlyingAnchor`'s own comment above for why it's
                  still excluded from displayedCandidates/candidatePositions. -->
             {@const _anchorBadge = positionStateBadge(legsUnderlyingAnchor)}
+            <!-- St-cell composite background (2026-11-29 audit fix, P1) —
+                 same bug/fix as CandidateLegRow.svelte's own `_stateCellBg`
+                 (leg rows): this cell's `style:background` directive used
+                 to bind directly to `_anchorBadge.bg`, which REPLACED the
+                 `.grid-pin-bg` class's opaque composite with the badge's
+                 own low-alpha colour, instead of layering on top of it —
+                 see that file's comment for the full rationale. This
+                 row's badge is always truthy (its state is always
+                 'anchor'), so no null-fallback branch is needed. -->
+            {@const _anchorStateCellBg = `linear-gradient(${_anchorBadge.bg}, ${_anchorBadge.bg}), linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)), var(--grid-pin-bg-base, #1d2a44)`}
             {@const _anchorDir = legsUnderlyingAnchor.pct > 0 ? 'up' : legsUnderlyingAnchor.pct < 0 ? 'down' : null}
             <div class="cand-row-underlying-anchor"
                  class:cand-anchor-up={_anchorDir === 'up'}
@@ -6275,7 +6285,7 @@
                    'paired', where the badge still shows. -->
               {#if legsTab !== 'legs'}
                 <span class="cand-state-cell grid-pin-sticky grid-pin-bg"
-                  style:background={_anchorBadge.bg}
+                  style:background={_anchorStateCellBg}
                   style:color={_anchorBadge.color}>
                   <span class="cand-state-badge-btn" data-pos-state={_anchorBadge.state} title={_anchorBadge.tooltip}>{_anchorBadge.glyph}</span>
                 </span>

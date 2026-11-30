@@ -166,6 +166,25 @@
   // (e.g. a draft row, which never carries real position-state fields).
   const _stateBadge = $derived(positionStateBadge(c));
 
+  // St-cell composite background (2026-11-29 audit fix, P1) — the badge
+  // colour (an --algo-*-bg token at 12-14% alpha) used to be set via
+  // Svelte's `style:background` directly, which — being an inline style —
+  // always wins over the `.grid-pin-bg` CLASS the cell also carries. That
+  // let the badge's own low-alpha colour become the cell's ENTIRE
+  // background while scrolled, instead of sitting on top of the opaque
+  // composite every other pinned cell gets: ~86% of whatever scrolled
+  // under the cell showed straight through. Composed as the same
+  // two-layer-opaque-over-opaque idiom `.cand-sym-acct` already uses
+  // below (badge tint, then `--row-bg`, then the opaque floor) — only
+  // when there's a real badge to show; otherwise null, so the cell falls
+  // through to `.grid-pin-bg`'s own (already opaque, row-aware) composite
+  // unchanged, same as the Exp Close tab's blanked St cell.
+  const _stateCellBg = $derived(
+    (legsTab !== 'expiry' && _stateBadge.bg)
+      ? `linear-gradient(${_stateBadge.bg}, ${_stateBadge.bg}), linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)), var(--grid-pin-bg-base, #1d2a44)`
+      : null
+  );
+
   // Click-to-show-meaning popup for the state badge (2026-10, replaces
   // the retired manual position-pin picker flow) — same InfoHint pattern
   // already used below for the Exp Close tab's band-label/id-chip buttons:
@@ -392,7 +411,7 @@
        from the 2026-10-17 decision. -->
   {#if legsTab !== 'legs'}
     <span class="cand-state-cell grid-pin-sticky grid-pin-bg"
-      style:background={legsTab === 'expiry' ? null : (_stateBadge.bg || null)}
+      style:background={_stateCellBg}
       style:color={legsTab === 'expiry' ? null : (_stateBadge.color || null)}
       style:border={legsTab === 'expiry' ? null : (_stateBadge.border || null)}>
       {#if legsTab !== 'expiry'}
@@ -757,11 +776,20 @@
   .cand-state-cell {
     --pin-left: 28px;
     /* Opaque, row-tint-aware fallback base (2026-11-28 pinned-column
-       fix) — only applies when no badge state sets its own
-       `style:background` inline (the inline style always wins when
-       present via Svelte's `style:` directive, so a real badge's own
-       colour is unaffected). `.grid-pin-bg` (app.css) supplies the
-       SAME composite every other pinned cell uses. */
+       fix) — `.grid-pin-bg` (app.css) supplies this composite every
+       other pinned cell uses. CORRECTION (2026-11-29, audit finding
+       #2): the prior version of this comment claimed a real badge's
+       own colour was "unaffected" because the inline `style:background`
+       always wins over this class — true about which colour shows, but
+       wrong about opacity. The inline style REPLACED this composite
+       entirely rather than layering on top of it, so a badge's own
+       low-alpha colour (12-14%) became the cell's ENTIRE background —
+       ~86% of whatever scrolled underneath showed straight through.
+       `_stateCellBg` (the script section above) now composes the same
+       badge colour AS the identity-tint top layer of this exact
+       composite (badge tint → --row-bg → opaque floor), so a real
+       badge still shows its own colour but can never drop the opaque
+       floor beneath it. */
     font-size: var(--fs-xs);
     font-weight: 700;
     text-align: center;
