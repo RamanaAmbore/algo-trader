@@ -1028,10 +1028,28 @@ def _mcx_fut_candidates(items: list, underlying: str) -> list:
 
 
 async def _lookup_mcx_future(underlying: str,
-                             expiry_hint: date) -> Optional[str]:
-    """Return the MCX FUT tradingsymbol for *underlying* whose expiry
-    falls in the same month/year as *expiry_hint*, falling back to the
-    nearest available future when no same-month contract is found.
+                             expiry_hint: date,
+                             option_symbol: "str | None" = None) -> Optional[str]:
+    """Return the MCX FUT tradingsymbol to use as the per-leg SCALING
+    future for *underlying*.
+
+    P2-C fix (2026-11-29 audit): when *option_symbol* is given (the
+    exact tradingsymbol of a leg sharing this month bucket), resolves
+    via the SAME unified `derivatives.resolve_mcx_option_underlying_future()`
+    rule the spot anchor (`derivatives.option_underlying_quote_key` /
+    `_mcx_nearest_future_symbol`) already uses — the option's REAL expiry
+    (read via an exact instrument-cache lookup, never the approximate
+    *expiry_hint*), earliest listed future on/after it. Before this fix,
+    this function picked the scaling future purely by *expiry_hint*'s
+    calendar month (`_lookup_mcx_same_month`), which for GOLD/GOLDM/
+    SILVER/SILVERM (wider-than-monthly futures cycle) could diverge from
+    the spot-anchor future the rest of the curve is priced against,
+    throwing the per-leg scale_ratio off by the real futures basis
+    (confirmed ~₹2,100 on GOLD). Falls back to the prior same-month-or-
+    nearest logic when *option_symbol* is omitted, the exact lookup
+    misses (symbol not currently listed, cold cache), or no MCX future
+    qualifies at all — never raises, never blocks the whole batch on one
+    bad symbol.
 
     Uses the shared instruments cache (24h TTL, warmed at startup) so
     the returned tradingsymbol matches Kite's actual format (e.g.
@@ -1047,6 +1065,19 @@ async def _lookup_mcx_future(underlying: str,
         items = []
     if not items:
         return None
+    if option_symbol:
+        from backend.api.algo.derivatives import (
+            _instrument_index, resolve_mcx_option_underlying_future,
+        )
+        try:
+            exact_opt = _instrument_index(items).get(option_symbol.upper())
+            if exact_opt is not None and exact_opt.x:
+                resolved = resolve_mcx_option_underlying_future(
+                    underlying, exact_opt.x, items)
+                if resolved is not None:
+                    return resolved.s
+        except Exception:
+            pass  # fall through to the same-month-or-nearest fallback below
     candidates = _mcx_fut_candidates(items, underlying)
     if not candidates:
         return None
@@ -1629,10 +1660,18 @@ def _mcx_collect_month_keys(
     data: "StrategyRequest",
     parsed_by_sym: dict,
     underlying: str,
-) -> tuple[dict[tuple[int, int], tuple[str, float]], dict[tuple[int, int], Optional[str]]]:
-    """Phase 1: Partition legs by expiry month into cached vs. needs-lookup buckets."""
+) -> tuple[dict[tuple[int, int], tuple[str, float]], dict[tuple[int, int], Optional[str]],
+           dict[tuple[int, int], str]]:
+    """Phase 1: Partition legs by expiry month into cached vs. needs-lookup
+    buckets. Also returns `month_to_leg_sym` — one representative leg
+    tradingsymbol per needs-lookup bucket (P2-C, 2026-11-29 audit), so
+    Phase 2 can resolve that bucket's scaling future from the leg's own
+    REAL expiry via the unified resolver, rather than only the bucket's
+    approximate (year, month) key.
+    """
     month_to_cached: dict[tuple[int, int], tuple[str, float]] = {}
     month_to_fut_sym: dict[tuple[int, int], Optional[str]] = {}
+    month_to_leg_sym: dict[tuple[int, int], str] = {}
     for _leg in data.legs:
         _lsym = _leg.symbol.upper().strip()
         _lparsed = parsed_by_sym.get(_lsym)
@@ -1647,18 +1686,30 @@ def _mcx_collect_month_keys(
             month_to_cached[_mk] = _cached
         else:
             month_to_fut_sym[_mk] = None
-    return month_to_cached, month_to_fut_sym
+            month_to_leg_sym[_mk] = _lsym
+    return month_to_cached, month_to_fut_sym, month_to_leg_sym
 
 
 async def _mcx_resolve_fut_symbols(
     underlying: str,
     month_to_fut_sym: dict[tuple[int, int], Optional[str]],
+    month_to_leg_sym: "dict[tuple[int, int], str] | None" = None,
 ) -> None:
-    """Phase 2: Resolve future tradingsymbols for months not in cache (in-place)."""
+    """Phase 2: Resolve future tradingsymbols for months not in cache (in-place).
+
+    `month_to_leg_sym` (P2-C, 2026-11-29 audit) threads one representative
+    leg's exact tradingsymbol per bucket into `_lookup_mcx_future`, so it
+    can resolve via the leg's REAL expiry (the unified
+    `resolve_mcx_option_underlying_future` rule) instead of only the
+    bucket's approximate (year, month) key. `None`/omitted preserves the
+    prior month-key-only behaviour exactly (existing callers unaffected).
+    """
+    month_to_leg_sym = month_to_leg_sym or {}
     for _mk in list(month_to_fut_sym.keys()):
         _hint = date(_mk[0], _mk[1], 1)
         try:
-            _fut_sym = await _lookup_mcx_future(underlying, _hint)
+            _fut_sym = await _lookup_mcx_future(
+                underlying, _hint, option_symbol=month_to_leg_sym.get(_mk))
             month_to_fut_sym[_mk] = _fut_sym
         except Exception:
             pass
@@ -1724,9 +1775,9 @@ async def _strategy_mcx_scale_ratios(
     if not (S > 0):
         return _leg_scale_ratios
 
-    month_to_cached, month_to_fut_sym = _mcx_collect_month_keys(
+    month_to_cached, month_to_fut_sym, month_to_leg_sym = _mcx_collect_month_keys(
         data, parsed_by_sym, underlying)
-    await _mcx_resolve_fut_symbols(underlying, month_to_fut_sym)
+    await _mcx_resolve_fut_symbols(underlying, month_to_fut_sym, month_to_leg_sym)
     await _mcx_batch_quote_futures(underlying, month_to_fut_sym, month_to_cached, price_broker)
 
     for _leg in data.legs:
