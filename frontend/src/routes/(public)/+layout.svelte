@@ -93,7 +93,7 @@
   <div class="pub-card">
     <!-- Desktop navbar -->
     <header class="pub-navbar">
-      <div class="pub-nav-inner hidden md:flex items-center gap-1 h-14">
+      <div class="pub-nav-inner hidden lg:flex items-center gap-1 h-14">
         <a href="/" class="pub-brand shrink-0 mr-5">
           <img src={bullSrc} alt="" width="42" height="38" loading="eager" style="height:2.6rem;width:auto;display:block;flex-shrink:0;pointer-events:none;filter:drop-shadow(0 0 3px rgba(200,168,75,0.75)) drop-shadow(0 0 6px rgba(200,168,75,0.45));" />
           <div class="pub-brand-text">
@@ -144,7 +144,7 @@
       </div>
 
       <!-- Mobile bar -->
-      <div class="pub-nav-inner md:hidden flex items-center justify-between h-16 py-2">
+      <div class="pub-nav-inner lg:hidden flex items-center justify-between h-16 py-2">
         <a href="/" class="pub-brand pub-brand-mobile">
           <img src={bullSrc} alt="" width="42" height="38" loading="eager" style="height:2.2rem;width:auto;display:block;flex-shrink:0;pointer-events:none;filter:drop-shadow(0 0 3px rgba(200,168,75,0.75)) drop-shadow(0 0 6px rgba(200,168,75,0.45));" />
           <div class="pub-brand-text">
@@ -691,6 +691,14 @@
     left: 0;
     right: 0;
     z-index: 49;
+    /* Cap to the visible viewport below the 4rem bar, minus the 4px fixed
+       bottom accent strip (z-index 200). Short landscape viewports (800x360)
+       otherwise push the last items (Sign Out) under that strip, unreachable.
+       Overflow scrolls inside the tray instead. */
+    max-height: calc(100vh - 4rem - 4px);
+    max-height: calc(100dvh - 4rem - 4px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     background: linear-gradient(160deg, #1a2e4a 0%, #0f1f38 50%, #0c1830 100%);
     border-top: 2px solid rgba(200,168,75,0.55);
     border-bottom: 1px solid rgba(200,168,75,0.2);

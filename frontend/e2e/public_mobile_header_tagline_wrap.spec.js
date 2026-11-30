@@ -63,7 +63,7 @@ async function setLoggedIn(page, username = 'ambore') {
 
 async function readHeaderMetrics(page) {
   return page.evaluate(() => {
-    const mobileBar = document.querySelector('.pub-nav-inner.md\\:hidden');
+    const mobileBar = document.querySelector('.pub-nav-inner.lg\\:hidden');
     const tl = mobileBar?.querySelector('.pub-brand-tagline');
     const pill = mobileBar?.querySelector('.pub-user-pill');
     const hamburger = mobileBar?.querySelector('.pub-hamburger');
