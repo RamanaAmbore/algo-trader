@@ -8553,12 +8553,27 @@
   .byund-headrow > span.num {
     text-align: right;
   }
-  /* Alternating row background — matches ag-theme-algo .ag-row-odd */
-  .byund-row:nth-of-type(odd) > span {
+  /* Alternating row background — matches ag-theme-algo .ag-row-odd.
+     `.byund-und` excluded (2026-11-29 audit finding #4/#8 follow-up,
+     found during the final sanity pass): this `background-color`-only
+     declaration doesn't touch `background-image`, so it never visibly
+     replaced `.byund-und`'s own gradient layers — but it DOES win the
+     `background-color` longhand (higher specificity: this selector
+     carries an extra `span` type token), silently swapping out the
+     OPAQUE FLOOR those gradients sit on top of. Both gradient layers
+     are themselves semi-transparent (10% slate identity tint + the
+     row's own --row-bg), so losing the opaque floor underneath them
+     reopens the exact scrolled-content bleed-through this cell's own
+     composite exists to prevent — confirmed live via a direct
+     before/after hover `getComputedStyle` probe. `.byund-und` owns its
+     own full composite (including its own row-state-aware floor via
+     `--row-bg`); this generic per-span rule must never also touch it. */
+  .byund-row:nth-of-type(odd) > span:not(.byund-und) {
     background-color: var(--ag-odd-row-background-color, var(--grid-row-alt-bg));
   }
-  /* Row hover — cyan tint, matching History hover rgba(34,211,238,0.05). */
-  .byund-row:hover > span {
+  /* Row hover — cyan tint, matching History hover rgba(34,211,238,0.05).
+     `.byund-und` excluded — same reason as the odd-stripe rule above. */
+  .byund-row:hover > span:not(.byund-und) {
     background-color: rgba(34,211,238,0.05) !important;
   }
   /* Flat neutral tint (2026-09-30 consistency pass) — was

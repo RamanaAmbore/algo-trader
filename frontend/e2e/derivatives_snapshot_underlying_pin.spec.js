@@ -157,8 +157,14 @@ test.describe('Derivatives Snapshot grid — Underlying column pinned (shared pr
       .toMatch(/<span class="byund-und grid-pin-sticky grid-pin-divider">Underlying<\/span>/);
     expect(src, 'leg row Underlying cell must carry byund-und + both shared pin classes')
       .toMatch(/<span class="byund-und grid-pin-sticky grid-pin-divider">\{g\.underlying\}<\/span>/);
-    expect(src, 'TOTAL row cell must carry grid-pin-sticky but NOT grid-pin-divider (box-shadow:none is deliberate there)')
-      .toMatch(/<span class="byund-und byund-und-total grid-pin-sticky" title="F&O positions total">TOTAL<\/span>/);
+    // SUPERSEDED 2026-11-29 (audit finding #8): this used to assert the
+    // TOTAL cell carries grid-pin-sticky but NOT grid-pin-divider,
+    // believing box-shadow:none parity with the Legs grid's own TOTAL
+    // row was correct. False — Legs TOTAL's own last pinned column
+    // (Account) DOES carry grid-pin-divider unconditionally. Genuine
+    // parity means this cell carries it too.
+    expect(src, 'TOTAL row cell must carry grid-pin-sticky AND grid-pin-divider — genuine parity with the Legs grid TOTAL row')
+      .toMatch(/<span class="byund-und byund-und-total grid-pin-sticky grid-pin-divider" title="F&O positions total">TOTAL<\/span>/);
 
     const byundUndBlock = src.match(/\.byund-und\s*\{[^}]*\}/);
     expect(byundUndBlock, '.byund-und base rule not found').toBeTruthy();
@@ -205,8 +211,10 @@ test.describe('Derivatives Snapshot grid — Underlying column pinned (shared pr
     expect(check.totalPos).toBe('sticky');
     // rgba(255,255,255,0.08) — the shared --grid-pin-divider token.
     expect(check.rowBoxShadow).toMatch(/rgba\(255,\s*255,\s*255,\s*0\.08\)/);
-    // TOTAL deliberately has no divider (box-shadow: none wins there).
-    expect(check.totalBoxShadow).toBe('none');
+    // SUPERSEDED 2026-11-29 (audit finding #8): TOTAL now carries the
+    // divider too, for genuine parity with the Legs grid's own TOTAL
+    // row (see the source test above).
+    expect(check.totalBoxShadow).toMatch(/rgba\(255,\s*255,\s*255,\s*0\.08\)/);
   });
 
   // Regression guard for the operator-reported "scrolled column data
