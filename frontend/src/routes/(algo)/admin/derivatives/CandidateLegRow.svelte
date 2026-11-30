@@ -283,7 +283,18 @@
 {#if _showBandHeader}
   <div class="expiry-band-header expiry-band-header-{c._band}"
        aria-label="{BAND_LABELS[c._band] ?? c._band} — {c._segment}">
-    <span class="expiry-band-pill">
+    <!-- Pinned (2026-11-29 audit fix #9) — this header spans the full
+         scrollable width (`grid-column: 1 / -1`), so a sticky `.expiry-
+         band-header` itself would be inert (its own box is already as
+         wide as the scrolled content, nothing to "stick"). The PILL
+         is the thing that actually needs to stay visible alongside
+         the pinned Symbol/Account columns while CLOSE/NETTED/OTM rows
+         scroll horizontally — `grid-pin-sticky` (app.css) gives it the
+         same `position: sticky; left: var(--pin-left, 0px); z-index:
+         1;` every other pinned cell in this file uses, defaulting to
+         0px (flush with the checkbox column, like the row's own
+         always-first pinned cell). -->
+    <span class="expiry-band-pill grid-pin-sticky">
       <span class="expiry-band-dot" aria-hidden="true">
         {#if c._band === 'close'}●{:else if c._band === 'netted'}⊗{:else}○{/if}
       </span>
@@ -1423,6 +1434,16 @@
     margin-top: 0.6rem;
     /* A3 (2026-09 audit) — stale rgba(200,216,240,α); alpha preserved. */
     border-bottom: 1px solid color-mix(in srgb, var(--algo-slate) 8%, transparent);
+    /* Opaque background floor (2026-11-29 audit fix #9) — this header
+       had no background of its own at all, so after the `0aceb8185`
+       fix gave every `.cand-row` sibling an opaque flat `#1d2a44`
+       floor, this row alone kept showing `.cand-scroll`/`.opt-legs-
+       card`'s ambient top-to-bottom gradient behind it instead —
+       visually inconsistent with the rows immediately above/below it.
+       Full-width, not sticky — unlike the pill above, the plain flat
+       colour here is identical everywhere along this row, so it needs
+       no --row-bg/grid-pin-bg composite of its own. */
+    background: var(--grid-pin-bg-base, #1d2a44);
   }
   .expiry-band-header:first-of-type,
   .expiry-band-header-close:first-child {

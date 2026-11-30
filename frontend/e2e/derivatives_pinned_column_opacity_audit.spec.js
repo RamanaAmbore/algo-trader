@@ -594,3 +594,58 @@ test.describe('Fix 8 (P2) — Snapshot TOTAL row gets the same pinned divider as
       .toMatch(/rgba\(255,\s*255,\s*255,\s*0\.08\)/);
   });
 });
+
+test.describe('Fix 9 (P2) — Exp Close band header pill is pinned, header has an opaque background floor', () => {
+  test('source: .expiry-band-pill carries grid-pin-sticky; .expiry-band-header declares an opaque background', () => {
+    const legSrc = readFileSync(LEG_ROW_SOURCE_PATH, 'utf-8');
+    expect(legSrc).toMatch(/<span class="expiry-band-pill grid-pin-sticky">/);
+    const headerBlock = legSrc.slice(legSrc.indexOf('.expiry-band-header {'), legSrc.indexOf('\n  }', legSrc.indexOf('.expiry-band-header {')));
+    expect(headerBlock).toMatch(/background:\s*var\(--grid-pin-bg-base, #1d2a44\);/);
+  });
+
+  test('live: Exp Close band pill stays visible (sticky) and the header row is opaque, while scrolled', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const trigger = page.locator('#opt-legs-view');
+    await trigger.click();
+    await page.getByRole('option', { name: /^Exp Close/ }).click();
+    await page.waitForTimeout(300);
+
+    const bandHeader = page.locator('.expiry-band-header').first();
+    const count = await bandHeader.count();
+    if (count === 0) {
+      test.skip(true, 'no Exp Close band header rendered for this fixture');
+    }
+    await expect(bandHeader).toBeVisible({ timeout: 10_000 });
+
+    const scrollEl = page.locator('.cand-scroll').first();
+    await scrollEl.evaluate((el) => { el.scrollLeft = el.scrollWidth; });
+    await page.waitForTimeout(150);
+
+    const d = await bandHeader.evaluate((el) => {
+      const pill = el.querySelector('.expiry-band-pill');
+      const headerCs = getComputedStyle(el);
+      const pillCs = getComputedStyle(pill);
+      const pillRect = pill.getBoundingClientRect();
+      return {
+        headerBg: headerCs.backgroundColor,
+        pillPosition: pillCs.position,
+        pillLeft: pillCs.left,
+        pillX: pillRect.x,
+      };
+    });
+    expect(_isOpaqueBackground({ bgImage: '', bgColor: d.headerBg }), `band header not opaque: ${d.headerBg}`).toBe(true);
+    expect(d.pillPosition).toBe('sticky');
+
+    // The pill must win hit-testing at its own on-screen coordinates
+    // after scrolling (i.e. it genuinely stayed in the viewport, not
+    // merely `position: sticky` with no visible effect).
+    const hit = await page.evaluate(() => {
+      const header = document.querySelector('.expiry-band-header');
+      const pill = header.querySelector('.expiry-band-pill');
+      const r = pill.getBoundingClientRect();
+      const el = document.elementFromPoint(r.x + 2, r.y + r.height / 2);
+      return !!el && (el.classList.contains('expiry-band-pill') || !!el.closest('.expiry-band-pill'));
+    });
+    expect(hit, 'band pill must win hit-testing at its own coordinates after scrolling').toBe(true);
+  });
+});
