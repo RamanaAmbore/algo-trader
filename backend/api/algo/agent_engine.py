@@ -2991,7 +2991,7 @@ _LOSS_AGENTS = [
          # something this floor bump introduced. Any future change to
          # this leaf's threshold moves its own re-fire distance and
          # recovery band in lockstep, by design — see
-         # `test_loss_positions_total_escalation_and_recovery_scale_with_threshold`
+         # `TestLossPositionsTotalEscalationStepScalesWithThreshold`
          # in test_loss_agents.py, which pins the exact -400000 re-fire
          # distance and -160000 recovery point for the CURRENT -200000
          # floor so a future silent floor change can't drift these
@@ -4363,6 +4363,49 @@ _AE_CONTENT_MATCHED_COND_MIGRATIONS: dict[str, dict] = {
 }
 
 
+# 2026-11-29 audit finding (gap in the migration above) — `9d4dadc6c`
+# raised `loss-positions-total`'s leaf-1/leaf-2-gate floor -100000 ->
+# -200000 but added NO migration path for a row that had already gone
+# through the 2026-11-28 pure-theoretical redesign (so it's no longer
+# byte-equal to `_AE_CONTENT_MATCHED_COND_MIGRATIONS["loss-positions-
+# total"]` above, which is the OLDER drawdown-gated market-P&L shape)
+# but predates the floor bump — i.e. a row still at the EXACT
+# theoretical shape with -100000 everywhere -200000 now appears. That
+# commit's own description says prod/dev were hand-patched via direct
+# SQL for immediate effect, but any OTHER database (a fresh dev clone,
+# a future environment, a reseeded test DB) would seed this row at
+# -100000 once, then never force-sync it again — `_ae_sync_existing_
+# builtin`'s own docstring is explicit that conditions are otherwise
+# left untouched on restart. `_AE_CONTENT_MATCHED_COND_MIGRATIONS` is
+# `dict[str, dict]` (one trigger shape per slug — see that dict's own
+# comments: "only one trigger shape per slug is kept"), so this SECOND
+# possible old shape for the same slug cannot be added as another key;
+# it is checked as an additional, explicit branch in
+# `_ae_apply_content_matched_cond_migration` below instead. Byte-for-
+# byte identical to the pre-`9d4dadc6c` `_LOSS_AGENTS` entry (see
+# `git show 9d4dadc6c^:backend/api/algo/agent_engine.py`), same
+# exact-equality safety contract as every other entry in this file —
+# an operator who customized this agent's conditions in any way
+# (including one who manually set a DIFFERENT custom floor) is left
+# alone.
+_LOSS_POSITIONS_TOTAL_PRE_FLOOR_BUMP_COND = {"any": [
+    {"metric": "theoretical_total_loss", "scope": "positions.total",
+     "op": "<=", "value": -100000},
+    {"all": [
+        {"metric": "theoretical_total_loss", "scope": "positions.total",
+         "op": "<=", "value": -100000},
+        {"any": [
+            {"metric": "theo_total_rate_abs", "scope": "positions.total",
+             "op": "<=", "value": -6000},
+            {"metric": "theo_total_rate_pct", "scope": "positions.total",
+             "op": "<=", "value": -0.25},
+        ]},
+    ]},
+    {"metric": "theoretical_daily_loss", "scope": "positions.total",
+     "op": "<=", "value": -100000},
+]}
+
+
 def _ae_apply_content_matched_cond_migration(existing, agent_def: dict) -> None:
     """Apply a table-driven content-matched one-time migration (see
     `_AE_CONTENT_MATCHED_COND_MIGRATIONS` above) when `existing.
@@ -4378,9 +4421,20 @@ def _ae_apply_content_matched_cond_migration(existing, agent_def: dict) -> None:
     `existing.conditions == agent_def["conditions"]` instead would ALSO
     match every later restart once the row is already migrated, and
     would then stomp an operator's own custom description on an
-    otherwise-stock row forever — scoping it to this branch avoids that."""
+    otherwise-stock row forever — scoping it to this branch avoids that.
+
+    A second, explicit branch below catches `loss-positions-total`
+    rows still at the pre-`9d4dadc6c` theoretical -100000 shape (see
+    `_LOSS_POSITIONS_TOTAL_PRE_FLOOR_BUMP_COND`'s own comment for why
+    this can't just be a second dict entry for the same slug). Same
+    description-sync-inside-the-match-branch contract as above."""
     old_cond = _AE_CONTENT_MATCHED_COND_MIGRATIONS.get(agent_def.get("slug", ""))
     if old_cond is not None and existing.conditions == old_cond:
+        existing.conditions = agent_def["conditions"]
+        _ae_sync_loss_positions_total_description(existing, agent_def)
+        return
+    if (agent_def.get("slug") == "loss-positions-total"
+            and existing.conditions == _LOSS_POSITIONS_TOTAL_PRE_FLOOR_BUMP_COND):
         existing.conditions = agent_def["conditions"]
         _ae_sync_loss_positions_total_description(existing, agent_def)
 
