@@ -357,9 +357,12 @@
 
   const _TB_COLS = [
     { field: 'trade_date',  headerName: 'Date',    width: 100 },
-    { field: 'account',     headerName: 'Account',  width: 90, cellClass: 'td-mono' },
+    // Account 90/70/110 and Symbol 168 — normalized 2026-11-29 to the
+    // canonical algo-page "Account"/"Symbol" column widths (NavBreakdown,
+    // BrokerHealthBadge, pulseColumns.js, MarketPulse's pinned Symbol cols).
+    { field: 'account',     headerName: 'Account',  width: 90, minWidth: 70, maxWidth: 110, cellClass: 'td-mono' },
     { field: 'broker',      headerName: 'Broker',   width: 70 },
-    { field: 'symbol',      headerName: 'Symbol',   width: 150, cellClass: 'td-mono' },
+    { field: 'symbol',      headerName: 'Symbol',   width: 168, cellClass: 'td-mono' },
     { field: 'exchange',    headerName: 'Exch',     width: 70 },
     { field: 'segment',     headerName: 'Segment',  width: 100 },
     { field: 'instrument_type', headerName: 'Type', width: 80 },
@@ -378,7 +381,8 @@
 
   const _LG_COLS = [
     { field: 'posting_date', headerName: 'Date',       width: 100 },
-    { field: 'account',      headerName: 'Account',    width: 90, cellClass: 'td-mono' },
+    // Account 90/70/110 — normalized 2026-11-29, see _TB_COLS comment above.
+    { field: 'account',      headerName: 'Account',    width: 90, minWidth: 70, maxWidth: 110, cellClass: 'td-mono' },
     { field: 'broker',       headerName: 'Broker',     width: 70 },
     { field: 'segment',      headerName: 'Segment',    width: 100 },
     { field: 'cost_center',  headerName: 'Cost Center', width: 140 },

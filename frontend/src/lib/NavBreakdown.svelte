@@ -387,8 +387,13 @@
   /** @type {import('ag-grid-community').GridApi|null} */
   let _hGrid = null;
 
+  // Account width 90/70/110 (was 60/48/74) — normalized 2026-11-29 to the
+  // canonical algo-page "Account" column, matching BrokerHealthBadge,
+  // pulseColumns.js's mkAcctColTrailing/mkPosSummaryCols/mkHoldSummaryCols/
+  // mkFundsCols, and admin/history's Tradebook/Ledger Account columns.
+  // Width-only — decoration (ag-col-acct stripe/tint) is unchanged.
   const _pCols = [
-    { field: 'account',  headerName: 'Account',   width: 60, minWidth: 48, maxWidth: 74,
+    { field: 'account',  headerName: 'Account',   width: 90, minWidth: 70, maxWidth: 110,
       cellClass: 'ag-col-fill ag-col-acct', cellStyle: _acctCellStyle },
     { field: 'day_pnl',  headerName: 'Day P&L',   minWidth: 64, flex: 1,
       type: 'numericColumn', headerClass: NUMERIC_HDR,
@@ -402,7 +407,7 @@
   ];
 
   const _mCols = [
-    { field: 'account',     headerName: 'Account',    width: 60, minWidth: 48, maxWidth: 74,
+    { field: 'account',     headerName: 'Account',    width: 90, minWidth: 70, maxWidth: 110,
       cellClass: 'ag-col-fill ag-col-acct', cellStyle: _acctCellStyle },
     { field: 'usedMargin',  headerName: 'Used',        minWidth: 64, flex: 1,
       type: 'numericColumn', headerClass: NUMERIC_HDR,
@@ -419,7 +424,7 @@
   ];
 
   const _cCols = [
-    { field: 'account',    headerName: 'Account',     width: 60, minWidth: 48, maxWidth: 74,
+    { field: 'account',    headerName: 'Account',     width: 90, minWidth: 70, maxWidth: 110,
       cellClass: 'ag-col-fill ag-col-acct', cellStyle: _acctCellStyle },
     { field: 'liveCash',   headerName: 'Live Cash',   minWidth: 64, flex: 1,
       type: 'numericColumn', headerClass: NUMERIC_HDR,
@@ -433,7 +438,7 @@
   ];
 
   const _hCols = [
-    { field: 'account',   headerName: 'Account',     width: 60, minWidth: 48, maxWidth: 74,
+    { field: 'account',   headerName: 'Account',     width: 90, minWidth: 70, maxWidth: 110,
       cellClass: 'ag-col-fill ag-col-acct', cellStyle: _acctCellStyle },
     { field: 'todayMtm',  headerName: 'Today MTM',   minWidth: 64, flex: 1,
       type: 'numericColumn', headerClass: NUMERIC_HDR,

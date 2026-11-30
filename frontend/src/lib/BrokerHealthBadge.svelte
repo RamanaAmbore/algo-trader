@@ -154,7 +154,11 @@
       },
     },
     {
-      field: 'account', headerName: 'Account', width: 92, minWidth: 64,
+      // Width 90/70/110 (was 92/64/none) — normalized 2026-11-29 to the
+      // canonical algo-page "Account" column (NavBreakdown, pulseColumns.js's
+      // mkAcctColTrailing/mkPosSummaryCols/mkHoldSummaryCols/mkFundsCols,
+      // admin/history). Width-only — decoration below is unchanged.
+      field: 'account', headerName: 'Account', width: 90, minWidth: 70, maxWidth: 110,
       // A2 (2026-09 audit) structural fix: the stripe used to live on the
       // inner `.bh-row-account` <span> the cellRenderer builds below, NOT
       // on the ag-Grid CELL element itself — the shared app.css rule

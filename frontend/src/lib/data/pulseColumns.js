@@ -421,7 +421,13 @@ export function mkOiCol({ RA, numericHdr, aggCompact }) {
 export function mkAcctColTrailing({ RA }) {
   return {
     field: '_acct_display', headerName: 'Account', colId: 'account',
-    width: 86, minWidth: 70, maxWidth: 110,
+    // Width normalized to the canonical algo-page "Account" column (90/70/110,
+    // 2026-11-29 cross-grid width consistency pass) — matches NavBreakdown,
+    // BrokerHealthBadge, mkPosSummaryCols/mkHoldSummaryCols/mkFundsCols below,
+    // and the history page's Tradebook/Ledger Account columns. Width-only; the
+    // decoration difference (no ag-col-acct stripe/tint here — see the comment
+    // block above) is untouched by this pass.
+    width: 90, minWidth: 70, maxWidth: 110,
     cellClass: 'mp-acct-cell',
     valueGetter: (p) => {
       if (p.data?._isTotal) return '';
@@ -781,7 +787,9 @@ export function mkRightColDefs({
  */
 export function mkPosSummaryCols({ numericHdr, pnlCellClass, dirCellClass, aggFmtGrid, pctFmtGrid }) {
   return [
-    { field: 'account',               headerName: 'Account', width: 76,
+    // Width normalized to the canonical algo-page "Account" column (90/70/110,
+    // 2026-11-29 cross-grid width consistency pass) — see mkAcctColTrailing's comment above.
+    { field: 'account',               headerName: 'Account', width: 90, minWidth: 70, maxWidth: 110,
       cellClass: 'ag-col-fill' },
     { field: 'day_pnl',               headerName: 'Day P&L', width: 78,
       type: 'numericColumn', headerClass: numericHdr,
@@ -810,7 +818,9 @@ export function mkPosSummaryCols({ numericHdr, pnlCellClass, dirCellClass, aggFm
  */
 export function mkHoldSummaryCols({ RA, numericHdr, pnlCellClass, dirCellClass, aggFmtGrid, pctFmtGrid }) {
   return [
-    { field: 'account',               headerName: 'Account', width: 76,
+    // Width normalized to the canonical algo-page "Account" column (90/70/110,
+    // 2026-11-29 cross-grid width consistency pass) — see mkAcctColTrailing's comment above.
+    { field: 'account',               headerName: 'Account', width: 90, minWidth: 70, maxWidth: 110,
       cellClass: 'ag-col-fill' },
     { field: 'day_pnl',               headerName: 'Day P&L', width: 78,
       type: 'numericColumn', headerClass: numericHdr,
@@ -1073,7 +1083,9 @@ export function mkNavBreakdownCols({ RA, numericHdr, aggFmtGrid }) {
  */
 export function mkFundsCols({ RA, numericHdr, dirCellClass, aggFmtGrid }) {
   return [
-    { field: 'account',        headerName: 'Account',   width: 76,
+    // Width normalized to the canonical algo-page "Account" column (90/70/110,
+    // 2026-11-29 cross-grid width consistency pass) — see mkAcctColTrailing's comment above.
+    { field: 'account',        headerName: 'Account',   width: 90, minWidth: 70, maxWidth: 110,
       cellClass: 'ag-col-fill' },
     { field: 'cash_total',     headerName: 'Cash',      width: 78,
       type: 'numericColumn', headerClass: numericHdr,
