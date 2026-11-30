@@ -138,9 +138,9 @@ status, thresholds and channels. They change more often than this file does.
 | `market-open-nse` | NSE open notice (fires at 09:15 IST) |
 | `market-preclose-mcx-v2` | MCX pre-close notice (fires 30 min before MCX closes today) |
 | `market-preclose-nonmcx` | NSE pre-close notice (fires 30 min before NSE closes today) |
-| `expiry-day-mcx-preclose-alert` / `expiry-day-nse-preclose-alert` | One per exchange: a held position of that exchange expires today and its close is 65 min away. Lists the positions to close. Active. |
-| `expiry-day-mcx-itm-auto-close` / `expiry-day-nse-itm-auto-close` | One per exchange: 60 min before that exchange's close. Stages HELD closing orders for that exchange only. Active. |
-| `expiry-day-mcx-morning-preview` / `expiry-day-nse-morning-preview` | Once each morning on an expiry day, after that exchange has been open 5 min. Tentative list at opening prices. Active. |
+| `expiry-day-mcx-preclose-alert` / `expiry-day-nse-preclose-alert` | One per exchange: a held position of that exchange expires today and its close is 65 min away. Lists the positions to close — sends nothing when none are left to close. Active. |
+| `expiry-day-mcx-itm-auto-close` / `expiry-day-nse-itm-auto-close` | One per exchange: 60 min before that exchange's close. Stages HELD closing orders for that exchange only; its own reminder also sends nothing when nothing needs closing. Active. |
+| `expiry-day-mcx-morning-preview` / `expiry-day-nse-morning-preview` | Once each morning on an expiry day, after that exchange has been open 5 min. Tentative list at opening prices, naming every held underlying expiring that day even if none need closing yet. Active. |
 | `market-status-report` | Market-status notice |
 | `manual` | Audit trail for every manual ticket or chain order |
 

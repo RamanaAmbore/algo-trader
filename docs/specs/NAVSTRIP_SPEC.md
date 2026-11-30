@@ -4,9 +4,9 @@ Single source of truth for the NavStrip header band behavior across all market s
 and execution modes. The NavStrip is a fixed band pinned below the navbar showing live
 P&L, margin, cash, and holdings aggregates across all broker accounts.
 
-**Version**: 2.1 — 2026-09-29  
+**Version**: 2.2 — 2026-11-30  
 **Owner**: Platform  
-**Linked files**: `frontend/src/lib/PositionStrip.svelte` · `frontend/src/lib/NavBreakdown.svelte` · `frontend/src/lib/BrokerHealthBadge.svelte` · `frontend/src/lib/InfoHint.svelte` · `frontend/src/lib/data/nav.js` · `backend/api/routes/positions.py` · `backend/api/algo/pnl_math.py`
+**Linked files**: `frontend/src/lib/PositionStrip.svelte` · `frontend/src/lib/NavBreakdown.svelte` · `frontend/src/lib/BrokerHealthBadge.svelte` · `frontend/src/lib/InfoHint.svelte` · `frontend/src/lib/data/nav.js` · `backend/api/routes/positions.py` · `backend/api/routes/nav.py` · `backend/api/algo/nav.py` · `backend/api/algo/pnl_math.py`
 
 ---
 
@@ -363,6 +363,49 @@ Every value must match a canonical source to stay in sync with other surfaces.
 | H:1 | `portfolioStore.holdings` (unified SSOT via `portfolioStore.svelte.js`) | Canonical source: computes holdings day P&L via `baseDayPnlForPosition()` using `(ltp − previous_close) × qty`. `previous_close` frozen from `daily_book.ltp` (prior-session settlement LTP, not stale Kite BHAV). Updated on 5s broker refresh + immediate on data invalidation. Consumed via thin shim `holdingsDayPnlStore` (backward-compat wrapper) which delegates `.total` and `.byKey[symbol]` directly to store fields. |
 | H:2 | MarketPulse Holdings grid TOTAL row, Value column | `pulseHoldingsStore` (shared with MarketPulse); three-tier fallback (commit adc5e1f0): (1) `symbolStore ltp × qty` (live SSE tick), (2) `h.last_price × qty` (broker's last seen price, prevents invented value when last_price=0), (3) `h.cur_val` (broker computed value) |
 | H:3 | MarketPulse Holdings grid TOTAL row, P&L column | `_liveHoldingsTotal` ($derived); `(ltp − avg_cost) × qty` from symbolStore, fallback to `h.pnl` |
+
+### NAV aggregate — per-account formula
+
+The firm NAV is the sum of each account's own `nav`. Each account uses the formula its data
+supports, so the firm figure is never driven by one formula for every account.
+
+**SSOT**: `compute_firm_nav()` in [nav.py](backend/api/algo/nav.py). `GET /api/nav/by-account`
+([routes/nav.py](backend/api/routes/nav.py)) returns its `by_account` breakdown directly. The
+frontend does not recompute NAV.
+
+| Account class | Today | `nav` formula | `nav_formula` |
+|---|---|---|---|
+| Covered (real `broker_pnl_history` coverage) | Kite | `holdings_mtm + unrealised_live + cumulative_realized_pnl + cash_flows_net`. Cash excluded. | `v5` |
+| Uncovered (no P&L history sync) | Dhan, Groww | `cash_sod + option_premium + unrealised + realised + holdings_mtm` (v4, unchanged). Cash included. | `v4_fallback` |
+
+**Components**:
+- `holdings_mtm`: Σ `cur_val` (qty × LTP) across holdings. Unchanged from v4.
+- `unrealised_live`: unrealised P&L on open positions (qty ≠ 0). For a covered account, the
+  day-scoped `realised` leg no longer feeds NAV; `cumulative_realized_pnl` replaces it.
+- `cumulative_realized_pnl`: persistent realised P&L per account, from `get_accumulated_pnl()`
+  in `backend/api/algo/pnl_history.py`. Today's realised trades are added from the live positions
+  fetch, because the history sync runs periodically, not intraday.
+- `cash_flows_net`: always 0.0 today. A placeholder for a deposit/withdrawal ledger.
+- `cash` (`cash_sod + option_premium`): informational for a covered account. It is the `nav`
+  ingredient for an uncovered account.
+
+**Rules**:
+- Firm `nav` = Σ of each account's own `nav`.
+- `nav_formula` (`"v5"` or `"v4_fallback"`) is returned per account and shows which formula
+  drove that account's number.
+- `understated` is set only by a genuine data problem: two accounts colliding under account
+  masking, or a fetch failure. Lacking P&L history sync is a valid formula choice, not a flag.
+- `pos_m2m` in `by_account` now always means `unrealised_live`, whichever formula is in use.
+- Collateral has no effect on NAV. Pledged shares are already counted in `holdings_mtm`.
+
+**Known limitations (as of 2026-11-30)**:
+- Realised P&L is gross of brokerage and charges, not net.
+- Kite history is covered only from 2026-04-01 onward. Earlier trading is not in `nav`.
+- Real deposits and withdrawals do not move NAV. `cash_flows_net` is hard-wired to 0.0 until a
+  ledger source exists.
+
+**Invariant**: a covered account's realised P&L must not drop out of NAV when the broker's
+day-scoped field stops returning it. An uncovered account's NAV stays on the v4 formula.
 
 ---
 
@@ -827,3 +870,4 @@ after close (snapshot path). See [DESIGN_GUIDE.md §21.5.5](DESIGN_GUIDE.md) for
 | 2026-09-29 | v2.1 M/C funds aggregation include-not-exclude fix (commit bc7526f9): Real-money defect where any single stale account froze entire cross-account margin/cash totals to a remembered scalar (or 0 on page-load, hiding real capital). Fix: `fundsAggregate.js` helpers (`sumMarginAvail`, `sumMarginTotal`, `sumLiveCashTotal`) now sum every non-TOTAL row actually present, including stale accounts with backend-substituted last-known-good values. Only returns `null` (displays `—` via `fmtMoney`) when `fundRows` is null/empty (genuinely unknown, no poll yet). Backend `FundsRow` fields now `float\|None` to preserve missing-vs-zero distinction (see CLAUDE.md "Alert evaluation and latching"). Updated §7 "Auth outage or broker connection loss" to document new aggregation semantics and distinguish strip-level `ps-stale` poll-failure indicator from per-account `account_stale` row flag. Files: `frontend/src/lib/data/fundsAggregate.js`, `frontend/src/lib/PositionStrip.svelte`, `backend/api/routes/funds.py`, `backend/api/schemas.py`. |
 | 2026-10-04 | InfoHint hover-to-open behavior removed app-wide (commit e4094945) — all info hints are now click-only; NavStrip per-slot hints section updated to match; `showOnHover` prop no longer exists. |
 | 2026-10-04 | InfoHint hover-preview + click-to-pin redesign — hover now shows a transient preview (mirrors OptionsPayoff chart tooltip), click pins the panel open; replaces the pure click-only model from the previous entry; NavBreakdown (value-click) unaffected. |
+| 2026-11-30 | v2.2 NAV aggregate per-account formula (commit `a207434e5`): new §2 subsection "NAV aggregate — per-account formula". Covered accounts (Kite, real `broker_pnl_history` coverage) use v5 (`cumulative_realized_pnl` replaces the day-scoped realised leg, cash excluded); uncovered accounts (Dhan, Groww) use the unchanged v4 formula. `nav_formula` field added per account. `understated` no longer triggers on missing P&L history sync. Known limits: gross of charges, Kite coverage from 2026-04-01, `cash_flows_net` placeholder at 0.0. Files: `backend/api/algo/nav.py`, `backend/api/routes/nav.py`. |
