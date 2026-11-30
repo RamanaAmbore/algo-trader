@@ -66,7 +66,7 @@ from backend.api.algo.derivatives import (
     underlying_ltp_key,
 )
 from backend.api.auth_guard import admin_guard, auth_or_demo_guard
-from backend.api.helpers.snapshot_gate import _any_segment_open
+from backend.api.helpers.snapshot_gate import _any_segment_open, closed_hours_or_broker
 from backend.shared.helpers.ramboq_logger import get_logger
 
 logger = get_logger(__name__)
@@ -2460,6 +2460,93 @@ async def _strategy_fetch_bulk_quote(
     return quote_resp
 
 
+async def _strategy_snapshot_quote_fallback(need_quote: dict) -> dict:
+    """Closed-hours `snapshot_fn` counterpart to `_strategy_fetch_bulk_quote`
+    — reads each needed leg's most recent frozen `daily_book.ltp` instead
+    of calling the live broker (P2-A, 2026-11-29 audit).
+
+    Returns the SAME shape `_price_broker.quote()` would (keyed by
+    `option_quote_key(sym)`, values shaped `{"last_price": None, "ohlc":
+    {"close": <frozen ltp>}}`), so it slots into the existing `_ltp_from_quote()`
+    LTP chain unchanged — it picks up the frozen value via its own `ohlc.close`
+    branch, never `last_price` (that branch is reserved for a genuinely LIVE
+    read, which this is not). A symbol with no daily_book row at all is
+    simply absent from the result — same as an empty `quote_resp` today —
+    so the existing avg_cost/estimated fallbacks in `_strategy_ltp_apply_fallbacks`
+    /`_strategy_build_futures_leg` still apply unchanged for it.
+
+    `kind IN ('positions', 'holdings')` because an F&O leg's own frozen
+    snapshot can be filed under either kind depending on account state;
+    `ltp > 0` excludes a genuinely null/zero capture (same guard every
+    other closed-hours daily_book reader in this codebase already uses).
+    One row per symbol — the latest `captured_at` — via `DISTINCT ON`.
+    """
+    symbols = list(need_quote.values())
+    if not symbols:
+        return {}
+    from sqlalchemy import text as _sa_text
+    from backend.api.database import async_session
+
+    out: dict = {}
+    try:
+        async with async_session() as session:
+            result = await session.execute(
+                _sa_text(
+                    "SELECT DISTINCT ON (symbol) symbol, ltp "
+                    "FROM daily_book "
+                    "WHERE symbol = ANY(:syms) AND kind IN ('positions', 'holdings') "
+                    "AND ltp IS NOT NULL AND ltp > 0 "
+                    "ORDER BY symbol, captured_at DESC"
+                ),
+                {"syms": symbols},
+            )
+            rows = result.all()
+    except Exception as e:
+        logger.warning(f"Strategy snapshot-quote fallback failed: {e}")
+        return {}
+    by_sym = {r[0]: float(r[1]) for r in rows}
+    for quote_key, sym in need_quote.items():
+        ltp = by_sym.get(sym)
+        if ltp is not None:
+            out[quote_key] = {"last_price": None, "ohlc": {"close": ltp}}
+    return out
+
+
+async def _strategy_fetch_quote_gated(
+    need_quote: dict,
+    _price_broker,
+    underlying: str,
+) -> dict:
+    """Closed-hours gate wrapper around `_strategy_fetch_bulk_quote` (P2-A,
+    2026-11-29 audit) — `/strategy-analytics` used to call `broker.quote()`
+    directly on every 5s poll with no market-hours gate at all, unlike
+    every other data route in this codebase (CLAUDE.md: "every new data
+    route MUST use" `closed_hours_or_broker()`). Routes through the
+    canonical gate: broker_fn only while the relevant exchange segment is
+    open; the frozen `daily_book.ltp` snapshot (`_strategy_snapshot_quote_fallback`)
+    otherwise — never a live broker round-trip while closed.
+
+    `segment_exchanges` is the single exchange this basket actually
+    trades on (strategies are single-underlying/single-expiry — v1
+    validation in `_strategy_collect_leg_metadata` already enforces one
+    root), resolved via the same `is_mcx_underlying()` check the rest of
+    this function's caller already uses — never the blanket
+    "all segments" default, so an MCX basket gates on MCX's own close,
+    not NSE's.
+    """
+    if not need_quote:
+        return {}
+    gate_exchange = "MCX" if is_mcx_underlying(underlying) else "NFO"
+    data, _source = await closed_hours_or_broker(
+        gate_exchange,
+        snapshot_fn=lambda: _strategy_snapshot_quote_fallback(need_quote),
+        broker_fn=lambda: _strategy_fetch_bulk_quote(need_quote, _price_broker),
+        segment_exchanges=[gate_exchange],
+        route_key="strategy_analytics",
+    )
+    return data
+
+
 async def _strategy_resolve_spot_impl(
     data: "StrategyRequest",
     parsed_by_sym: dict,
@@ -3177,7 +3264,9 @@ class OptionsController(Controller):
         _price_broker = get_market_data_broker()
 
         # Bulk quote — richer than ltp(); includes ohlc.close for off-hours.
-        quote_resp = await _strategy_fetch_bulk_quote(need_quote, _price_broker)
+        # Gated via closed_hours_or_broker() (P2-A, 2026-11-29 audit) — never
+        # a live broker round-trip while the underlying's segment is closed.
+        quote_resp = await _strategy_fetch_quote_gated(need_quote, _price_broker, underlying)
 
         # ── 2. Resolve spot ───────────────────────────────────────────
         S, _spot_src, spot_prev_close, _spot_anchor = await _strategy_resolve_spot_impl(
