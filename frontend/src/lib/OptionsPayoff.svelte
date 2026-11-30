@@ -263,6 +263,23 @@
     };
   });
 
+  /** P2-B fix follow-up (2026-11-29, operator-caught regression): true
+   *  when `spot` falls within the curve's own DATA range — the exact
+   *  array `interpAt()` (above) interpolates over — NOT `sMin`/`sMax`
+   *  (the VISIBLE zoom/pan window the dart/pill guards elsewhere
+   *  correctly use, since those are on-chart SVG markers that should
+   *  hide once scrolled out of view). The Mark P&L/Exp P&L text
+   *  readouts live in the stats panel, off the chart entirely — using
+   *  `sMin`/`sMax` for them meant a drag-pan or zoom away from the
+   *  current spot hid these numbers even though the underlying data
+   *  was still perfectly in-range, a regression introduced by the
+   *  original P2-B commit and caught only after it shipped. */
+  const _spotInDataRange = $derived.by(() => {
+    const src = adjustedPayoff;
+    if (!src.length || spot == null || !Number.isFinite(spot)) return false;
+    return spot >= src[0].spot && spot <= src[src.length - 1].spot;
+  });
+
   // Multi-leg charts pass `breakevens` array; single-leg charts pass
   // a scalar. Normalise to an array so the render code is one path;
   // undefined / empty falls through to no markers.
@@ -1127,12 +1144,15 @@
           </span>
         </div>
       {/if}
-      <!-- P2-B fix (2026-11-29 audit): Mark P&L / MARK ADJ / Exp P&L now
-           share the EXACT same `spot >= sMin && spot <= sMax` suppression
-           the expiry dart (`{#if curveAtSpot != null && spot >= sMin &&
-           spot <= sMax}`, below) and the Exp P&L pill (same condition)
-           already use — not a new, independently-derived guard. Before
-           this fix, these text readouts had NO such guard at all: when
+      <!-- P2-B fix (2026-11-29 audit; corrected same day after an
+           operator-caught regression): Mark P&L / MARK ADJ / Exp P&L
+           now suppress when `spot` falls outside the curve's own DATA
+           range (`_spotInDataRange`, declared with `curveAtSpot` above)
+           — NOT `sMin`/`sMax` (the dart/pill's VISIBLE zoom/pan window;
+           an earlier version of this fix wrongly reused that condition
+           here too, which hid these off-chart text readouts on a mere
+           drag-pan/zoom even though the data was still in-range). Before
+           this fix, these text readouts had NO range guard at all: when
            `payoffSpot` falls outside the backend curve's own grid range
            (e.g. a degenerate/fallback spot the backend anchored the grid
            around, while the live front-month price is a real but
@@ -1140,8 +1160,9 @@
            (derivativesMath.js) CLAMPS to the nearest grid edge rather
            than returning null — so a real-looking ₹ number kept
            printing here while the dart/pill were already correctly
-           hidden, visibly disagreeing with them. -->
-      {#if curveAtSpot && spot >= sMin && spot <= sMax}
+           hidden (via their own, legitimately view-window-based guard),
+           visibly disagreeing with them. -->
+      {#if curveAtSpot && _spotInDataRange}
         {#if curveAtSpot.today_value != null}
         <div class="ps-row">
           <span class="ps-k" bind:this={_psHintAnchor.pnl} role="button" tabindex="0"

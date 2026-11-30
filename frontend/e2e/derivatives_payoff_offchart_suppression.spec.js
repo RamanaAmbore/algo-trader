@@ -145,4 +145,102 @@ test.describe('Payoff chart — off-chart spot suppresses text readouts too (P2-
     // regression from this change).
     await expect(page.locator('.payoff-exp-pill-text')).toHaveCount(0);
   });
+
+  test('zoomed/panned-away view does NOT hide Mark P&L / Exp P&L when the data is still in-range (regression guard)', async ({ page }) => {
+    // Same-day follow-up regression: an earlier version of the P2-B fix
+    // (above) reused `sMin`/`sMax` — the VISIBLE zoom/pan window — for
+    // these text readouts too. That hid Mark P&L/Exp P&L on a mere
+    // drag-pan/zoom away from the current spot, even though the spot
+    // was still perfectly inside the curve's own DATA range. The guard
+    // now uses `_spotInDataRange` (adjustedPayoff's own first/last
+    // `.spot`) instead — unaffected by the view window.
+    await page.clock.install({ time: new Date(PRE_FREEZE_ISO) });
+    await loginAsAdmin(page);
+    await blockLiveTicks(page);
+
+    const row = {
+      tradingsymbol: SYM, symbol: SYM, account: ACCOUNT,
+      quantity: 1, average_price: 100, last_price: 120,
+      pnl: 0, realised: 0, unrealised: 777,
+      overnight_quantity: 1, day_buy_quantity: 0, day_sell_quantity: 0,
+      day_buy_value: 0, day_sell_value: 0,
+    };
+    await page.route('**/api/positions**', (route) => {
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(positionsBody([row])) });
+    });
+    await page.route('**/api/instruments**', (route) => {
+      route.fulfill({
+        status: 200, contentType: 'application/json',
+        body: JSON.stringify({ cycle_date: '2026-06-01', count: 1, items: [{ s: SYM, e: 'MCX', t: 'CE', ls: 1, ts: 0.10, u: UNDERLYING, x: EXPIRY_ISO, k: 400 }] }),
+      });
+    });
+    await page.route('**/api/holdings**', (route) => {
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ rows: [], summary: [], refreshed_at: new Date().toISOString(), source: 'snapshot', as_of: null }) });
+    });
+    await page.route('**/api/watchlist**', (route) => {
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ watchlists: [], symbols: [] }) });
+    });
+    // Forced live spot (320) sits near the LEFT edge of a WIDE curve
+    // grid (300-700) — still comfortably inside the data range.
+    const IN_RANGE_SPOT = 320;
+    await page.route('**/api/quote/batch', async (route) => {
+      let keys = [];
+      try { keys = JSON.parse(route.request().postData() || '{}').keys || []; } catch { /* ignore */ }
+      const items = keys.map((k) => {
+        const [exchange, tradingsymbol] = String(k).split(':');
+        return { exchange, tradingsymbol, ltp: IN_RANGE_SPOT, close: IN_RANGE_SPOT };
+      });
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items }) });
+    });
+    await page.route('**/api/options/strategy-analytics**', (route) => {
+      const pts = [300, 500, 700].map((spot) => ({ spot, today_value: 555, expiry_value: 555 }));
+      route.fulfill({
+        status: 200, contentType: 'application/json',
+        body: JSON.stringify({
+          underlying: UNDERLYING, spot: 500, spot_prev_close: 500,
+          spot_anchor_contract: `${UNDERLYING}_TEST_SPOT_ANCHOR`, spot_source: 'futures',
+          legs: [{ symbol: SYM, qty: 1, strike: 400, opt_type: 'CE', greeks: { delta: 0.5, gamma: 0.01, theta: -0.3, vega: 0.2, rho: 0.01 } }],
+          payoff: pts, risk: { breakevens: [] }, breakevens: [],
+          pnl_at_spot: 555, exp_pnl_at_spot: 555,
+          dte: 8, iv: 0.3, aggregate_greeks: { delta: 1.0, gamma: 0.01, theta: -0.3, vega: 0.2, rho: 0.01 },
+        }),
+      });
+    });
+
+    await page.goto(`/admin/derivatives?u=${UNDERLYING}`, { waitUntil: 'domcontentloaded' });
+
+    const overlay = page.locator('.payoff-stats');
+    await expect(overlay).toBeVisible({ timeout: 20_000 });
+    const legsChip = overlay.locator('.ps-row', { has: page.locator('.ps-k', { hasText: 'LEGS' }) }).locator('.ps-v');
+    await expect(legsChip).toHaveText('1', { timeout: 15_000 });
+
+    const markRowBefore = overlay.locator('.ps-row', { has: page.locator('.ps-k', { hasText: 'Mark P&L' }) });
+    await expect(markRowBefore).toHaveCount(1);
+
+    // Zoom in tightly around the chart's RIGHT edge (viewBox x≈650, far
+    // from spot=320's own x-position near the left edge) — several wheel
+    // events, each narrowing the window by ~20% (matches `onWheel`'s own
+    // `factor = e.deltaY > 0 ? 1.25 : 1/1.25` for a zoom-IN direction).
+    const svg = page.locator('svg.payoff-svg').first();
+    const box = await svg.boundingBox();
+    if (!box) throw new Error('payoff svg bounding box not found');
+    const VIEWBOX_W = 720;
+    const targetViewBoxX = 650; // near the right edge of the plot area
+    const clientX = box.x + (targetViewBoxX / VIEWBOX_W) * box.width;
+    const clientY = box.y + box.height / 2;
+    for (let i = 0; i < 20; i++) {
+      await svg.dispatchEvent('wheel', { deltaY: -500, clientX, clientY });
+    }
+
+    // Confirm a zoom genuinely took effect (not a no-op).
+    await expect(page.getByRole('button', { name: 'Reset zoom' })).toBeVisible({ timeout: 5_000 });
+
+    // Mark P&L / Exp P&L must STILL be present — spot=320 is still
+    // inside the curve's DATA range (300-700), even though it's now
+    // outside the zoomed-in VIEW window around 650.
+    const markRowAfter = overlay.locator('.ps-row', { has: page.locator('.ps-k', { hasText: 'Mark P&L' }) });
+    const expRowAfter = overlay.locator('.ps-row', { has: page.locator('.ps-k', { hasText: 'Exp P&L' }) });
+    await expect(markRowAfter).toHaveCount(1);
+    await expect(expRowAfter).toHaveCount(1);
+  });
 });
