@@ -429,3 +429,19 @@ class TestPnlByAccountMonthAdminUnmask:
             result = await _call(result=canned, is_admin=True)
         assert result.charges_account_totals == {"ZG0790": 500.0}
         assert result.net_account_totals == {"ZG0790": 29500.0}
+
+
+class TestPnlByAccountMonthResponseDocstringAccuracy:
+    """2026-11-29 audit fix — `available_accounts`/`available_months`'
+    docstring used to claim they're "what the Account/Month multiselects
+    populate their own option lists from", stale since 120468ec8 and
+    ca0a107dc removed both multiselects from the frontend Historical
+    Performance container. Guards against the claim resurfacing."""
+
+    def test_docstring_no_longer_claims_a_multiselect_populates_from_these_fields(self):
+        doc = PnlByAccountMonthResponse.__doc__ or ""
+        assert "multiselects populate their own option" not in doc
+
+    def test_docstring_states_the_current_api_completeness_rationale(self):
+        doc = PnlByAccountMonthResponse.__doc__ or ""
+        assert "API completeness" in doc

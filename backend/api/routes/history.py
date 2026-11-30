@@ -318,9 +318,14 @@ class PnlByAccountMonthResponse(msgspec.Struct):
     headers for the CURRENTLY FILTERED table (derived from `cells`
     itself, so they can never disagree with what's actually rendered).
     `available_accounts`/`available_months` are the FULL, unfiltered
-    set — this is what the Account/Month multiselects populate their own
-    option lists from, so narrowing the filter never also narrows what
-    the operator can pick next. `segment_cells` is the per-segment
+    set. 2026-11-29: the frontend container was flattened into a plain
+    Account×Month row list with no Month picker and no container-local
+    Account picker of its own (it reuses the page-level
+    `AccountMultiSelect`, whose own option list comes from
+    positions/holdings/funds row data, not from this response) — so
+    neither field is read by the frontend to populate a picker today.
+    They remain for API completeness/other callers, same rationale as
+    `charges_*`/the combined Net fields below. `segment_cells` is the per-segment
     breakdown behind each account's Commodities/Derivatives/Equity
     columns — see `_PnlBySegmentCell`'s own docstring. `segment_net_cells`
     (2026-11-29) is its per-segment NET sibling — same shape, each
