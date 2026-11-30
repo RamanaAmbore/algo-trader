@@ -2010,6 +2010,32 @@
   background: linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)), var(--grid-pin-bg-base, #1d2a44);
 }
 
+/* .grid-sticky-header-bg (2026-11-29 audit fix) — the same
+   opaque-composite idea as `.grid-pin-bg` above, sized for a
+   `position: sticky` TABLE/GRID HEADER rather than a pinned column: it
+   layers `--grid-header-bg` (the shared translucent header tint, 65%
+   alpha) over an opaque floor, so rows scrolling underneath a sticky
+   header never show through it — the exact bug class the Derivatives
+   Legs grid's own `.cand-headrow` rule fixed first (+page.svelte,
+   "CORRECTION 2026-11-29, audit finding #3" comment) and admin/audit's
+   `.audit-table th` repeats here, fixed the same way.
+
+   Specificity note: this selector is deliberately DOUBLED
+   (`.grid-sticky-header-bg.grid-sticky-header-bg`, same trick as
+   `.scroll-x.scroll-x` below) to reach (0,2,0) — enough to beat both
+   `.algo-table thead th`'s (0,1,2) and a Svelte-scoped
+   `.some-table th.svelte-hash`-shaped rule's class count. The CALLER
+   still has to remove any competing `background` declaration from its
+   OWN scoped `th` rule (a doubled selector wins the SAME-property
+   fight only when nothing else declares that property with an equal or
+   higher class count) — admin/audit/+page.svelte's fix does this. */
+.grid-sticky-header-bg.grid-sticky-header-bg {
+  background:
+    linear-gradient(var(--grid-header-bg), var(--grid-header-bg)),
+    var(--grid-pin-bg-base, #1d2a44);
+}
+
+
 /* ── SVG chart grid lines — canonical look, keyed off --algo-slate ───────
    Applied via class= on SVG <line> elements across ALL algo SVG charts
    (PriceChart, EquityCurve, NavTab, OptionsPayoff, PnlAnalysis, dashboard

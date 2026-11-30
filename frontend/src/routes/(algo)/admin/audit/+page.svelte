@@ -324,16 +324,16 @@
   <table class="algo-table audit-table">
     <thead>
       <tr>
-        <th>Time (IST)</th>
-        <th>Actor</th>
-        <th>Role</th>
-        <th>Category</th>
-        <th>Action</th>
-        <th>Target</th>
-        <th class="audit-th-narrow">Status</th>
-        <th>Summary</th>
-        <th class="audit-th-narrow">Request ID</th>
-        <th>Client IP</th>
+        <th class="grid-sticky-header-bg">Time (IST)</th>
+        <th class="grid-sticky-header-bg">Actor</th>
+        <th class="grid-sticky-header-bg">Role</th>
+        <th class="grid-sticky-header-bg">Category</th>
+        <th class="grid-sticky-header-bg">Action</th>
+        <th class="grid-sticky-header-bg">Target</th>
+        <th class="audit-th-narrow grid-sticky-header-bg">Status</th>
+        <th class="grid-sticky-header-bg">Summary</th>
+        <th class="audit-th-narrow grid-sticky-header-bg">Request ID</th>
+        <th class="grid-sticky-header-bg">Client IP</th>
       </tr>
     </thead>
     <tbody>
@@ -422,7 +422,18 @@
     color: var(--text-muted);
     font-weight: 800; letter-spacing: 0.06em;
     text-transform: uppercase;
-    background: rgba(15, 23, 42, 0.65);
+    /* `background` REMOVED here (2026-11-29 audit fix) — this rule's own
+       0.65-alpha navy was translucent, so rows scrolling underneath this
+       `position: sticky` header showed through it (the exact bug class
+       the Derivatives Legs grid's `.cand-headrow` fixed first). Each
+       `<th>` now carries the shared `.grid-sticky-header-bg` class
+       (app.css), which layers the same tint over an opaque floor. Its
+       doubled selector `.grid-sticky-header-bg.grid-sticky-header-bg`
+       (specificity 0,2,0) beats BOTH the global `.algo-table thead th`
+       rule (0,1,2) and this scoped rule's own Svelte-hash-boosted class
+       count for the background property specifically — but only because
+       this rule no longer declares `background` itself. Do not re-add a
+       `background` here without re-reading that comment. */
     position: sticky; top: 0;
   }
   .audit-th-narrow { width: 5rem; }
