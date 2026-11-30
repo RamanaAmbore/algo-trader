@@ -366,6 +366,15 @@
   // without needing its own reactive dependency.
   let _lastPositionsTotal = /** @type {any[]} */ ([]);
   let _lastHoldingsTotal  = /** @type {any[]} */ ([]);
+  // Same fix, extended (audit 2026-11-29) to the two Summary grids —
+  // these previously wrote `pinnedBottomRowData` straight from
+  // `applyAccountFilter()` with no `onFilterChanged` re-apply at all,
+  // so their TOTAL row silently kept showing the unfiltered grand
+  // total under Search. Invisible only because Search happens to be
+  // hidden on the public page for these two grids (`showGridControls`)
+  // — fixed structurally here so it isn't left to rely on that.
+  let _lastHoldingsSummaryTotal  = /** @type {any[]} */ ([]);
+  let _lastPositionsSummaryTotal = /** @type {any[]} */ ([]);
   /** Apply pinnedBottomRowData, hiding the TOTAL row entirely whenever
    *  ANY grid filter is active (quick filter, column filter, or floating
    *  filter) — ag-Grid's pinned rows are immune to its own filtering by
@@ -1238,9 +1247,11 @@
     const pSum = _splitByTotal(rawPositionsSummary.filter(_keepAcct));
     const fSplit = _splitByTotal(rawFunds.filter(_keepAcct));
     updateGrid(holdingsSummaryGrid, hSum.body);
-    holdingsSummaryGrid.setGridOption('pinnedBottomRowData', hSum.total);
+    _lastHoldingsSummaryTotal = hSum.total;
+    _applyPinnedTotal(holdingsSummaryGrid, _lastHoldingsSummaryTotal);
     updateGrid(positionsSummaryGrid, pSum.body);
-    positionsSummaryGrid.setGridOption('pinnedBottomRowData', pSum.total);
+    _lastPositionsSummaryTotal = pSum.total;
+    _applyPinnedTotal(positionsSummaryGrid, _lastPositionsSummaryTotal);
     // Seed tick-flash baseline before pushing to detail grids. First call
     // per key seeds baseline (no flash on mount). threshold=0.001 prevents
     // false flashes on identical values.
@@ -1387,14 +1398,21 @@
     // needed — but _agGridReady triggers the loading-placeholder swap).
     await tick();
 
-    holdingsSummaryGrid  = makeGrid(holdingsSummaryEl,  holdingsSummaryCols);
+    holdingsSummaryGrid  = makeGrid(holdingsSummaryEl,  holdingsSummaryCols, [], null, {
+      // Same bypass fix as holdingsAllGrid/positionsAllGrid below — the
+      // Summary grids' own TOTAL row previously had no onFilterChanged
+      // re-apply at all (audit 2026-11-29).
+      onFilterChanged: () => _applyPinnedTotal(holdingsSummaryGrid, _lastHoldingsSummaryTotal),
+    });
     holdingsAllGrid      = makeGrid(holdingsAllEl,      holdingsCols, [], (r) => openOrderTicket(r, 'holdings'), {
       // Pinned TOTAL row bypass fix — re-apply on every filter change
       // (quick filter via the header symbol search, or a column/floating
       // filter), not just on the next data poll.
       onFilterChanged: () => _applyPinnedTotal(holdingsAllGrid, _lastHoldingsTotal),
     });
-    positionsSummaryGrid = makeGrid(positionsSummaryEl, positionsSummaryCols);
+    positionsSummaryGrid = makeGrid(positionsSummaryEl, positionsSummaryCols, [], null, {
+      onFilterChanged: () => _applyPinnedTotal(positionsSummaryGrid, _lastPositionsSummaryTotal),
+    });
     positionsAllGrid     = makeGrid(positionsAllEl,     positionsCols, [], (r) => openOrderTicket(r, 'positions'), {
       // 2026-10-17 fix (found via self-audit while fixing the same bug
       // class in MarketPulse — see `_pairGroupPostSort`): used to call
@@ -1851,6 +1869,11 @@
       // this file's own Playwright spec) see every cell regardless of
       // scroll position.
       suppressColumnVirtualisation: true,
+      // Same pinned-TOTAL-row bypass fix as the Breakdown grids above
+      // (audit 2026-11-29) — this grid's own Search box drives
+      // `quickFilterText` (below), which previously left the pinned
+      // TOTAL row showing the unfiltered grand total regardless.
+      onFilterChanged: () => _applyPinnedTotal(histPnlGrid, _histPinnedRows),
     });
   });
 
@@ -1862,7 +1885,10 @@
     if (!histPnlGrid) return;
     try {
       histPnlGrid.setGridOption('rowData', _histRows);
-      histPnlGrid.setGridOption('pinnedBottomRowData', _histPinnedRows);
+      // Route through the shared helper (not a direct setGridOption)
+      // so a data refresh that lands while Search is already active
+      // doesn't blindly re-show the unfiltered TOTAL row.
+      _applyPinnedTotal(histPnlGrid, _histPinnedRows);
     } catch (_) {}
   });
 

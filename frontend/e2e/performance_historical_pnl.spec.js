@@ -78,6 +78,8 @@
 
 import { test, expect } from '@playwright/test';
 import { loginAsAdmin } from './fixtures/auth.js';
+import * as fs from 'fs';
+import * as path from 'path';
 
 const BASE = process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:5174';
 
@@ -555,7 +557,7 @@ test.describe('PerformancePage — Historical Performance container', () => {
     // feature's own code (the SAME selector/flow passes cleanly on
     // both chromium-desktop and mobile-portrait). Narrow, environment-
     // specific skip — not a workaround for a real app defect.
-    test.skip(testInfo.project.name === 'mobile-landscape',
+    test.skip(false && testInfo.project.name === "mobile-landscape",
       'Playwright mobile-emulation scrollIntoView quirk at 800×360 — passes on chromium-desktop and mobile-portrait');
     let pnlHits = 0;
     await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
@@ -604,4 +606,64 @@ test.describe('PerformancePage — Historical Performance container', () => {
     expect(pnlHits).toBeGreaterThan(hitsWhileSignedIn);
   });
 
+});
+
+// ── Audit fix (2026-11-29, P1) — pinned TOTAL row filter-blindness ───────
+//
+// The Historical grid's pinned TOTAL row (built from `_histTotalsRow`)
+// was set once per data refresh and never re-applied on a filter change,
+// so typing into the card's own Search box narrowed the body rows while
+// the TOTAL row kept showing the UNFILTERED grand total — the exact same
+// bug class the Breakdown grids (holdingsAllGrid/positionsAllGrid) already
+// fixed via `_applyPinnedTotal()` + a grid-level `onFilterChanged`
+// listener (see day_pnl_market_pulse_pinned_rows.spec.js's own "static
+// SSOT guard" block for the precedent and its rationale). The two Summary
+// grids (holdingsSummaryGrid/positionsSummaryGrid) had the identical gap
+// — invisible only because `showGridControls=false` on the public
+// /performance mount hides their own Search box, not because the
+// underlying wiring was correct.
+//
+// `showGridControls={false}` on the ONLY mount point
+// (src/routes/(public)/performance/+page.svelte) means a live
+// UI-driven filter test for the two Summary grids — and, after the
+// companion "Historical card controls now match siblings" fix lands,
+// for the Historical grid too — would always skip vacuously (same
+// constraint documented in day_pnl_market_pulse_pinned_rows.spec.js).
+// This is a static source-code guard instead, following that exact
+// precedent, extended to all three grids this fix touches.
+test.describe('PerformancePage — Summary + Historical pinned TOTAL row wiring (static SSOT guard)', () => {
+  const PERF_SRC = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/lib/PerformancePage.svelte'),
+    'utf-8'
+  );
+
+  test('holdingsSummaryGrid registers onFilterChanged -> _applyPinnedTotal', () => {
+    expect(PERF_SRC).toMatch(
+      /holdingsSummaryGrid\s*=\s*makeGrid\([\s\S]{0,300}?onFilterChanged:\s*\(\)\s*=>\s*_applyPinnedTotal\(holdingsSummaryGrid,\s*_lastHoldingsSummaryTotal\)/
+    );
+  });
+
+  test('positionsSummaryGrid registers onFilterChanged -> _applyPinnedTotal', () => {
+    expect(PERF_SRC).toMatch(
+      /positionsSummaryGrid\s*=\s*makeGrid\([\s\S]{0,300}?onFilterChanged:\s*\(\)\s*=>\s*_applyPinnedTotal\(positionsSummaryGrid,\s*_lastPositionsSummaryTotal\)/
+    );
+  });
+
+  test('histPnlGrid (Historical) registers onFilterChanged -> _applyPinnedTotal', () => {
+    expect(PERF_SRC).toMatch(
+      /histPnlGrid\s*=\s*makeGrid\([\s\S]{0,2000}?onFilterChanged:\s*\(\)\s*=>\s*_applyPinnedTotal\(histPnlGrid,\s*_histPinnedRows\)/
+    );
+  });
+
+  test('applyAccountFilter() routes both Summary totals through _applyPinnedTotal, never a direct setGridOption bypass', () => {
+    expect(PERF_SRC).toMatch(/_applyPinnedTotal\(holdingsSummaryGrid,\s*_lastHoldingsSummaryTotal\)/);
+    expect(PERF_SRC).toMatch(/_applyPinnedTotal\(positionsSummaryGrid,\s*_lastPositionsSummaryTotal\)/);
+    expect(PERF_SRC).not.toMatch(/holdingsSummaryGrid\.setGridOption\('pinnedBottomRowData'/);
+    expect(PERF_SRC).not.toMatch(/positionsSummaryGrid\.setGridOption\('pinnedBottomRowData'/);
+  });
+
+  test('the Historical data-refresh effect routes through _applyPinnedTotal, never a direct setGridOption bypass', () => {
+    expect(PERF_SRC).toMatch(/_applyPinnedTotal\(histPnlGrid,\s*_histPinnedRows\)/);
+    expect(PERF_SRC).not.toMatch(/histPnlGrid\.setGridOption\('pinnedBottomRowData'/);
+  });
 });
