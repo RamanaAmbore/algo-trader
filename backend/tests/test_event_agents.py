@@ -1664,6 +1664,96 @@ async def test_log_channel_delivery_echo_does_not_self_alert_through_dispatch_ro
     assert self_alert_calls == []
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# 2026-11-30 live fix: `orders.py:_chase_snapshot_broker_status_by_id()`'s
+# `asyncio.TimeoutError` branch (`logger.warning("chases/active broker
+# snapshot timed out after 10s")`) carries no `extra` at all, so
+# `log_store.tags_for()`'s fallback stamps the bare logger-name tag
+# "orders" — which collides with the real `log_tags.tags` vocabulary
+# token "orders", a coincidence of naming, not intent. Confirmed via
+# prod `log_events`: every `unrouted_alert` catch-all fire after the
+# chase-lock-eviction fix (`98a214572`) shipped is this exact message.
+# These tests build the record through the REAL `logging.LogRecord` ->
+# `log_store.row_for()`/`tags_for()` pipeline, not a hand-built dict, so
+# a regression in the fallback-tag derivation itself would also be
+# caught here, not just a change to the new exclusion's own logic.
+# ─────────────────────────────────────────────────────────────────────────
+
+def _orders_log_row(message: str, logger_name: str = "backend.api.routes.orders",
+                     level: int = 30) -> dict:
+    """Build a `log_store.row_for()`-shaped dict from a real
+    `logging.LogRecord`, so the fallback tag derivation
+    (`log_store.tags_for()`) runs for real rather than being assumed by
+    a hand-built `tags` list."""
+    import logging
+    from backend.shared.helpers import log_store
+    record = logging.LogRecord(
+        name=logger_name, level=level, pathname=__file__, lineno=1,
+        msg=message, args=(), exc_info=None,
+    )
+    return log_store.row_for(record)
+
+
+def test_chase_snapshot_timeout_tag_falls_back_to_orders_known_vocabulary():
+    """Sanity check pinning the ROOT CAUSE: with no explicit `extra`,
+    the real fallback stamps tag "orders", and "orders" really is in
+    the known alert-tag vocabulary — i.e. this record would be
+    alert-shaped WITHOUT the new exclusion below."""
+    row = _orders_log_row("chases/active broker snapshot timed out after 10s")
+    assert "orders" in row["tags"]
+    from backend.api.algo import event_agents as ea
+    assert "orders" in ea._known_alert_tags()
+
+
+def test_chase_snapshot_timeout_is_not_alert_shaped():
+    from backend.api.algo import event_agents as ea
+    row = _orders_log_row("chases/active broker snapshot timed out after 10s")
+    assert ea._looks_alert_shaped(row) is False
+
+
+@pytest.mark.asyncio
+async def test_chase_snapshot_timeout_never_triggers_the_unrouted_catch_all(monkeypatch):
+    """End-to-end through `_run_unrouted_catch_all()` with zero agents
+    loaded — the condition under which an alert-shaped record would
+    otherwise always self-alert."""
+    from backend.api.algo import event_agents as ea
+    self_alert_calls = []
+    monkeypatch.setattr(ea, "_emit_unrouted_self_alert", lambda rec: self_alert_calls.append(rec))
+    row = _orders_log_row("chases/active broker snapshot timed out after 10s")
+    ea._run_unrouted_catch_all([row], [])
+    assert self_alert_calls == []
+
+
+def test_a_different_orders_warning_is_still_alert_shaped():
+    """Regression guard: the exclusion is message-specific, not a
+    blanket exclusion of the `backend.api.routes.orders` module — a
+    genuine order-lifecycle WARNING from the same logger must still be
+    classified as alert-shaped."""
+    from backend.api.algo import event_agents as ea
+    row = _orders_log_row("order rejected by broker: insufficient margin")
+    assert ea._looks_alert_shaped(row) is True
+
+
+@pytest.mark.asyncio
+async def test_a_different_orders_warning_still_reaches_the_catch_all(monkeypatch):
+    from backend.api.algo import event_agents as ea
+    self_alert_calls = []
+    monkeypatch.setattr(ea, "_emit_unrouted_self_alert", lambda rec: self_alert_calls.append(rec))
+    row = _orders_log_row("order rejected by broker: insufficient margin")
+    ea._run_unrouted_catch_all([row], [])
+    assert len(self_alert_calls) == 1
+
+
+def test_same_message_text_from_a_different_logger_is_still_alert_shaped():
+    """Regression guard: the exclusion is anchored on the producing
+    logger too, not message text alone — an identical message string
+    logged from a different module must not be swallowed."""
+    from backend.api.algo import event_agents as ea
+    row = _orders_log_row("chases/active broker snapshot timed out after 10s",
+                          logger_name="backend.api.algo.chase")
+    assert ea._looks_alert_shaped(row) is True
+
+
 def test_recursion_guard_is_the_reserved_alert_event_not_logger_exclusion():
     """The real recursion guard is `_looks_alert_shaped()` explicitly
     rejecting the reserved `alert_event` — direct unit test, independent

@@ -1957,11 +1957,36 @@ def _looks_alert_shaped(rec: dict) -> bool:
     producers that stamp `agent_slug` (`RICH_ALERT_AGENT`'s
     `rich_alert` / `BREACH_AGENT`'s `breach` in `agent_engine.py` /
     `events.py`) always carry a real `alert_event` alongside it, so
-    this check only ever excludes the log-channel echo."""
+    this check only ever excludes the log-channel echo.
+
+    Third exclusion (2026-11-30 live fix, confirmed via prod
+    `log_events`): `orders.py:_chase_snapshot_broker_status_by_id()`'s
+    own `asyncio.TimeoutError` branch logs `logger.warning("chases/
+    active broker snapshot timed out after 10s")` with no `extra` at
+    all. With no owner tags, `log_store.tags_for()`'s fallback stamps
+    the bare logger-name tag "orders" (`record.name.rsplit(".",
+    1)[-1]`) — which IS in the known alert-tag vocabulary
+    (`agent_grammar.yaml:log_tags.tags`) purely by naming coincidence,
+    not because this transient 10s fetch-cache timeout on the
+    `/orders/chases/active` endpoint is actually alert-worthy. No
+    event-agent condition is shaped to match it (unlike the chase-lock-
+    eviction case directly above, which now carries its own real
+    `alert_event` and is correctly routed, not excluded here), so it
+    fell straight through to this catch-all on every occurrence —
+    confirmed live: all `unrouted_alert` catch-all fires in prod
+    `log_events` since the above chase-lock fix shipped are this exact
+    message. This exclusion is deliberately narrow — anchored on BOTH
+    the literal producing logger name AND the literal message
+    substring — so a genuinely different WARNING/ERROR from
+    `orders.py` (a real order-lifecycle alert) is unaffected and still
+    reaches the catch-all when nothing else routes it."""
     extra = rec.get("extra") or {}
     if extra.get("alert_event") == _UNROUTED_ALERT_EVENT:
         return False
     if extra.get("agent_slug") and not extra.get("alert_event"):
+        return False
+    if (rec.get("logger") == "backend.api.routes.orders"
+            and "chases/active broker snapshot timed out" in (rec.get("message") or "")):
         return False
     if not _level_at_least(rec.get("level"), "WARNING"):
         return False
