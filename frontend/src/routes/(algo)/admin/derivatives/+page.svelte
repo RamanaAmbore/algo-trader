@@ -8374,6 +8374,28 @@
     overflow-x: auto;
     margin-top: 0;
     border-top: none;
+    /* 2026-11-29 audit finding #7 — this grid has a pinned column
+       (`.byund-und`), so it has the same scrollbar-overlap risk the
+       Legs grid's own `.cand-scroll` fix (d7baec414) addressed, but
+       never got the fix itself. That commit only removed `.cand-
+       scroll`'s OWN `scrollbar-color`/`-width` declaration, assuming
+       the browser default (`auto`) would then apply — but the root
+       `(algo)/+layout.svelte` sets `scrollbar-color`/`-width: thin` on
+       `:global(.algo-content *)`, which matches THIS element directly
+       (not merely through inheritance), so removing a declaration that
+       was never here in the first place changes nothing: a live
+       computed-style check confirms this element still resolves
+       `thin`/non-auto. In Chromium, a non-`auto` `scrollbar-color`
+       disables `::-webkit-scrollbar` styling and can substitute a
+       zero-gutter overlay scrollbar that paints over row content — the
+       same bug class. This selector (scoped, so it compiles with this
+       component's own hash class appended — 2 class-selector tokens,
+       vs. the layout's `:global(...)` single class) is already higher
+       specificity than that ambient rule regardless of stylesheet load
+       order, confirmed by the same live check reading `auto` once this
+       is added. */
+    scrollbar-color: auto;
+    scrollbar-width: auto;
   }
   .byund-grid {
     display: grid;
@@ -8709,6 +8731,24 @@
     max-height: 22rem;
     margin-top: 0;
     border-top: none;
+    /* 2026-11-29 audit finding #7 — d7baec414 (below) removed THIS
+       element's own unconditional `scrollbar-color`/`-width`
+       declaration, reasoning that the browser default (`auto`) would
+       then apply. It does not: the root `(algo)/+layout.svelte` sets
+       `scrollbar-color`/`-width: thin` on `:global(.algo-content *)`,
+       which matches `.cand-scroll` directly (not merely through
+       inheritance) — removing a declaration that was never shadowing
+       that ambient rule changes nothing. A live computed-style check
+       confirmed this element still resolved `thin`/non-auto after that
+       fix, reopening the exact Chromium
+       overlay-scrollbar-substitution risk the fix believed it closed.
+       This selector is scoped (compiles with this component's own
+       hash class appended, 2 class-selector tokens) — already higher
+       specificity than the layout's single-class `:global(...)` rule
+       regardless of load order, confirmed by the same live check
+       reading `auto` once this is added. */
+    scrollbar-color: auto;
+    scrollbar-width: auto;
   }
   /* Scrollbar styling — operator: "add scroll bars so that newly
      added columns get the space required in legs". Bumped from
@@ -8745,7 +8785,22 @@
      every browser that DOES support `::-webkit-scrollbar` (Chromium,
      WebKit/Safari) now gets ONLY the pseudo-element rules, which this
      project's own live measurement confirms are honored (and reserve
-     real space) once `scrollbar-color`/`scrollbar-width` are absent. */
+     real space) once `scrollbar-color`/`scrollbar-width` are absent.
+     CORRECTION (2026-11-29, audit finding #7): "once scrollbar-color/
+     scrollbar-width are absent" was never actually true for THIS
+     element in Chromium — `(algo)/+layout.svelte`'s `:global(.algo-
+     content *)` sets both unconditionally on every descendant,
+     `.cand-scroll` included, so removing this element's OWN
+     declaration (this commit) just exposed that ambient one
+     underneath, confirmed by a live `getComputedStyle` probe reading
+     `thin`/non-`auto` AFTER this fix shipped. The base `.cand-scroll`
+     rule above now carries an explicit, unconditional `scrollbar-
+     color: auto; scrollbar-width: auto;` to actually neutralize that
+     ambient rule in Chromium/WebKit (Firefox still gets its own
+     colored-thin override from the `@supports` block below, which
+     wins there on source-order at equal specificity) — that is the
+     change that actually closes this gap; this comment's own history
+     is kept for the record. */
   @supports not selector(::-webkit-scrollbar) {
     .cand-scroll {
       scrollbar-width: auto;

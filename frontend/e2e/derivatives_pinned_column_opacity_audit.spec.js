@@ -504,3 +504,71 @@ test.describe('Fix 6 (P2) — .cand-eq / .cand-draft always beat the zebra-strip
     }
   });
 });
+
+test.describe('Fix 7 (P1) — .cand-scroll / .byund-scroll scrollbar-color genuinely resolves auto in Chromium', () => {
+  test('source: both scroll wrappers set an unconditional scrollbar-color/-width: auto, outside the Firefox-only @supports block', () => {
+    const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+
+    // Anchor on the base rule specifically (not the fullscreen-variant
+    // or `:global(...) .cand-scroll` compound selectors elsewhere in
+    // this file, which also contain the literal substring ".cand-scroll {").
+    const candIdx = src.indexOf('\n  .cand-scroll {');
+    expect(candIdx, '.cand-scroll base rule not found').toBeGreaterThan(-1);
+    const candBlock = src.slice(candIdx, src.indexOf('\n  }', candIdx));
+    expect(candBlock, '.cand-scroll base rule must set scrollbar-color/-width: auto unconditionally')
+      .toMatch(/scrollbar-color:\s*auto;\s*\n\s*scrollbar-width:\s*auto;/);
+
+    const byundBlock = src.slice(src.indexOf('.byund-scroll {'), src.indexOf('\n  }', src.indexOf('.byund-scroll {')));
+    expect(byundBlock, '.byund-scroll must set scrollbar-color/-width: auto unconditionally')
+      .toMatch(/scrollbar-color:\s*auto;\s*\n\s*scrollbar-width:\s*auto;/);
+
+    // The Firefox-only override must still exist, unconditionally
+    // targeting .cand-scroll, and must still come AFTER the base rule
+    // in source order (same-specificity tie-break — Firefox's colored
+    // thin scrollbar must still win there).
+    const supportsIdx = src.indexOf('@supports not selector(::-webkit-scrollbar)');
+    expect(supportsIdx).toBeGreaterThan(src.indexOf('.cand-scroll {'));
+    expect(src.slice(supportsIdx, supportsIdx + 200)).toMatch(/scrollbar-width:\s*auto;\s*\n\s*scrollbar-color:\s*var\(--algo-amber-border\)/);
+  });
+
+  test('live: .cand-scroll and .byund-scroll resolve scrollbar-color/-width to auto (not the ambient layout thin/amber value)', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const d = await page.evaluate(() => {
+      const get = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return { scrollbarColor: cs.scrollbarColor, scrollbarWidth: cs.scrollbarWidth };
+      };
+      return { cand: get('.cand-scroll'), byund: get('.byund-scroll') };
+    });
+    expect(d.cand, '.cand-scroll not found').toBeTruthy();
+    expect(d.cand.scrollbarColor).toBe('auto');
+    expect(d.cand.scrollbarWidth).toBe('auto');
+    expect(d.byund, '.byund-scroll not found').toBeTruthy();
+    expect(d.byund.scrollbarColor).toBe('auto');
+    expect(d.byund.scrollbarWidth).toBe('auto');
+  });
+
+  // .opt-kv-greeks / .opt-kv-risk carry the SAME ambient `thin`/amber
+  // scrollbar-color (confirmed live, by direct investigation: both
+  // resolve the identical `rgba(251, 191, 36, 0.45) rgba(148, 163, 184,
+  // 0.08)` / `thin` the Legs/Snapshot grids had before this fix) — but
+  // neither has a `grid-pin-sticky` pinned column (confirmed by source
+  // grep: no match in either card's markup), so there is no scrolled
+  // content for an overlay scrollbar to paint OVER in the first place.
+  // Per the audit's own instruction, these are left unfixed on purpose,
+  // not overlooked — pinned the structural absence here so this stays
+  // a deliberate decision, not silent.
+  test('source: .opt-kv-greeks / .opt-kv-risk have no pinned column, so no scrollbar-overlap risk to fix', () => {
+    const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+    const greeksMarkupIdx = src.indexOf('opt-kv opt-kv-greeks');
+    const riskMarkupIdx = src.indexOf('opt-kv opt-kv-risk');
+    expect(greeksMarkupIdx).toBeGreaterThan(-1);
+    expect(riskMarkupIdx).toBeGreaterThan(-1);
+    // Scan a generous window after each card's opening tag for any
+    // grid-pin-sticky pinned cell — none should exist in either.
+    expect(src.slice(greeksMarkupIdx, greeksMarkupIdx + 4000)).not.toContain('grid-pin-sticky');
+    expect(src.slice(riskMarkupIdx, riskMarkupIdx + 4000)).not.toContain('grid-pin-sticky');
+  });
+});
