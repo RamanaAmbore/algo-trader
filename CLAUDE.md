@@ -1453,8 +1453,13 @@ Follow-up to the 90% entry above: this agent also covers `EXPIRY_CLOSE`, not onl
   unresolved row from the session is `CANCEL_FAILED`, `_exp_verify_cancel_failed_leg()` re-checks broker truth
   (`get_broker_order_truth`/`apply_order_truth`). Terminal → no longer blocking. Still resting with no active chase, or truth
   unavailable → stays blocking and alerts (action-required, `bypass_gates=True`, deduped per row for the process lifetime).
-- **Known residual, open.** A cancelled (not released) EXPIRY_CLOSE HELD row has no cancel-suppression and reappears at the
-  next re-scan. It is staged as HELD only, never a live order.
+- **Fixed 2026-11-24 (audit finding #1).** A cancelled (not released) EXPIRY_CLOSE HELD row now goes through
+  `_al_agent_close_recently_cancelled_this_session()` (reusing the AGENT_CLOSE mechanism, `expiry.py:1434-1457`) before
+  re-staging, so it no longer blindly reappears at the next re-scan. Residual: this check is not product-aware
+  (unlike its sibling in-flight check two lines above it, which is) — cancelling one product's (e.g. NRML) leg can
+  silently suppress re-staging a different product's (e.g. MIS) leg of the same symbol/side for the rest of the
+  session, with only a `logger.info` line and no alert (`actions_live.py` cancel-suppression SQL filter has no
+  `product` column match). Narrow, not yet fixed.
 - **`chase_tiers.py` extracted** as a zero-import tier table, so `order_hold.py:_floor_minutes_for_tier()` reads the same
   table as `orders_helpers.py:_live_chase_config()` without pulling litestar/msgspec into its import graph.
 - Tests: `test_expiry_close_release_part_c.py`, `test_expiry_close_release_e2e.py` (real condition → real action → real staging
