@@ -3,7 +3,7 @@
   import { page } from '$app/state';
   import { onMount, onDestroy, setContext } from 'svelte';
   import { get } from 'svelte/store';
-  import { authStore, visibleInterval, executionMode, connStatus, startConnStatusPoller, startMarketStatusPoller, brokerHealthStore, startBrokerHealthPoller, activityModal, openActivityModal, closeActivityModal, setHibernationIdleMinutes, openOrderTicketModal, chartModal, openChartModal, chaseActiveCount, chaseDrawerOpen } from '$lib/stores';
+  import { authStore, visibleInterval, executionMode, connStatus, startConnStatusPoller, startMarketStatusPoller, brokerHealthStore, startBrokerHealthPoller, activityModal, openActivityModal, closeActivityModal, setHibernationIdleMinutes, openOrderTicketModal, chartModal, openChartModal, chaseActiveCount, chaseDrawerOpen, kickChasePoll } from '$lib/stores';
   import ActivityLogModal from '$lib/ActivityLogModal.svelte';
   import ChartModal from '$lib/ChartModal.svelte';
   import {
@@ -775,6 +775,14 @@
   $effect(() => {
     if ($chaseDrawerOpen) {
       _chaseDrawerLayerId = pushLayer(() => { chaseDrawerOpen.set(false); });
+      // Opening the drawer doesn't itself refresh ChaseCard's data — the
+      // persistent instance below may still be sitting out whatever's
+      // left of its own idle-slowed 15-30s poll cadence (see
+      // `chasePollKick`'s doc comment in $lib/stores.js). Force an
+      // immediate poll on open so a chase that started during that idle
+      // window shows up right away instead of after a stale "No active
+      // chases" read.
+      kickChasePoll();
     } else if (_chaseDrawerLayerId) {
       popLayer(_chaseDrawerLayerId);
       _chaseDrawerLayerId = null;
