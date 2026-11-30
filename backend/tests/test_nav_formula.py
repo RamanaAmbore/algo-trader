@@ -25,7 +25,12 @@ import pytest
 from backend.api.algo.nav import (
     _funds_from_df,
     _positions_from_df,
+    _positions_legs_from_df,
+    _positions_unrealised_only_from_df,
+    _positions_realised_only_from_df,
     _holdings_from_df,
+    _resolve_net_cash_flows,
+    _count_missing_trading_sessions,
 )
 
 
@@ -684,3 +689,172 @@ class TestNavZeroQuantityGuard:
             f"positions_mtm={positions_mtm:.2f}, expected 1000.00 "
             "(qty=0 position excluded, protects against F&O notional bugs)"
         )
+
+
+# ---------------------------------------------------------------------------
+# Tests: v5 split functions — the GOLD26NOV125000PE regression fix
+#
+# v4's `_positions_from_df` summed unrealised[qty!=0] + realised (ungated)
+# in one combined leg. v5 drops `realised` out of the NAV positions term
+# entirely (replaced by `cumulative_realized_pnl`, fed by
+# `_fetch_realized_pnl_phase`) — these tests pin that
+# `_positions_unrealised_only_from_df` / `_positions_realised_only_from_df`
+# correctly split the SAME underlying computation
+# (`_positions_legs_from_df`) `_positions_from_df` itself delegates to, so
+# `_positions_from_df`'s own (unchanged) behaviour above is never silently
+# duplicated or diverged from.
+# ---------------------------------------------------------------------------
+
+class TestPositionsLegsSplit:
+    """`_positions_legs_from_df` is the single shared computation; the two
+    v5 split functions and the legacy combined `_positions_from_df` must
+    never independently diverge from it."""
+
+    def test_legs_from_df_matches_combined_sum(self):
+        df = pd.DataFrame([
+            {"account": "ZG0790", "symbol": "NIFTY50", "quantity": 10.0,
+             "unrealised": 1000.0, "realised": 0.0},
+            {"account": "ZG0790", "symbol": "GOLD26NOV125000PE", "quantity": 0.0,
+             "unrealised": 0.0, "realised": -353500.0},
+        ])
+        unr, real, accts = _positions_legs_from_df(df)
+        combined, accts2 = _positions_from_df(df)
+        assert math.isclose(unr, 1000.0, abs_tol=0.01)
+        assert math.isclose(real, -353500.0, abs_tol=0.01)
+        assert math.isclose(combined, unr + real, abs_tol=0.01)
+        assert set(accts) == set(accts2) == {"ZG0790"}
+
+    def test_unrealised_only_drops_realised_leg(self):
+        """The GOLD26NOV125000PE regression case: a same-day full exit
+        (quantity=0) carries a large realised loss that must NOT leak into
+        the v5 `unrealised_live` term — that leg is now exclusively fed by
+        `_fetch_realized_pnl_phase`'s `cumulative_realized_pnl`."""
+        df = pd.DataFrame([
+            {"account": "ZG0790", "symbol": "GOLD26NOV125000PE", "quantity": 0.0,
+             "unrealised": 0.0, "realised": -353500.0},
+            {"account": "ZG0790", "symbol": "BANKNIFTY", "quantity": 10.0,
+             "unrealised": 1500.0, "realised": 0.0},
+        ])
+        unrealised_live, accts = _positions_unrealised_only_from_df(df)
+        assert math.isclose(unrealised_live, 1500.0, abs_tol=0.01), (
+            f"unrealised_live={unrealised_live:.2f}, expected 1500.00 — the "
+            "realised loss on the closed GOLD26NOV125000PE leg must not "
+            "appear here under v5"
+        )
+        assert set(accts) == {"ZG0790"}
+
+    def test_realised_only_isolates_todays_realised_leg(self):
+        df = pd.DataFrame([
+            {"account": "ZG0790", "symbol": "GOLD26NOV125000PE", "quantity": 0.0,
+             "unrealised": 0.0, "realised": -353500.0},
+            {"account": "ZG0790", "symbol": "BANKNIFTY", "quantity": 10.0,
+             "unrealised": 1500.0, "realised": 0.0},
+        ])
+        today_realised, accts = _positions_realised_only_from_df(df)
+        assert math.isclose(today_realised, -353500.0, abs_tol=0.01)
+        assert set(accts) == {"ZG0790"}
+
+    def test_empty_df_both_split_functions_return_zero(self):
+        unr, accts1 = _positions_unrealised_only_from_df(pd.DataFrame())
+        real, accts2 = _positions_realised_only_from_df(pd.DataFrame())
+        assert unr == 0.0 and real == 0.0
+        assert accts1 == [] and accts2 == []
+
+    def test_split_functions_sum_to_combined_when_every_row_is_qty_zero_or_clean(self):
+        """`unrealised_only + realised_only == _positions_from_df` holds
+        when every nonzero-`realised` row is also `quantity == 0` (the
+        same-day-full-exit case) — there is no still-open row with its
+        own nonzero realised to gate out."""
+        df = pd.DataFrame([
+            {"account": "ZG0790", "symbol": "A", "quantity": 5.0, "unrealised": 200.0, "realised": 0.0},
+            {"account": "DH6847", "symbol": "B", "quantity": 0.0, "unrealised": 0.0, "realised": -75.0},
+            {"account": "DH6847", "symbol": "C", "quantity": -3.0, "unrealised": -40.0, "realised": 0.0},
+        ])
+        unr, _ = _positions_unrealised_only_from_df(df)
+        real, _ = _positions_realised_only_from_df(df)
+        combined, _ = _positions_from_df(df)
+        assert math.isclose(unr + real, combined, abs_tol=0.01)
+
+    def test_realised_only_gates_out_a_still_open_partial_exit(self):
+        """DELIBERATE divergence from `_positions_from_df` (v4's own
+        ungated contract, unchanged): a still-OPEN position (quantity !=
+        0) with its own nonzero `realised` (a prior partial exit) is
+        EXCLUDED from `_positions_realised_only_from_df` — see that
+        function's own docstring for why unconditionally re-adding this
+        value every day the position stays open would double-count it
+        against `broker_pnl_history`'s already-synced historical sum.
+        `_positions_from_df` (v4, unchanged) still includes it — the two
+        functions are NOT expected to sum back to the legacy combined
+        value in this specific shape, unlike the clean case above."""
+        df = pd.DataFrame([
+            {"account": "ZG0790", "symbol": "A", "quantity": 5.0, "unrealised": 200.0, "realised": 50.0},
+        ])
+        unr, _ = _positions_unrealised_only_from_df(df)
+        real, accts = _positions_realised_only_from_df(df)
+        combined, _ = _positions_from_df(df)
+        assert math.isclose(unr, 200.0, abs_tol=0.01)
+        assert math.isclose(real, 0.0, abs_tol=0.01), (
+            "a still-open position's partial-exit realised must be "
+            "gated out of the v5 fallback leg, even though v4's "
+            "combined _positions_from_df still includes it"
+        )
+        assert math.isclose(combined, 250.0, abs_tol=0.01)
+        assert accts == ["ZG0790"]
+
+
+# ---------------------------------------------------------------------------
+# Tests: _resolve_net_cash_flows — v5 forward-ready stub
+# ---------------------------------------------------------------------------
+
+class TestCountMissingTradingSessions:
+    """`_fetch_realized_pnl_phase`'s freshness-gap counter must count real
+    TRADING SESSIONS, never bare calendar days — a plain `(today -
+    max_end).days` would falsely flag every Monday (and every day after
+    a multi-day holiday break) as an understated gap, even though no
+    session was actually missed over a weekend."""
+
+    def test_friday_to_monday_is_zero_missing_sessions(self):
+        from datetime import date
+        # Coverage ends Friday 2026-11-27; today is Monday 2026-11-30.
+        # Only Sat/Sun fall strictly between — zero real trading sessions.
+        assert _count_missing_trading_sessions(date(2026, 11, 27), date(2026, 11, 30)) == 0
+
+    def test_same_day_coverage_is_zero(self):
+        from datetime import date
+        assert _count_missing_trading_sessions(date(2026, 11, 29), date(2026, 11, 29)) == 0
+
+    def test_midweek_gap_counts_real_weekdays_only(self):
+        from datetime import date
+        # Tue 2026-11-24 -> Fri 2026-11-27: Wed 25, Thu 26 strictly between.
+        assert _count_missing_trading_sessions(date(2026, 11, 24), date(2026, 11, 27)) == 2
+
+    def test_weekend_coverage_end_still_excludes_weekend_days(self):
+        from datetime import date
+        # Coverage ends Saturday; today is the following Wednesday.
+        # Sun, Mon, Tue strictly between — Mon/Tue are the only real
+        # trading-day gaps (2), Sunday is excluded.
+        assert _count_missing_trading_sessions(date(2026, 11, 28), date(2026, 12, 2)) == 2
+
+
+class TestResolveNetCashFlows:
+    """Always returns 0.0 today — no real deposit/withdrawal classification
+    logic exists yet (see the function's own docstring for the honest
+    caveat about the "Funds auto-settled to the primary bank account"
+    ledger row this does NOT yet classify)."""
+
+    @pytest.mark.asyncio
+    async def test_always_returns_zero_today(self):
+        from datetime import date as _date
+        result = await _resolve_net_cash_flows("ZG0790", _date(2026, 11, 30))
+        assert result == 0.0
+        assert isinstance(result, float)
+
+    @pytest.mark.asyncio
+    async def test_returns_zero_for_any_account_or_date(self):
+        from datetime import date as _date
+        for acct, d in [
+            ("DH3747", _date(2026, 1, 1)),
+            ("GR87DF", _date(2026, 12, 31)),
+            ("", _date(2026, 6, 15)),
+        ]:
+            assert await _resolve_net_cash_flows(acct, d) == 0.0

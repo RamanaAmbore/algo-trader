@@ -1,43 +1,130 @@
 """
 NAV calculation — firm-level daily aggregate.
 
-NAV (v4) = Σ (cash_sod + option_premium)  across all funded accounts
-         + Σ position.unrealised          across open positions
-         + Σ holding.cur_val              across all holdings
+NAV = Σ by_account[account]["nav"]   — EACH account's own, correctly
+                                        chosen per-account formula (see
+                                        below), summed across every
+                                        funded account.
 
-Why v4 replaces v3:
+PER-ACCOUNT FORMULA CHOICE (2026-11-30, operator-approved — this is the
+actual fix, not an implementation detail):
 
-  • v3 added `used_margin` back to cash to undo broker_funds.net's
-    subtraction. That double-counted any futures SPAN margin that's
-    *already* embedded in position.unrealised (broker's M2M reflects
-    the funded margin requirement; adding the cash form of it again
-    inflates NAV). Audit Sprint E confirmed via account-level
-    reconciliation against `kite.profile().net`.
-  • v4 uses `option_premium` only — the sum of long-option premiums
-    paid (operator-verified spec). Cash side becomes
-    `cash_sod + option_premium`, leaving futures margin to flow
-    purely through position.unrealised.
+  • COVERED account (real `broker_pnl_history` coverage exists — today:
+    Kite accounts) uses the v5 formula, cash EXCLUDED:
 
-Operator framework (unchanged across v3 → v4):
+        nav(account) = holding.cur_val
+                      + position.unrealised (qty != 0)
+                      + cumulative_realized_pnl(account)
+                      + cash_flows_net(account)
+
+  • UNCOVERED account (no `broker_pnl_history` coverage at all, a mask
+    collision, or the coverage query itself failing this cycle — today:
+    every Dhan/Groww account) uses the OLD v4 formula, cash INCLUDED,
+    VERBATIM:
+
+        nav(account) = (cash_sod + option_premium)
+                      + (position.unrealised (qty != 0) + position.realised)
+                      + holding.cur_val
+
+  Why per-account, not firm-wide: an earlier version of this redesign
+  applied the v5 formula to EVERY account, firm-wide, unconditionally.
+  For an account with no `broker_pnl_history` coverage, that was a
+  REGRESSION relative to v4 — see "Why v5 replaces v4" below for the bug
+  v5 fixes, then read this paragraph for the bug THAT fix introduced: v4
+  did not lose a closed position's realized P&L for such an account,
+  because it already hit real broker cash (`cash_total`); v5-firm-wide
+  EXCLUDED that cash from `nav` while having no persistent realized-P&L
+  record to fall back to for that account — so the exact loss v5 exists
+  to stop losing was, for an uncovered account, lost a SECOND, different
+  way. The per-account branch above restores the OLD v4 math, in full,
+  for exactly the accounts that have no persistent record to rely on
+  instead — see `_nav_account_row()` for the implementation and
+  `_fetch_realized_pnl_phase()` for how `covered` is resolved per
+  account (including the mask-collision and coverage-query-failure
+  edge cases, which are flagged `_UNDERSTATED_TAG`; genuinely having
+  no coverage at all is NOT flagged — it is a deliberate, equally-valid
+  formula choice for that account, not a degraded state).
+
+Why v5 replaces v4's single `positions_mtm` term, for a COVERED account
+(2026-11-30, operator-approved):
+
+  v4's `positions_mtm` term summed `unrealised[qty!=0] + realised`
+  (ungated) — the `realised` leg is the BROKER'S own DAY-SCOPED
+  realized P&L for that position. Once a position closes and rolls off
+  the broker's response the next trading day, that row (and its
+  `realised` figure) simply stops being returned — it is not carried
+  forward anywhere in the v4 formula EXCEPT implicitly, via the fact
+  that it already hit real broker cash, which v4's `cash_total`
+  (`cash_sod + option_premium`) captures as a byproduct of cash
+  actually moving. Confirmed via live prod data: GOLD26NOV125000PE had
+  a running loss of −₹3,53,500 in `daily_book` as of 2026-11-22; by
+  2026-11-27 the position closed and the symbol disappeared from
+  `daily_book` entirely. v4's `cash_total` already carries that loss
+  forward (cash is real), so v4 does NOT lose it — but it does so only
+  because `cash_total` happens to track cumulative cash movements, not
+  because the formula has an explicit, auditable "cumulative realized
+  P&L" term. v5 makes that term explicit and persistent, sourced from
+  `broker_pnl_history` (Kite Console / Dhan backfill), rather than
+  leaning on cash's incidental memory of it.
+
+  v5 formula, by component:
+
+  • `holdings_mtm` — UNCHANGED from v4 (`_holdings_from_df`). Σ cur_val
+    (qty × LTP) across all holdings.
+  • `unrealised_live` — the OPEN-positions-only leg of v4's old
+    `positions_mtm` (`unrealised[qty!=0]`). The `realised` leg that
+    used to live here is DELIBERATELY DROPPED — it is replaced by the
+    `cumulative_realized_pnl` term below, which never loses it once
+    the position rolls off the broker's response.
+  • `cumulative_realized_pnl` — the FIRM-WIDE, NEVER-LOST realized P&L
+    per account, computed from `backend/api/algo/pnl_history.py`'s
+    `get_accumulated_pnl()` (reused, not reinvented — that function's
+    own docstring explains why a bare `SUM(realized_pnl)` would
+    double-count a re-pulled month). TODAY's own realized trades are
+    folded in from the SAME positions fetch's `realised` column
+    (`_positions_realised_only_from_df`), since `broker_pnl_history` is
+    synced periodically, never intraday-live. See
+    `_fetch_realized_pnl_phase()`'s own docstring for the exact
+    coverage/freshness/fallback rules. This term is informational for
+    EVERY account (always computed, always returned), but it ONLY
+    drives `nav` for a COVERED account — see the per-account formula
+    choice above. For an account with no `broker_pnl_history` coverage
+    at all (today: every Dhan/Groww account — Dhan has no P&L-statement
+    API endpoint at all, and Groww is not synced yet), this term still
+    falls back to ONLY today's day-scoped `positions.realised` for
+    DISPLAY, but that account's `nav` uses the v4 fallback instead — see
+    above. This is a deliberate, equally-valid, currently-permanent
+    per-account formula choice for Dhan/Groww today, NOT flagged
+    `_UNDERSTATED_TAG` for that reason alone.
+  • `cash_flows_net` — a forward-looking placeholder for real investor
+    capital deposit/withdrawal tracking. See `_resolve_net_cash_flows()`'s
+    own docstring — it ALWAYS returns 0.0 today; there is no real
+    deposit/withdrawal ledger data to read yet.
+
+  `cash_total` (the OLD v4 cash term, `cash_sod + option_premium`) is
+  STILL COMPUTED and STILL RETURNED at the top level, as an
+  INFORMATIONAL AGGREGATE — summed across every account regardless of
+  which formula actually drove that account's own `nav`. Inside
+  `by_account[...]["cash"]` it is ALSO always informational — but for
+  an uncovered account it additionally feeds that SAME account's own
+  `nav` directly, via the v4-fallback branch above. This was a
+  deliberate choice between "keep cash_total purely informational
+  firm-wide" and "repurpose the field firm-wide" (both were offered as
+  acceptable by the operator-approved spec) — the per-account branch
+  above is the resolution: `cash_total`/`cash` stay informational-only
+  at the AGGREGATE and COVERED-account level, while silently also being
+  the correct `nav` ingredient for an UNCOVERED account specifically.
+
+Operator framework carried over from v3/v4, UNCHANGED for the two
+terms that still apply:
 
   • Collateral has zero impact on NAV. Pledged stock is the SAME
     stock already counted in holdings.cur_val — including
     funds.collateral would double-count it.
-  • Cash spent on options is captured by adding `option_premium`
-    back: the broker debits cash when you buy a long option, then
-    surfaces the premium under `util option_premium`. Adding it
-    back means the long-option leg is reflected via
-    position.unrealised (M2M re-valuation) without losing the cost
-    basis.
-  • Only M2M unrealized gains/losses move NAV. Positions
-    contribute their unrealised field (LTP-avg)×qty — the broker's
-    pre-computed open-position P&L. Holdings contribute cur_val
-    (qty × LTP). Neither term double-counts the cash spent on
-    them; that cash converted into the position/holding at cost,
-    and cur_val / unrealised captures the M2M re-valuation.
-  • Holdings qty × LTP: you DO own the shares, so the full
-    mark-to-market value is your wealth. Pledged shares are
-    already counted via funds.net (haircut collateral), so
+  • Only M2M unrealized gains/losses move NAV via the open-positions
+    leg. Holdings contribute cur_val (qty × LTP) — you DO own the
+    shares, so the full mark-to-market value is your wealth. Pledged
+    shares are already counted via funds.net (haircut collateral), so
     non-pledged holdings are what fetch_holdings returns.
 
 LTPs come from the same fallback chain the strategy unrealised
@@ -54,16 +141,27 @@ Caller responsibility:
   MCX's own 23:30 close); the operator can also trigger via the admin
   endpoint for ad-hoc recompute / backfill.
 
-SSOT (2026-09 NAV consolidation): this module is now the ONLY place
-the v4 formula is computed, firm-level AND per-account
+SSOT (2026-09 NAV consolidation, carried forward into v5 and its
+2026-11-30 per-account correction): this module is the ONLY place the
+formula is computed, firm-level AND per-account
 (`compute_firm_nav()["by_account"]`). The frontend no longer
-maintains a parallel implementation — `frontend/src/lib/data/nav.js`'s
-`navRowForAccount`/`navByAccount` (which had already drifted: missing
-the `realised` term, no unrealised qty!=0 gate, no holdings
-ticker-rescue fallback) were removed in favour of
-`GET /api/nav/by-account` (backend/api/routes/nav.py), which returns
-this module's own `by_account` breakdown directly. Any future formula
-revision only needs to change this file.
+maintains a parallel implementation — `GET /api/nav/by-account`
+(backend/api/routes/nav.py) returns this module's own `by_account`
+breakdown directly. Any future formula revision only needs to change
+this file. `by_account`'s `cash`/`pos_m2m`/`holdings_mtm`/`nav` keys are
+UNCHANGED in shape from v4 (every existing consumer — the route, the
+frontend's `frontend/src/lib/data/nav.js`, `auth.py`'s public
+firm-nav route, `investor.py`, `background.py`'s NAV log lines — keeps
+working with no caller-side change needed); `pos_m2m`'s MEANING
+changed (now `unrealised_live` only, ALWAYS — regardless of which
+formula drives that account's `nav`) and `cash`'s role is now DUAL:
+purely informational for a covered account, but also the correct `nav`
+ingredient for an uncovered account (see the per-account formula choice
+above). Three NEW keys — `cumulative_realized_pnl`, `cash_flows_net`
+(informational, firm-level and per-account) and `nav_formula`
+(per-account only, `"v5"` or `"v4_fallback"`) — are additive: present
+in `by_account` (and the first two also at the top level) for any
+future consumer, but not read by any pre-v5 route/struct.
 """
 
 from __future__ import annotations
@@ -174,19 +272,28 @@ def _funds_null_cash_accounts(df) -> list[str]:
     )
 
 
-def _positions_from_df(df) -> tuple[float, list[str]]:
-    """Vectorized extraction of (positions_mtm, accounts) from a positions DataFrame.
+def _positions_legs_from_df(df) -> tuple[float, float, list[str]]:
+    """Vectorized extraction of (unrealised_sum, realised_sum, accounts)
+    from a positions DataFrame — the shared core both `_positions_from_df`
+    (v4, kept for backward compat / tests — see its own docstring) and the
+    v5 split functions `_positions_unrealised_only_from_df` /
+    `_positions_realised_only_from_df` build on, so the two legs are
+    computed in exactly ONE vectorized pass regardless of which caller
+    wants which slice.
 
-    NAV wants `current_total_profit` (lifetime total, per pnl_math.py SSOT),
-    NOT the baseline-diff Day P&L — summed as two legs:
       - unrealised: only for rows where quantity != 0 (broker-computed M2M —
         avoids the F&O notional-vs-value bug; legitimately 0 on flat rows).
       - realised: summed UNGATED (no qty filter). A same-day full exit has
-        quantity == 0 but its realised P&L is exactly the value that used to
-        go missing from NAV — gating it on qty != 0 silently dropped it.
+        quantity == 0 but its realised P&L is exactly the value that used
+        to go missing from v4's NAV if this leg were dropped entirely —
+        gating it on qty != 0 would silently drop it. v5 moves this leg
+        OUT of the NAV positions term and into `cumulative_realized_pnl`
+        (see nav.py's module docstring) — this function itself is
+        unchanged; only which caller does what with the realised leg
+        differs.
     """
     if df is None or df.empty:
-        return 0.0, []
+        return 0.0, 0.0, []
 
     lf = pl.from_pandas(df, nan_to_null=True)
 
@@ -208,10 +315,111 @@ def _positions_from_df(df) -> tuple[float, list[str]]:
 
     # Unrealised only where qty != 0 (matches original per-row guard);
     # realised summed ungated — see docstring.
-    mtm = float(
+    sums = lf.select(
+        pl.when(qty_col != 0.0).then(unr_col).otherwise(pl.lit(0.0)).sum().alias("unr"),
+        real_col.sum().alias("real"),
+    )
+    unr_total = float(sums["unr"][0] or 0.0)
+    real_total = float(sums["real"][0] or 0.0)
+
+    accounts: list[str] = []
+    if "account" in lf.columns:
+        accounts = (
+            lf.filter(
+                pl.col("account").is_not_null()
+                & (pl.col("account").cast(str) != "")
+            )
+            .select(pl.col("account").cast(str).unique())
+            .to_series()
+            .to_list()
+        )
+
+    return unr_total, real_total, accounts
+
+
+def _positions_from_df(df) -> tuple[float, list[str]]:
+    """Vectorized extraction of (positions_mtm, accounts) from a positions
+    DataFrame — the v4 combined leg (`unrealised[qty!=0] + realised`
+    ungated). KEPT, UNCHANGED IN BEHAVIOUR, for backward compatibility and
+    its existing test coverage (`test_nav_formula.py`, `test_nav_by_account.py`)
+    — v5's `compute_firm_nav()` no longer calls this directly; it calls the
+    two split functions below instead (`_positions_unrealised_only_from_df`
+    feeds the NAV `unrealised_live` term, `_positions_realised_only_from_df`
+    feeds the day-scoped-realised leg of `cumulative_realized_pnl`'s
+    fallback — see nav.py's module docstring and
+    `_fetch_realized_pnl_phase()`). Delegates to the shared
+    `_positions_legs_from_df()` so there is exactly one vectorized
+    computation of both legs, never two independently-maintained copies.
+    """
+    unr, real, accounts = _positions_legs_from_df(df)
+    return unr + real, accounts
+
+
+def _positions_unrealised_only_from_df(df) -> tuple[float, list[str]]:
+    """v5: the OPEN-positions-only leg of the old combined `_positions_from_df`
+    — `unrealised[qty!=0]`, with the `realised` leg DROPPED (it is replaced
+    by `cumulative_realized_pnl`, fed in part by
+    `_positions_realised_only_from_df` below). Same signature shape as
+    `_positions_from_df` so `_accumulate_by_account()` can reuse it
+    identically."""
+    unr, _real, accounts = _positions_legs_from_df(df)
+    return unr, accounts
+
+
+def _positions_realised_only_from_df(df) -> tuple[float, list[str]]:
+    """v5: the SAME-DAY-FULL-EXIT realised leg only — `realised` summed
+    ONLY for rows where `quantity == 0`. Feeds
+    `_fetch_realized_pnl_phase()`'s fallback/freshness-gap addition, never
+    the NAV `unrealised_live` term.
+
+    DELIBERATELY NOT the ungated `realised` leg `_positions_legs_from_df`
+    computes for `_positions_from_df` (v4's own contract, unchanged) —
+    `positions.realised` is NOT a "today only" delta; per the broker's
+    own semantics (confirmed via `_positions_from_df`'s own pre-existing
+    docstring, which calls `realised + unrealised` the position's
+    lifetime `current_total_profit`), `realised` accumulates across every
+    session a still-OPEN position (quantity != 0) has had a partial exit,
+    reset only once that position fully flattens. A still-open position
+    with a nonzero `realised` (a prior partial exit) would therefore
+    re-report the SAME already-synced amount on EVERY subsequent day it
+    stays open — and `_fetch_realized_pnl_phase()` would ADD that on top
+    of `broker_pnl_history`'s historical sum every single day, double-
+    counting it for as long as the position remains open past the
+    account's last sync.
+
+    Gating to `quantity == 0` bounds this to the one moment this value is
+    least likely to already be double-counted: the exact day a position
+    goes fully flat (the GOLD26NOV125000PE-style "same-day full exit"
+    case `_positions_from_df`'s docstring already names). This does NOT
+    fully eliminate the risk — a position with an EARLIER partial exit
+    (already synced in a prior month) followed by a LATER final exit on
+    a different day would still have its earlier portion re-added here —
+    but it bounds the common case (a still-open position's running
+    realised re-counted every single day it stays open) to a narrower,
+    far rarer residual (a multi-partial-exit position whose final close
+    happens to land after its own earlier exit was already synced).
+    Flagged explicitly; not fully solvable without per-trade-date
+    tracking, which is out of scope for this redesign.
+
+    Same signature shape as `_positions_from_df` so `_accumulate_by_account()`
+    can reuse it identically."""
+    if df is None or df.empty:
+        return 0.0, []
+
+    lf = pl.from_pandas(df, nan_to_null=True)
+    qty_col = (
+        pl.col("quantity").cast(pl.Float64, strict=False).fill_null(0.0)
+        if "quantity" in lf.columns
+        else pl.lit(0.0)
+    )
+    real_col = (
+        pl.col("realised").cast(pl.Float64, strict=False).fill_null(0.0)
+        if "realised" in lf.columns
+        else pl.lit(0.0)
+    )
+    real_total = float(
         lf.select(
-            pl.when(qty_col != 0.0).then(unr_col).otherwise(pl.lit(0.0)).sum()
-            + real_col.sum()
+            pl.when(qty_col == 0.0).then(real_col).otherwise(pl.lit(0.0)).sum()
         ).to_series()[0] or 0.0
     )
 
@@ -227,7 +435,7 @@ def _positions_from_df(df) -> tuple[float, list[str]]:
             .to_list()
         )
 
-    return mtm, accounts
+    return real_total, accounts
 
 
 def _resolve_qty_col(lf):
@@ -865,20 +1073,42 @@ async def _fetch_funds_phase(
 async def _fetch_positions_from_snapshot(
     accounts_in: list[str], errors: list[str],
     by_account: Optional[dict[str, float]] = None,
+    today_realised_by_account: Optional[dict[str, float]] = None,
+    positions_mtm_v4_by_account: Optional[dict[str, float]] = None,
 ) -> float:
-    """Compute positions_mtm when every segment is closed using the
-    positions route SSOT. Delegates to _positions_snapshot() from
+    """Compute the v5 `unrealised_live` leg when every segment is closed,
+    using the positions route SSOT. Delegates to _positions_snapshot() from
     positions.py — the exact same path GET /api/positions uses in its
     closed-hours branch. Sibling to `_fetch_holdings_from_snapshot`
     below; never calls the live broker.
 
     SSOT: converts `snap.rows` into a DataFrame and routes through the
-    SAME `_positions_from_df` / `_accumulate_by_account` the live-fetch
-    branch uses, instead of re-deriving the `unrealised[qty!=0] +
-    realised` formula inline — a second, independently-maintained copy
-    of that formula is exactly the drift risk `_accumulate_by_account`'s
-    own docstring exists to rule out (`sum(by_account) == firm_total` by
-    construction, not by convention).
+    SAME `_positions_unrealised_only_from_df` / `_accumulate_by_account`
+    the live-fetch branch uses, instead of re-deriving the
+    `unrealised[qty!=0]` formula inline — a second, independently-
+    maintained copy of that formula is exactly the drift risk
+    `_accumulate_by_account`'s own docstring exists to rule out
+    (`sum(by_account) == firm_total` by construction, not by convention).
+
+    `today_realised_by_account` (v5, optional — added alongside
+    `cumulative_realized_pnl`): when passed, mutated in place with each
+    account's SAME-DAY-FULL-EXIT realised leg (`_positions_realised_only_from_df`
+    — `realised` summed ONLY where `quantity == 0`, see that function's
+    own docstring for why it is NOT the ungated leg) — this is the SAME
+    df, so computing both legs here costs one extra vectorized pass,
+    never a second broker/snapshot read. Feeds
+    `_fetch_realized_pnl_phase()`'s fallback/freshness-gap addition.
+
+    `positions_mtm_v4_by_account` (2026-11-30, operator-approved
+    per-account formula fix — see nav.py's module docstring): when
+    passed, mutated in place with each account's OLD v4 COMBINED
+    positions leg (`_positions_from_df` — `unrealised[qty!=0] +
+    realised`, UNCHANGED, never reimplemented a second time). This is
+    the positions term `compute_firm_nav()` uses for any account with no
+    `broker_pnl_history` coverage — see `_fetch_realized_pnl_phase()`'s
+    own docstring for why that account's `cumulative_realized_pnl` term
+    cannot be trusted, and why the OLD v4 formula (cash included) is
+    used for it instead, in full, rather than a partial v5/v4 blend.
     """
     from backend.api.routes.positions import _positions_snapshot
     import pandas as pd
@@ -899,10 +1129,14 @@ async def _fetch_positions_from_snapshot(
             }
             for r in rows
         ])
-        total, accts = _positions_from_df(df)
+        total, accts = _positions_unrealised_only_from_df(df)
         _merge_accounts(accounts_in, accts)
         if by_account is not None:
-            _accumulate_by_account(df, by_account, _positions_from_df)
+            _accumulate_by_account(df, by_account, _positions_unrealised_only_from_df)
+        if today_realised_by_account is not None:
+            _accumulate_by_account(df, today_realised_by_account, _positions_realised_only_from_df)
+        if positions_mtm_v4_by_account is not None:
+            _accumulate_by_account(df, positions_mtm_v4_by_account, _positions_from_df)
         return total
     except Exception as exc:
         errors.append(f"{_UNDERSTATED_TAG}positions_snapshot: {exc}")
@@ -912,8 +1146,11 @@ async def _fetch_positions_from_snapshot(
 async def _fetch_positions_phase(
     accounts_in: list[str], errors: list[str],
     by_account: Optional[dict[str, float]] = None,
+    today_realised_by_account: Optional[dict[str, float]] = None,
+    positions_mtm_v4_by_account: Optional[dict[str, float]] = None,
 ) -> float:
-    """Fetch positions data and return positions_mtm; mutates accounts_in and errors.
+    """Fetch positions data and return the v5 `unrealised_live` leg
+    (OPEN positions only); mutates accounts_in and errors.
 
     Market-hours gate (2026-10-30 fix — this phase was the one leg of
     compute_firm_nav() missing the closed-hours branch its siblings
@@ -928,13 +1165,31 @@ async def _fetch_positions_phase(
     broker activity ... during market close hours."
 
     `by_account`, when passed, is mutated in place with each account's
-    position M2M leg (unrealised[qty!=0] + realised, per `_positions_from_df`).
+    `unrealised_live` leg only (v5 — `unrealised[qty!=0]`, per
+    `_positions_unrealised_only_from_df`). The `realised` leg that used to
+    live here under v4 (`_positions_from_df`) is dropped from this
+    return value entirely — see nav.py's module docstring. It is NOT
+    lost for the same-day-full-exit case: `today_realised_by_account`,
+    when passed, is mutated in place with the SAME dataframes'
+    same-day-full-exit realised leg (`_positions_realised_only_from_df`
+    — gated to `quantity == 0`, see that function's own docstring for
+    why), feeding `_fetch_realized_pnl_phase()`'s `cumulative_realized_pnl`
+    term.
+
+    `positions_mtm_v4_by_account` (2026-11-30, operator-approved
+    per-account formula fix): when passed, mutated in place with each
+    account's OLD v4 COMBINED positions leg (`_positions_from_df`,
+    unchanged) — see `_fetch_positions_from_snapshot()`'s own docstring
+    for why this feeds `compute_firm_nav()`'s per-account v4 fallback.
     """
     from backend.api.helpers.snapshot_gate import _any_segment_open
 
     mkt_open: bool = await asyncio.to_thread(_any_segment_open)
     if not mkt_open:
-        return await _fetch_positions_from_snapshot(accounts_in, errors, by_account)
+        return await _fetch_positions_from_snapshot(
+            accounts_in, errors, by_account, today_realised_by_account,
+            positions_mtm_v4_by_account,
+        )
 
     from backend.brokers.broker_apis import fetch_positions
     try:
@@ -942,11 +1197,15 @@ async def _fetch_positions_phase(
         pos_dfs = _substitute_degraded_frames(pos_dfs, "positions", errors)
         total = 0.0
         for df in pos_dfs or []:
-            chunk, accts = _positions_from_df(df)
+            chunk, accts = _positions_unrealised_only_from_df(df)
             total += chunk
             _merge_accounts(accounts_in, accts)
             if by_account is not None:
-                _accumulate_by_account(df, by_account, _positions_from_df)
+                _accumulate_by_account(df, by_account, _positions_unrealised_only_from_df)
+            if today_realised_by_account is not None:
+                _accumulate_by_account(df, today_realised_by_account, _positions_realised_only_from_df)
+            if positions_mtm_v4_by_account is not None:
+                _accumulate_by_account(df, positions_mtm_v4_by_account, _positions_from_df)
         return total
     except Exception as e:
         errors.append(f"{_UNDERSTATED_TAG}positions: {e}")
@@ -1042,25 +1301,571 @@ async def _fetch_holdings_phase(
         return 0.0
 
 
+# ---------------------------------------------------------------------------
+# v5: cumulative realized P&L + net cash flows
+# ---------------------------------------------------------------------------
+
+async def _resolve_net_cash_flows(account: str, as_of_date: date) -> float:
+    """v5 forward-ready extension point for real investor capital
+    deposit/withdrawal tracking. ALWAYS returns 0.0 today — there is no
+    real deposit/withdrawal ledger data to read yet (confirmed via a live
+    prod query of `broker_pnl_history`'s `report_type='ledger'` rows,
+    2026-11-30: every row observed is a routine margin block/reversal,
+    net-obligation/net-settlement voucher, or broker charge — NOT an LP
+    capital deposit or withdrawal).
+
+    IMPORTANT, honesty flag: the ledger DOES contain at least one row
+    whose `raw_row->>'particulars'` reads "Funds auto-settled to the
+    primary bank account ..." — a real CASH-LEAVING-THE-ACCOUNT event.
+    This is a routine broker-side auto-settlement (money that was never
+    "deployed" moving back to the linked bank account), not a
+    discretionary LP capital withdrawal — but it IS a real cash flow this
+    stub does not yet classify or account for. Do NOT read this
+    docstring as "no cash-movement rows exist in the ledger"; read it as
+    "no rows have been identified as INVESTOR CAPITAL flows, and no
+    parsing/classification logic exists yet to tell the two apart."
+
+    Future wiring point (NOT implemented here, deliberately — a
+    FIFO-matching or ledger-classification engine is a separate feature
+    with real accounting-correctness risk, out of scope for this
+    change): `backend/api/models.py`'s `BrokerPnlHistory`
+    (`report_type='ledger'`) rows, keyed by `account` (masked —
+    `mask_account(account)`) and `trade_date` <= `as_of_date`, with
+    `raw_row->>'particulars'` classified into "LP capital deposit" /
+    "LP capital withdrawal" / "routine broker/settlement activity" (the
+    auto-settlement row above would need a real operator decision on
+    which bucket it belongs in). Async signature chosen (even though
+    today's body does no I/O) so this function's call sites never need a
+    signature change once that classification logic lands.
+
+    Deliberately `float`, not `Decimal` — nav.py's existing convention
+    (`_funds_from_df`, `_positions_from_df`, `_holdings_from_df`, etc.)
+    is uniformly `float` throughout; introducing `Decimal` for only this
+    one term would force every downstream `nav = ... + cash_flows_net`
+    addition to either coerce types or risk a `TypeError`, for no
+    present benefit (there is no real monetary value flowing through
+    this term yet).
+    """
+    return 0.0
+
+
+async def _fetch_pnl_coverage() -> "tuple[Optional[dict[str, float]], dict[str, Optional[date]]]":
+    """Returns `(cumulative_by_masked_account, latest_coverage_end_by_masked_account)`
+    from `broker_pnl_history` (`report_type='pnl'` rows) — the two pieces
+    `_fetch_realized_pnl_phase()` needs to decide, per account, whether it
+    has real historical realized-P&L coverage and how fresh it is.
+
+    `cumulative_by_masked_account` is `None` ONLY when the underlying
+    `get_accumulated_pnl()` CALL ITSELF raised (e.g. the local DB is
+    unreachable this cycle) — a genuine, transient FETCH FAILURE. This is
+    deliberately distinct from `{}` (the query ran fine and returned zero
+    groups — the real, current, PERMANENT state for a broker with no
+    `broker_pnl_history` sync at all, e.g. every Dhan/Groww account
+    today): `_fetch_realized_pnl_phase()` treats `None` as "coverage is
+    UNKNOWN this cycle" (every account falls back to the v4 formula AND
+    is flagged understated — a real degradation, recoverable next cycle)
+    and treats `{}` as "coverage is CONFIRMED absent for every account"
+    (every account falls back to the v4 formula with NO understated flag
+    — the deliberate, equally-valid per-account formula choice described
+    in nav.py's module docstring, not a degradation at all). Collapsing
+    these two into one shape (as an earlier version of this function did)
+    would make a single transient DB hiccup silently behave exactly like
+    a permanent "this broker has no history" state — including skipping
+    the understated flag on what is actually a real, if temporary, data
+    gap.
+
+    `cumulative_by_masked_account` reuses
+    `backend.api.algo.pnl_history.get_accumulated_pnl()` verbatim (called
+    with NO account/instrument_type/symbol_root/expiry/broker filter, so
+    one call covers every synced account+broker) rather than re-deriving
+    a `SUM(realized_pnl)` query here — that function's own docstring
+    documents in detail why a bare SUM across every matching row
+    double-counts a re-pulled month; its `_pnl_ranked_latest_subquery()`
+    dedup ("latest `pull_range_end` wins per (account, segment, symbol,
+    expiry, pull_range_start), then sum across the resulting rows") is
+    the ONLY correct aggregation and must never be reimplemented a
+    second time here.
+
+    `use_local_session=True` is passed explicitly (not left at the
+    default) — `get_accumulated_pnl()`'s default resolves through
+    `resolve_pnl_history_session_factory()`, which on a DEV branch with
+    the cross-DB flag enabled reads PROD's `broker_pnl_history` table.
+    NAV must always reflect the account this process's own branch is
+    actually running against, never a different branch's table — the
+    same reasoning `reconcile_against_daily_book()` already documents
+    for its own `use_local_session=True` call.
+
+    `latest_coverage_end_by_masked_account` is a SEPARATE, lightweight
+    `MAX(pull_range_end)` query grouped by account — intentionally NOT
+    routed through `_pnl_ranked_latest_subquery()`'s dedup machinery,
+    because a plain MAX is correct with or without dedup (a duplicate
+    row for an already-covered month can only ever share, never exceed,
+    the real latest `pull_range_end` for that month) and reusing the
+    dedup subquery here would duplicate the exact query shape
+    `get_accumulated_pnl()` already runs, for a value that doesn't need
+    it. Used by `_fetch_realized_pnl_phase()` to decide whether today's
+    day-scoped realised needs to be folded in on top of the historical
+    sum (coverage ends before today) or is already included in a
+    same-day sync (coverage reaches today or later).
+
+    The TWO queries fail independently and asymmetrically (see the
+    `None`-vs-`{}` distinction above): the first query (cumulative sum)
+    raising returns `None` for the first element — a genuine fetch
+    failure. The second query (freshness) raising is logged but does NOT
+    change the first element's shape; it only leaves `latest_end` as
+    `{}`, which `_fetch_realized_pnl_phase()`'s per-account resolution
+    already treats as "freshness unknown, assume stale" for any account
+    that DOES have confirmed coverage from the first query.
+    """
+    cumulative: dict[str, float] = {}
+    try:
+        from backend.api.algo.pnl_history import get_accumulated_pnl
+        accum = await get_accumulated_pnl(use_local_session=True)
+        for (acct, _seg, _itype, _root, _exp), val in accum["groups"].items():
+            cumulative[acct] = cumulative.get(acct, 0.0) + float(val or 0.0)
+    except Exception as exc:
+        logger.warning(
+            f"nav: get_accumulated_pnl failed ({exc}) — realized P&L "
+            f"coverage is UNKNOWN this cycle; every account falls back "
+            f"to the v4 formula and is flagged understated"
+        )
+        return None, {}
+
+    latest_end: dict[str, Optional[date]] = {}
+    try:
+        from sqlalchemy import select, func
+        from backend.api.models import BrokerPnlHistory
+        from backend.api.database import async_session
+        async with async_session() as session:
+            rows = (await session.execute(
+                select(BrokerPnlHistory.account, func.max(BrokerPnlHistory.pull_range_end))
+                .where(BrokerPnlHistory.report_type == "pnl")
+                .group_by(BrokerPnlHistory.account)
+            )).all()
+        for acct, max_end in rows:
+            latest_end[acct] = max_end
+    except Exception as exc:
+        # Cumulative sum above may still be good — only freshness is
+        # unknown. `_fetch_realized_pnl_phase()` treats a missing
+        # latest_end entry as "assume stale" (adds today's realised on
+        # top), which risks a rare double-count over silently dropping a
+        # real gap — the same "never silently lose realized P&L" bias
+        # the rest of this module's design follows.
+        logger.warning(f"nav: broker_pnl_history freshness query failed ({exc})")
+
+    return cumulative, latest_end
+
+
+def _count_missing_trading_sessions(coverage_end: date, today: date) -> int:
+    """Counts dates STRICTLY between `coverage_end` and `today`
+    (exclusive of both ends) that are trading days — i.e. the number of
+    real sessions `broker_pnl_history`'s coverage has not yet reached,
+    EXCLUDING `today` itself (today's gap is always covered separately
+    by `today_realised_by_account`'s fallback leg).
+
+    Deliberately weekday-only (`is_trading_day(d)` called with NO
+    `holiday_set`/`exchange`/`now` — see that function's own docstring:
+    omitting all three keeps it a pure, synchronous, zero-I/O calendar
+    check that never probes the broker). A real NSE/MCX holiday inside
+    the gap is therefore still counted as a "missing session" here —
+    a KNOWN, accepted imprecision (this under-reports the freshness as
+    slightly better than it would be with the real holiday calendar,
+    on the ~15 holiday-days/year this can occur), chosen over the much
+    more common and more severe false-positive this replaces: a bare
+    calendar-day subtraction flagged `_UNDERSTATED_TAG` on EVERY single
+    Monday (and every day after a multi-day holiday break), even though
+    no trading session was actually missed over a weekend. The
+    direction of the remaining imprecision (count a holiday that never
+    traded) matches this module's "never silently lose realized P&L"
+    bias — it occasionally OVER-flags understated on a holiday rather
+    than ever silently under-counting a genuine gap.
+    """
+    from backend.shared.helpers.date_time_utils import is_trading_day
+    from datetime import timedelta
+
+    count = 0
+    d = coverage_end + timedelta(days=1)
+    while d < today:
+        if is_trading_day(d):
+            count += 1
+        d += timedelta(days=1)
+    return count
+
+
+async def _fetch_realized_pnl_phase(
+    accounts_in: list[str], errors: list[str],
+    today_realised_by_account: dict[str, float],
+    by_account: Optional[dict[str, float]] = None,
+    *, today: date,
+    expected_accounts: Optional[list[str]] = None,
+    covered_by_account: Optional[dict[str, bool]] = None,
+) -> float:
+    """v5's `cumulative_realized_pnl` term — the NEVER-LOST, firm-wide
+    realized P&L per account, the fix for the GOLD26NOV125000PE-style
+    defect described in nav.py's module docstring.
+
+    `covered_by_account` (2026-11-30, operator-approved per-account
+    formula fix): when passed, mutated in place with each account's
+    resolved COVERED boolean — True when that account has real
+    `broker_pnl_history` coverage (the v5 formula, cash excluded, is
+    correct for it) and False when it does not (the account's `nav`
+    must instead use the OLD v4 formula — cash included — computed by
+    `compute_firm_nav()` from `positions_mtm_v4_by_account`/`cash_by_acct`/
+    `hold_by_acct`; see nav.py's module docstring for why: WITHOUT this
+    per-account branch, an account with no realized-P&L history sync
+    would permanently and silently lose any realized P&L the moment its
+    closed position rolls off the live broker fetch — the exact
+    regression this fix exists to prevent). The value returned by this
+    function (and written into `by_account`) is ALWAYS populated for
+    every account regardless of `covered` — it remains a genuine,
+    correctly-computed informational figure (either the real
+    broker_pnl_history-backed total, or just today's realised leg) even
+    for an account whose `nav` is ultimately driven by the v4 fallback
+    instead.
+
+    `expected_accounts` (optional — `compute_firm_nav()` passes the SAME
+    `expected_accounts` the funds phase already resolves): a synced
+    `broker_pnl_history` record is a PERSISTED DB fact, entirely
+    independent of whether today's live broker fetch for that account
+    succeeded. Scoping this phase to `accounts_in` ALONE would mean a
+    transient full-outage account (margins/positions/holdings ALL
+    failed, no LKG anywhere — the account never makes it into
+    `accounts_in` at all) silently drops its ENTIRE historical realized
+    P&L from NAV too, even though that figure sits safely in the DB and
+    has nothing to do with today's broker call. This phase therefore
+    iterates the UNION of `accounts_in` and `expected_accounts`, merging
+    any account found ONLY via `expected_accounts` into `accounts_in` in
+    place (mirroring `_recover_missing_margins_accounts()`'s own
+    precedent for the identical reason) so it still gets a proper
+    `by_account` entry and `sum(by_account) == nav` keeps holding by
+    construction. When `expected_accounts` is not passed (existing
+    call-site contract, e.g. direct-call tests), behaviour is unchanged
+    — scoped to `accounts_in` only.
+
+    Per account (the iteration set described above, the authoritative
+    contributed to so far):
+
+      1. Resolve coverage via `_fetch_pnl_coverage()` (called once, not
+         per account). An account's masked form must be UNIQUELY present
+         in `cumulative_by_masked_account` — see the mask-collision guard
+         below.
+      2. COVERED (masked form present, no collision):
+         - `max_end >= today` → a same-day sync already reached today;
+           the historical sum already includes today's realised, so it
+           is used AS-IS (adding `today_realised_by_account` on top would
+           double-count).
+         - `max_end < today` (the common case — Kite Console sync runs
+           periodically, never intraday-live) → the SAME-DAY-FULL-EXIT
+           realised leg (from the SAME positions fetch, via
+           `_positions_realised_only_from_df` — `realised` summed ONLY
+           where `quantity == 0`, NEVER the ungated leg; see that
+           function's own docstring for the double-count it specifically
+           avoids) is folded in on top of the historical sum. Any
+           TRADING SESSION strictly between `max_end` and `today`
+           (weekday-only check, `_count_missing_trading_sessions()`) has
+           no realized P&L source at all (not covered by history, not
+           covered by "today's" fallback — and neither is any PARTIAL
+           exit on a still-OPEN position, gated out for the
+           double-count reason above) — flagged `_UNDERSTATED_TAG`,
+           never silently absorbed. This account is still `covered=True`
+           — the gap is in FRESHNESS, not in whether coverage exists at
+           all.
+         - `max_end` unknown (the freshness query itself failed) →
+           treated like `max_end < today` — see `_fetch_pnl_coverage()`'s
+           own docstring for why "assume stale" is the safer default
+           direction here.
+      3. NO COVERAGE AT ALL (no `broker_pnl_history` rows for this
+         account's masked form — today: every Dhan/Groww account,
+         confirmed via a live prod query; see nav.py's module docstring)
+         → `covered=False`. `compute_firm_nav()` uses the OLD v4 formula
+         (cash included) for this account's `nav` instead of this
+         function's own v5 value. This is a DELIBERATE, currently-
+         permanent per-account formula choice for any broker with no
+         historical P&L sync — NOT a degradation, and NOT flagged
+         `_UNDERSTATED_TAG` for this reason (2026-11-30, operator-
+         approved — see nav.py's module docstring: this was a real
+         defect in an earlier version of this redesign, since fixed).
+         This function's own return value for such an account is still
+         today's day-scoped realised leg only — correct, informational,
+         just not what drives that account's `nav` anymore.
+      4. COVERAGE QUERY FAILED (the `get_accumulated_pnl()` call itself
+         raised this cycle — `_fetch_pnl_coverage()` returns `None` for
+         `cumulative_by_masked_account`; see that function's own
+         docstring for why this is distinct from case 3) → every account
+         is treated as `covered=False` (the OLD v4 formula, same as case
+         3) BUT this IS flagged `_UNDERSTATED_TAG` — a genuine, transient
+         fetch failure, not a deliberate per-broker choice.
+
+    Mask-collision guard: `BrokerPnlHistory.account` stores only the
+    MASKED form (`mask_account()` is not idempotent and not guaranteed
+    injective outside a fully-populated `register_accounts()` registry —
+    see that function's own docstring for the ordinal-disambiguator it
+    applies once 2+ accounts share a broker-letter prefix). If two
+    DISTINCT raw accounts in `accounts_in` mask to the IDENTICAL string
+    this cycle (e.g. the registry hasn't been populated yet), there is
+    no way to attribute a `broker_pnl_history` row to the correct one of
+    them — both are treated as `covered=False` (v4 fallback) AND flagged
+    `_UNDERSTATED_TAG` (this is a genuine ambiguity, not a deliberate
+    "this broker has no history" choice — unlike case 3 above, case 3
+    is never flagged).
+
+    `by_account`, when passed, is mutated in place with each account's
+    resolved `cumulative_realized_pnl` value (informational — see
+    `covered_by_account` above for which formula actually drives `nav`).
+    """
+    from backend.shared.helpers.utils import mask_account
+
+    cumulative_by_mask, latest_end_by_mask = await _fetch_pnl_coverage()
+    coverage_query_failed = cumulative_by_mask is None
+    if coverage_query_failed:
+        cumulative_by_mask = {}
+
+    # Union with expected_accounts — see this function's own docstring
+    # for why a realized-P&L-history lookup must not depend on today's
+    # live broker fetch having succeeded. `_merge_accounts` matches
+    # `_recover_missing_margins_accounts()`'s own precedent exactly.
+    for _acct in (expected_accounts or []):
+        if _acct and _acct != "TOTAL" and _acct not in accounts_in:
+            _merge_accounts(accounts_in, [_acct])
+
+    colliding_masks = _rpp_colliding_masks(accounts_in, mask_account)
+
+    total = 0.0
+    for acct in accounts_in:
+        if not acct or acct == "TOTAL":
+            continue
+        today_leg = float(today_realised_by_account.get(acct, 0.0) or 0.0)
+        acct_total, covered = _rpp_resolve_account_total(
+            acct, today_leg, mask_account, colliding_masks,
+            cumulative_by_mask, latest_end_by_mask, today, errors,
+            coverage_query_failed,
+        )
+        total += acct_total
+        if by_account is not None:
+            by_account[acct] = by_account.get(acct, 0.0) + acct_total
+        if covered_by_account is not None:
+            covered_by_account[acct] = covered
+
+    return total
+
+
+def _rpp_colliding_masks(accounts_in: list[str], mask_account) -> set:
+    """Builds the set of masked forms shared by 2+ distinct accounts in
+    `accounts_in` this cycle — extracted from `_fetch_realized_pnl_phase`
+    purely to keep that function's own cyclomatic complexity under the
+    project's radon D-grade gate; no behaviour split from what that
+    function's own docstring describes."""
+    mask_counts: dict[str, int] = {}
+    for acct in accounts_in:
+        if not acct or acct == "TOTAL":
+            continue
+        try:
+            m = mask_account(acct)
+        except Exception:
+            m = acct
+        mask_counts[m] = mask_counts.get(m, 0) + 1
+    return {m for m, n in mask_counts.items() if n > 1}
+
+
+def _rpp_resolve_account_total(
+    acct: str, today_leg: float, mask_account, colliding_masks: set,
+    cumulative_by_mask: dict, latest_end_by_mask: dict, today: date,
+    errors: list[str], coverage_query_failed: bool = False,
+) -> "tuple[float, bool]":
+    """Resolves ONE account's `cumulative_realized_pnl` contribution AND
+    its `covered` boolean — extracted from `_fetch_realized_pnl_phase`'s
+    per-account loop purely to keep that function's own cyclomatic
+    complexity under the project's radon D-grade gate; no behaviour
+    split from what that function's own docstring describes
+    (covered/no-coverage/mask-collision/query-failure resolution, the
+    freshness-gap understated tag).
+
+    Returns `(value, covered)`. `value` is ALWAYS a correctly-computed
+    informational figure, regardless of `covered` — it is what
+    `compute_firm_nav()` writes into `by_account[acct]
+    ["cumulative_realized_pnl"]` for display, never what decides which
+    formula drives that account's `nav` (that is `covered` alone, per
+    this function's own caller).
+
+    2026-11-30 (operator-approved): the "no broker_pnl_history coverage"
+    case — a genuine, deliberate, currently-permanent per-account state
+    for any broker with no historical P&L sync (today: Dhan/Groww) — no
+    longer appends an `_UNDERSTATED_TAG` entry. An earlier version of
+    this function flagged it every cycle, which permanently disabled
+    `write_nav_snapshot()`'s never-poison-a-clean-row freeze for any firm
+    with an uncovered broker — this was a real defect in that earlier
+    version, not the deliberate behaviour. A GENUINE ambiguity (mask
+    collision) or a GENUINE transient failure (the coverage query itself
+    raised this cycle) still gets flagged — see the two branches below.
+    """
+    try:
+        masked = mask_account(acct)
+    except Exception:
+        masked = acct
+
+    if masked in colliding_masks:
+        # Genuine ambiguity, not a deliberate per-broker choice — two
+        # distinct accounts share one masked form this cycle, so a
+        # broker_pnl_history row cannot be safely attributed to either.
+        # Falls back to the v4 formula (via `covered=False`) exactly
+        # like "no coverage" below, but IS flagged — this is a real,
+        # if rare, data-integrity gap that should self-resolve once the
+        # account-mask registry is populated.
+        errors.append(
+            f"{_UNDERSTATED_TAG}realized_pnl: {acct} shares an identical "
+            f"masked account form with another active account (mask "
+            f"registry not populated this cycle) — only today's realized "
+            f"P&L is included; prior realized gains/losses are not "
+            f"reflected in cumulative_realized_pnl"
+        )
+        return today_leg, False
+
+    if masked not in cumulative_by_mask:
+        if coverage_query_failed:
+            # The coverage query itself raised this cycle — a genuine,
+            # transient fetch failure (see `_fetch_pnl_coverage()`'s own
+            # docstring for the `None`-vs-`{}` distinction). Flagged,
+            # unlike the deliberate "no coverage at all" case below.
+            errors.append(
+                f"{_UNDERSTATED_TAG}realized_pnl: {acct} broker_pnl_history "
+                f"coverage query failed this cycle — only today's realized "
+                f"P&L is included; prior realized gains/losses are not "
+                f"reflected in cumulative_realized_pnl"
+            )
+        # else: no broker_pnl_history coverage at all for this account —
+        # the deliberate, equally-valid v4-fallback formula choice (see
+        # nav.py's module docstring). Never flagged understated for this
+        # reason alone.
+        return today_leg, False
+
+    base = cumulative_by_mask[masked]
+    max_end = latest_end_by_mask.get(masked)
+    if max_end is not None and max_end >= today:
+        return base, True
+
+    if max_end is not None:
+        missing_sessions = _count_missing_trading_sessions(max_end, today)
+        if missing_sessions > 0:
+            errors.append(
+                f"{_UNDERSTATED_TAG}realized_pnl: {acct} broker_pnl_history "
+                f"coverage ends {max_end.isoformat()}, {missing_sessions} "
+                f"trading session(s) between then and today are not yet "
+                f"synced and are not reflected in NAV"
+            )
+    return base + today_leg, True
+
+
+def _nav_account_row(
+    acct: str, cash: float, unrealised_live: float, holdings_mtm: float,
+    cumulative_realized_pnl: float, cash_flows_net: float,
+    positions_mtm_v4: float, covered: bool,
+) -> dict:
+    """Builds ONE account's `by_account` row — extracted from
+    `compute_firm_nav()` purely to keep that function's own cyclomatic
+    complexity under the project's radon D-grade gate.
+
+    2026-11-30 (operator-approved per-account formula fix — see nav.py's
+    module docstring): `covered` selects which formula drives THIS
+    account's `nav`:
+      - `covered=True` (real `broker_pnl_history` coverage exists for
+        this account) → the v5 formula, cash EXCLUDED:
+        `holdings_mtm + unrealised_live + cumulative_realized_pnl +
+        cash_flows_net`.
+      - `covered=False` (no coverage at all, a mask collision, or the
+        coverage query itself failed this cycle — see
+        `_fetch_realized_pnl_phase()`'s own docstring for the three
+        distinct cases) → the OLD v4 formula, cash INCLUDED:
+        `cash + positions_mtm_v4 + holdings_mtm`, where
+        `positions_mtm_v4` is `_positions_from_df`'s unchanged
+        `unrealised[qty!=0] + realised` (ungated) combined leg. This is
+        the exact pre-v5 formula, verbatim — it is what already
+        correctly carried a closed position's realized P&L forward via
+        real cash movement, before this account ever had a persistent
+        `cumulative_realized_pnl` term to rely on instead.
+
+    Every informational field (`cash`, `pos_m2m`=`unrealised_live`,
+    `holdings_mtm`, `cumulative_realized_pnl`, `cash_flows_net`) is
+    returned UNCONDITIONALLY, regardless of `covered` — an operator
+    inspecting `by_account` can see every component either way; only
+    the final `nav` value (and the new `nav_formula` tag) differ by
+    branch.
+    """
+    if covered:
+        nav_value = holdings_mtm + unrealised_live + cumulative_realized_pnl + cash_flows_net
+        formula = "v5"
+    else:
+        nav_value = cash + positions_mtm_v4 + holdings_mtm
+        formula = "v4_fallback"
+    return {
+        "cash": round(cash, 2),
+        "pos_m2m": round(unrealised_live, 2),
+        "holdings_mtm": round(holdings_mtm, 2),
+        "cumulative_realized_pnl": round(cumulative_realized_pnl, 2),
+        "cash_flows_net": round(cash_flows_net, 2),
+        "nav": round(nav_value, 2),
+        "nav_formula": formula,
+    }
+
+
 async def compute_firm_nav() -> dict:
     """Return today's NAV plus the breakdown components — firm-level AND
-    per-account.
+    per-account. v5 formula, PER-ACCOUNT (2026-11-30, operator-approved
+    fix) — see nav.py's module docstring for the full rationale and the
+    GOLD26NOV125000PE defect it fixes, and for why a firm-wide "always
+    v5" formula was itself a regression for any account with no
+    `broker_pnl_history` coverage.
+
+    Per-account branching (the actual fix): each account's OWN `nav`
+    contribution uses v5 (cash excluded) when that account has real
+    `broker_pnl_history` coverage, or the OLD v4 formula (cash included)
+    when it does not — see `_nav_account_row()`'s own docstring for the
+    exact two formulas and `_fetch_realized_pnl_phase()`'s docstring for
+    the three ways an account can end up `covered=False`. The firm-wide
+    `nav` is the SUM of each account's own, correctly-chosen `nav` — not
+    a separate firm-level formula — so `sum(row.nav for row in
+    by_account.values()) == nav` holds by construction, across BOTH
+    branches at once.
 
     Shape:
         {
-          "nav":             float,
-          "cash_total":      float,
-          "positions_mtm":   float,
-          "holdings_mtm":    float,
+          "nav":                    float,  # Σ by_account[...]["nav"] — see above
+          "cash_total":             float,  # INFORMATIONAL aggregate — broker
+                                             # cash_sod + option_premium, summed
+                                             # across ALL accounts regardless of
+                                             # which formula drove their own `nav`
+          "positions_mtm":          float,  # INFORMATIONAL aggregate — Σ
+                                             # unrealised_live (OPEN positions only)
+          "holdings_mtm":           float,  # unchanged — Σ holding.cur_val
+          "cumulative_realized_pnl": float, # INFORMATIONAL aggregate — see
+                                             # _fetch_realized_pnl_phase
+          "cash_flows_net":          float, # INFORMATIONAL aggregate — always
+                                             # 0.0 today, see _resolve_net_cash_flows
           "accounts":        list[str],   # which broker codes contributed
           "errors":          list[str],   # per-account failures (non-blocking)
+          "understated":     list[str],   # subset of errors that make "nav" wrong
           "by_account": {
               "<account_code>": {
-                  "cash": float, "pos_m2m": float,
-                  "holdings_mtm": float, "nav": float,
+                  "cash": float,            # informational, see above
+                  "pos_m2m": float,         # unrealised_live only (v5 term)
+                  "holdings_mtm": float,
+                  "cumulative_realized_pnl": float,  # informational
+                  "cash_flows_net": float,            # informational
+                  "nav": float,             # THIS account's own formula — see
+                                             # _nav_account_row()
+                  "nav_formula": str,       # "v5" or "v4_fallback" — which
+                                             # formula produced this row's `nav`
               }, ...
           },
         }
+
+    Every pre-v5 key is UNCHANGED IN NAME (callers reading `.get("nav")` /
+    `.get("cash_total")` / etc., or `by_account[...]["cash"/"pos_m2m"/
+    "holdings_mtm"/"nav"]`, need no change). The top-level `cash_total`/
+    `positions_mtm`/`by_account[...]["cash"/"pos_m2m"]` keys are now
+    INFORMATIONAL AGGREGATES ONLY — they do not, by themselves, tell you
+    which formula drove any given account's `nav`; read that account's
+    own `nav_formula` for that. `cumulative_realized_pnl`, `cash_flows_net`
+    and `nav_formula` are additive keys not read by any pre-v5 consumer.
 
     Each broker-account call is wrapped in its own try/except so a
     single offline broker doesn't break the whole snapshot. The
@@ -1070,30 +1875,36 @@ async def compute_firm_nav() -> dict:
     `by_account` is the SSOT for every per-account NAV consumer
     (PerformancePage's NAV grid via `GET /api/nav/by-account`, and — by
     extension — the dashboard chip and NavCard, which all read the same
-    `compute_firm_nav()` call). It is built by
-    `_accumulate_by_account()` re-running the SAME per-account-filtered
-    `_funds_from_df` / `_positions_from_df` / `_holdings_from_df` calls
-    the firm total uses, so `sum(row.nav for row in by_account.values())
-    == nav` holds by construction (module-level invariant test:
-    `backend/tests/test_nav_by_account.py`). This replaces the parallel
-    client-side formula that used to live in
-    `frontend/src/lib/data/nav.js` (`navRowForAccount` / `navByAccount`,
-    removed 2026-09) — that formula had already drifted from this one
-    (missing the `realised` term, no unrealised qty!=0 gate, no holdings
-    ticker-rescue fallback).
+    `compute_firm_nav()` call). It is built by `_accumulate_by_account()`
+    re-running the SAME per-account-filtered `_funds_from_df` /
+    `_positions_unrealised_only_from_df` / `_positions_from_df` (v4) /
+    `_holdings_from_df` calls the firm-level aggregates use, plus
+    `_fetch_realized_pnl_phase()`'s own per-account resolution, so
+    `sum(row.nav for row in by_account.values()) == nav` holds by
+    construction (module-level invariant test:
+    `backend/tests/test_nav_by_account.py`).
 
     Vectorized via Polars — each per-account DataFrame is converted
     once with pl.from_pandas() and aggregated with .sum() expressions
     instead of .iterrows() (~50-100× faster on typical 5-account frames).
     """
     from backend.brokers.kite_ticker import get_ticker as _get_ticker
+    from backend.shared.helpers.date_time_utils import timestamp_indian
+
+    today = timestamp_indian().date()
 
     _ticker = _get_ticker()
     accounts_in: list[str] = []
     errors: list[str] = []
     cash_by_acct: dict[str, float] = {}
-    pos_by_acct: dict[str, float] = {}
+    unrealised_by_acct: dict[str, float] = {}
+    today_realised_by_acct: dict[str, float] = {}
     hold_by_acct: dict[str, float] = {}
+    # v4 fallback leg (2026-11-30, operator-approved) — the OLD combined
+    # positions_mtm (`unrealised[qty!=0] + realised`, ungated), per
+    # account. Used ONLY for an account with no `broker_pnl_history`
+    # coverage this cycle — see `_nav_account_row()`'s own docstring.
+    positions_mtm_v4_by_acct: dict[str, float] = {}
 
     # 2026-09-27 council audit: previously called for its registry-
     # populating side-effect only and the result discarded — now also
@@ -1116,18 +1927,25 @@ async def compute_firm_nav() -> dict:
     # only pay one each. Operator: "loading firm nav takes more time in
     # performance page. the other grid elements are loaded fast."
     # Safe to parallelize: each phase mutates its own by-account dict
-    # (cash_by_acct/pos_by_acct/hold_by_acct); accounts_in/errors are
-    # shared lists appended to by all three, but asyncio's single-threaded
-    # cooperative scheduling makes list.append/_merge_accounts's
-    # membership-check-then-append atomic between await points — no true
-    # preemption occurs mid-statement.
-    cash_total, positions_mtm, holdings_mtm = await asyncio.gather(
+    # (cash_by_acct/unrealised_by_acct/hold_by_acct); accounts_in/errors
+    # are shared lists appended to by all three, but asyncio's
+    # single-threaded cooperative scheduling makes list.append/
+    # _merge_accounts's membership-check-then-append atomic between
+    # await points — no true preemption occurs mid-statement.
+    #
+    # `cash_total` (v5: cash_sod + option_premium) is STILL fetched here —
+    # it is no longer summed into `nav`, but it remains the
+    # informational, independently-tested signal of broker cash health
+    # (`_funds_null_cash_accounts` et al. — see module docstring for why
+    # this was chosen over repurposing the field).
+    cash_total, unrealised_live, holdings_mtm = await asyncio.gather(
         _fetch_funds_phase(accounts_in, errors, cash_by_acct, expected_accounts),
-        _fetch_positions_phase(accounts_in, errors, pos_by_acct),
+        _fetch_positions_phase(
+            accounts_in, errors, unrealised_by_acct, today_realised_by_acct,
+            positions_mtm_v4_by_acct,
+        ),
         _fetch_holdings_phase(accounts_in, errors, _ticker, hold_by_acct),
     )
-
-    nav = cash_total + positions_mtm + holdings_mtm
 
     # 2026-11-20 fix (F9, final safety net — live incident: ZG0790 was
     # `is_active=False` for most of a day, and NAV silently omitted it
@@ -1209,17 +2027,52 @@ async def compute_firm_nav() -> dict:
             f"positions/holdings not fetched"
         )
 
+    # v5: cumulative_realized_pnl — runs AFTER the three broker phases
+    # (not folded into the asyncio.gather() above), because it depends on
+    # `today_realised_by_acct`, which `_fetch_positions_phase` only
+    # finishes populating once that gather() completes. This is a local
+    # DB query, not a broker round-trip, so the small sequential addition
+    # here does not reintroduce the sum-of-three-round-trips perf
+    # regression `asyncio.gather()` above exists to avoid (see
+    # `TestComputeFirmNavPhasesRunConcurrently` in test_nav_by_account.py).
+    realized_by_acct: dict[str, float] = {}
+    covered_by_acct: dict[str, bool] = {}
+    cumulative_realized_pnl = await _fetch_realized_pnl_phase(
+        accounts_in, errors, today_realised_by_acct, realized_by_acct, today=today,
+        expected_accounts=expected_accounts, covered_by_account=covered_by_acct,
+    )
+
+    # v5: cash_flows_net — always 0.0 today; see _resolve_net_cash_flows's
+    # own docstring for the forward-wiring contract. Resolved per account
+    # (not a single flat call) so a future real implementation can key on
+    # account + as_of_date without a signature change at any call site.
+    cash_flows_by_acct: dict[str, float] = {}
+    cash_flows_net = 0.0
+    for acct in accounts_in:
+        if not acct or acct == "TOTAL":
+            continue
+        cf = await _resolve_net_cash_flows(acct, today)
+        cash_flows_by_acct[acct] = cf
+        cash_flows_net += cf
+
+    # Per-account `by_account` rows, EACH using its own correctly-chosen
+    # formula (v5 when covered, v4 fallback when not — see
+    # `_nav_account_row()`'s own docstring). The firm-wide `nav` is the
+    # SUM of these rows' own `nav` values — never a separate firm-level
+    # formula — so `sum(by_account) == nav` holds by construction for
+    # BOTH branches at once (2026-11-30, operator-approved fix).
     by_account: dict[str, dict[str, float]] = {}
     for acct in accounts_in:
         c = cash_by_acct.get(acct, 0.0)
-        p = pos_by_acct.get(acct, 0.0)
+        u = unrealised_by_acct.get(acct, 0.0)
         h = hold_by_acct.get(acct, 0.0)
-        by_account[acct] = {
-            "cash": round(c, 2),
-            "pos_m2m": round(p, 2),
-            "holdings_mtm": round(h, 2),
-            "nav": round(c + p + h, 2),
-        }
+        r = realized_by_acct.get(acct, 0.0)
+        cf = cash_flows_by_acct.get(acct, 0.0)
+        v4_pos = positions_mtm_v4_by_acct.get(acct, 0.0)
+        covered = covered_by_acct.get(acct, False)
+        by_account[acct] = _nav_account_row(acct, c, u, h, r, cf, v4_pos, covered)
+
+    nav = sum(row["nav"] for row in by_account.values())
 
     # `understated` (2026-09-27 council audit follow-up) — the subset of
     # `errors` where a leg genuinely contributed LESS than its real value
@@ -1230,13 +2083,28 @@ async def compute_firm_nav() -> dict:
     # gates its never-poison-a-clean-row check on. An LKG-substituted
     # account (real, if slightly old, values) is intentionally NOT in
     # this list — see `_UNDERSTATED_TAG`'s docstring.
+    #
+    # 2026-11-30 (operator-approved correction — this is NOT the behaviour
+    # of an earlier version of this redesign): an account with NO
+    # `broker_pnl_history` coverage at all (today: every Dhan/Groww
+    # account) is no longer flagged `_UNDERSTATED_TAG` for that reason —
+    # that account's `nav` instead uses the OLD v4 formula in full (cash
+    # included), which is a deliberate, equally-valid, currently-
+    # permanent per-account formula choice, not a degraded state. A
+    # GENUINE realized-P&L gap (a mask collision, the coverage query
+    # itself failing this cycle, or a stale-but-covered account missing
+    # real trading sessions between its last sync and today) is still
+    # flagged — see `_fetch_realized_pnl_phase()`'s own docstring for the
+    # exact distinctions.
     understated = [e for e in errors if e.startswith(_UNDERSTATED_TAG)]
 
     return {
         "nav": round(nav, 2),
-        "cash_total": round(cash_total, 2),           # = Σ (cash_sod + option_premium)
-        "positions_mtm": round(positions_mtm, 2),     # = Σ position.unrealised
-        "holdings_mtm": round(holdings_mtm, 2),       # = Σ holding.cur_val
+        "cash_total": round(cash_total, 2),                      # informational aggregate — see module docstring
+        "positions_mtm": round(unrealised_live, 2),               # informational aggregate: unrealised_live only
+        "holdings_mtm": round(holdings_mtm, 2),                   # = Σ holding.cur_val
+        "cumulative_realized_pnl": round(cumulative_realized_pnl, 2),  # informational aggregate
+        "cash_flows_net": round(cash_flows_net, 2),                     # informational aggregate (always 0.0 today)
         "accounts": sorted(accounts_in),
         "errors": errors,
         "understated": understated,

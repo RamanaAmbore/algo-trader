@@ -64,6 +64,27 @@ def _no_inactive_db_accounts():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _no_realized_pnl_phase_by_default():
+    """v5 hermeticity fix, sibling to `_no_inactive_db_accounts` above —
+    `_fetch_realized_pnl_phase()` queries `broker_pnl_history` via a real
+    DB session; in this sandboxed environment that query fails and every
+    account would otherwise degrade to the "no broker_pnl_history
+    coverage" fallback (today's day-scoped realised + an UNDERSTATED
+    entry per account — see that function's own docstring). This whole
+    file predates v5 and is about the UNRELATED margins/positions/
+    holdings degraded-fetch mechanics (`_substitute_degraded_frames`,
+    the understated-tag machinery) — those tests must not spuriously
+    pick up new UNDERSTATED entries or a changed `nav` just because this
+    sandbox has no reachable local database. Neutralized to a
+    deterministic, side-effect-free no-op by default."""
+    with patch(
+        "backend.api.algo.nav._fetch_realized_pnl_phase",
+        new=AsyncMock(return_value=0.0),
+    ):
+        yield
+
+
 # ---------------------------------------------------------------------------
 # _substitute_degraded_frames — pure helper
 # ---------------------------------------------------------------------------
@@ -419,6 +440,17 @@ class TestComputeFirmNavFreezesOnDegradedAccount:
         assert snap["cash_total"] == pytest.approx(30000.0), (
             "DH6847's LKG cash leg must not silently collapse to 0"
         )
+        # This file's own autouse `_no_realized_pnl_phase_by_default`
+        # fixture neutralizes `_fetch_realized_pnl_phase()` to a bare
+        # `AsyncMock(return_value=0.0)` that never populates
+        # `covered_by_account` — so every account here defaults to
+        # `covered=False` (the v4 fallback). Per the 2026-11-30
+        # per-account fix, that means `nav` for BOTH accounts correctly
+        # INCLUDES cash via the v4 formula — exactly the pre-v5 answer,
+        # and exactly this test's own point (the margins LKG leg
+        # freezing into `nav`, not silently zeroing).
+        assert snap["by_account"]["ZG0790"]["nav_formula"] == "v4_fallback"
+        assert snap["by_account"]["DH6847"]["nav_formula"] == "v4_fallback"
         assert snap["nav"] == pytest.approx(30000.0)
         assert snap["errors"], "a degraded fetch must populate errors, never stay silent"
         assert any("DH6847" in e for e in snap["errors"])
@@ -840,6 +872,7 @@ class TestPositionsPhaseMarketHoursGate:
         accounts_in: list[str] = []
         errors: list[str] = []
         by_account: dict[str, float] = {}
+        today_realised_by_account: dict[str, float] = {}
         with patch(
             "backend.api.helpers.snapshot_gate._any_segment_open", return_value=False,
         ), patch(
@@ -848,15 +881,25 @@ class TestPositionsPhaseMarketHoursGate:
         ), patch(
             "backend.brokers.broker_apis.fetch_positions",
         ) as mock_fetch:
-            total = await _fetch_positions_phase(accounts_in, errors, by_account)
+            total = await _fetch_positions_phase(
+                accounts_in, errors, by_account, today_realised_by_account,
+            )
 
         mock_fetch.assert_not_called()
-        # realised (quantity==0) is summed ungated; unrealised only where
-        # quantity != 0 — matches _positions_from_df's own contract.
-        assert total == pytest.approx(1234.5 + 500.0)
+        # v5: `_fetch_positions_phase`'s primary return value and
+        # `by_account` are now `unrealised_live` ONLY — unrealised where
+        # quantity != 0, with the `realised` leg dropped (it is now
+        # `_fetch_realized_pnl_phase()`'s job, fed by the SEPARATE
+        # `today_realised_by_account` dict). ZG0790's realised=1234.5 at
+        # quantity=0 no longer appears in `total`/`by_account` at all.
+        assert total == pytest.approx(500.0)
         assert set(accounts_in) == {"ZG0790", "DH6847"}
-        assert by_account["ZG0790"] == pytest.approx(1234.5)
+        assert by_account.get("ZG0790", 0.0) == pytest.approx(0.0)
         assert by_account["DH6847"] == pytest.approx(500.0)
+        # The realised leg is NOT lost — it flows into the separate
+        # today-realised dict that feeds cumulative_realized_pnl.
+        assert today_realised_by_account["ZG0790"] == pytest.approx(1234.5)
+        assert today_realised_by_account.get("DH6847", 0.0) == pytest.approx(0.0)
 
     @pytest.mark.asyncio
     async def test_open_market_still_calls_live_broker(self):
