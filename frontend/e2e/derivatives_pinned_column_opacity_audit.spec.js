@@ -572,3 +572,25 @@ test.describe('Fix 7 (P1) — .cand-scroll / .byund-scroll scrollbar-color genui
     expect(src.slice(riskMarkupIdx, riskMarkupIdx + 4000)).not.toContain('grid-pin-sticky');
   });
 });
+
+test.describe('Fix 8 (P2) — Snapshot TOTAL row gets the same pinned divider as the Legs TOTAL row', () => {
+  test('source: Snapshot TOTAL label carries grid-pin-divider, matching Legs TOTAL\'s Account cell', () => {
+    const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+    expect(src).toMatch(/<span class="byund-und byund-und-total grid-pin-sticky grid-pin-divider" title="F&O positions total">TOTAL<\/span>/);
+    // The override that used to cancel it is gone.
+    expect(src).not.toMatch(/\.byund-und-total\s*\{\s*font-weight:\s*800;\s*box-shadow:\s*none;\s*\}/);
+    expect(src).toMatch(/\.byund-und-total\s*\{\s*font-weight:\s*800;\s*\}/);
+  });
+
+  test('live: Snapshot TOTAL label shows the off-white pinned-column divider', async ({ page }) => {
+    await setupDerivativesPage(page);
+    const totalLabel = page.locator('.byund-row-total > .byund-und-total').first();
+    const count = await totalLabel.count();
+    if (count === 0) {
+      test.skip(true, 'Snapshot TOTAL row not rendered for this fixture');
+    }
+    const boxShadow = await totalLabel.evaluate((el) => getComputedStyle(el).boxShadow);
+    expect(boxShadow, `expected the shared --grid-pin-divider box-shadow, got: ${boxShadow}`)
+      .toMatch(/rgba\(255,\s*255,\s*255,\s*0\.08\)/);
+  });
+});

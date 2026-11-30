@@ -98,9 +98,14 @@ test.describe('derivatives TOTAL row — height + color parity (source)', () => 
 
   test('Snapshot TOTAL label gets explicit font-weight parity with Legs label', () => {
     // 2026-11-26: `.byund-und-total` also gained `box-shadow: none` (the
-    // TOTAL row's own right-edge divider removal) in the same rule — this
-    // now checks the rule's CONTENTS contain font-weight:800, rather than
-    // asserting the rule is standalone with nothing else in it.
+    // TOTAL row's own right-edge divider removal) in the same rule —
+    // this now checks the rule's CONTENTS contain font-weight:800, rather
+    // than asserting the rule is standalone with nothing else in it.
+    // SUPERSEDED 2026-11-29 (audit finding #8): that `box-shadow: none`
+    // was itself removed — the TOTAL label span now carries the shared
+    // `grid-pin-divider` class for genuine parity with the Legs grid's
+    // own TOTAL row (whose last pinned column does carry it) — so this
+    // rule today holds only `font-weight: 800`, checked below.
     const ruleMatch = PAGE_SRC.match(/\.byund-und-total\s*\{([^}]*)\}/);
     expect(ruleMatch, '.byund-und-total rule must exist').toBeTruthy();
     expect(ruleMatch[1]).toMatch(/font-weight:\s*800/);

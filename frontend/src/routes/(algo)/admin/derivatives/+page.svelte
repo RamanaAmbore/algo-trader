@@ -6712,13 +6712,23 @@
         {/each}
         {#if _byUnderlyingTotals.length > 0}
           <div class="byund-row byund-row-total">
-            <!-- No `grid-pin-divider` here — `.byund-und-total` already
-                 sets `box-shadow: none` deliberately (the TOTAL row's own
-                 amber stratum is the boundary, a hairline would compete
-                 rather than recede, same convention as the Legs grid's
-                 TOTAL row). Still needs `grid-pin-sticky` so "TOTAL"
-                 doesn't scroll away with the numeric columns. -->
-            <span class="byund-und byund-und-total grid-pin-sticky" title="F&O positions total">TOTAL</span>
+            <!-- CORRECTION (2026-11-29, audit finding #8): this comment
+                 used to claim "no grid-pin-divider here... same
+                 convention as the Legs grid's TOTAL row" — false. The
+                 Legs TOTAL row's own last pinned column (Account,
+                 `.cand-acct-cell`) DOES carry `grid-pin-divider` (see
+                 its markup a few hundred lines above this file's own
+                 Legs section) — the amber TOTAL stratum's top/bottom
+                 border is a SEPARATE visual concern (marks the row as
+                 a distinct band) from the pinned-column divider (marks
+                 the boundary between the pinned and scrolling regions);
+                 one doesn't substitute for the other, and Legs' own
+                 TOTAL row already carries both. Underlying is this
+                 grid's only pinned column (both first AND last), so it
+                 gets the divider for genuine parity. `.byund-und-total`'s
+                 own `box-shadow: none` override (below) is removed to
+                 let it show. -->
+            <span class="byund-und byund-und-total grid-pin-sticky grid-pin-divider" title="F&O positions total">TOTAL</span>
             <span class="num"></span>
             <span class="num"></span>
             <span class="num"></span>
@@ -8641,17 +8651,22 @@
      label already uses. Removing the inline override let `.byund-und`'s
      own `color: var(--c-action)` apply again; this rule only bumps
      font-weight to 800 to match `.cand-total-label` exactly. */
-  /* TOTAL row's own label cell carries no right-edge divider (2026-11-26
-     fix). `.byund-und`'s own box-shadow (`inset -1px 0 0 0
-     rgba(126,151,184,0.40)`) is unconditional — it draws on every row
-     including TOTAL, unlike the regular per-cell whisper hairline above
-     (which already excludes `.byund-row-total` via its own `:not()`).
-     This is the row-LABEL cell, not a data column, so it shouldn't carry
-     the same divider treatment as the numeric columns beside it — the
-     amber TOTAL stratum's own top/bottom borders already mark this row
-     as a distinct band. Same specificity as `.byund-und` (one class),
-     later in source order, so this wins. */
-  .byund-und-total { font-weight: 800; box-shadow: none; }
+  /* TOTAL row's own label cell carried no right-edge divider (2026-11-26
+     fix, SUPERSEDED 2026-11-29 audit finding #8) — the `box-shadow:
+     none` override below used to cancel a bespoke inline box-shadow
+     `.byund-und` declared directly; that bespoke declaration was
+     already replaced by the shared `grid-pin-divider` utility class
+     (2026-11-28 pinned-identity-column fix) applied via markup, so
+     this override was by then cancelling a CLASS the TOTAL label span
+     didn't even carry yet — inert, not doing the thing its own
+     comment described. Audit finding #8 restores genuine parity with
+     the Legs grid's own TOTAL row (whose last pinned column, Account,
+     carries `grid-pin-divider` unconditionally — the amber stratum's
+     top/bottom border and the pinned-column divider are two separate,
+     coexisting visual concerns there, not a substitute pairing) by
+     giving the label span the class in markup and removing this
+     now-pointless override. */
+  .byund-und-total { font-weight: 800; }
   .byund-empty {
     grid-column: 1 / -1;
     padding: 0.85rem 0.7rem;
