@@ -2689,14 +2689,40 @@
     color: var(--mc, #94a3b8);
     background: transparent;
     border: none;
+    /* Reserve the hover left-edge marker's width up front (transparent
+       at rest) — same convention as Select.svelte's
+       `.rbq-select-option`, so hover never shifts the row's content. */
+    border-left: 2px solid transparent;
+    box-sizing: border-box;
     cursor: pointer;
-    transition: background-color 0.06s;
+    transition: background-color 0.06s, border-color 0.06s;
     outline: none;
   }
-  .mode-combo-item:hover { background: rgba(255,255,255,0.07); }
+  /* Dropdown-consistency fix (2026-11-30) — same amber hover affordance
+     every other dropdown in the app uses (Select.svelte's
+     `.rbq-select-option:hover`: 0.15-alpha amber tint + amber
+     left-edge marker), replacing the plain white tint this picker used
+     before. Per-mode TEXT colour (`--mc`) is deliberately left alone —
+     LIVE's red / SIM's green / etc. is a safety signal (see the
+     `.algo-mode-badge[data-mode=...]` block above) and must never dim
+     to amber on hover. */
+  .mode-combo-item:hover {
+    background: rgba(251,191,36,0.15);
+    border-left-color: var(--c-action);
+  }
+  /* Selected-mode marker — same ✓ treatment as Select.svelte's
+     `.rbq-select-option-selected::before` (green check, prepended to
+     the label), replacing the old flat background tint. The per-mode
+     text colour + extra-bold weight already mark the active row; the
+     background is dropped entirely to match Select's own selected
+     state, which carries no background of its own either. */
   .mode-combo-item-active {
-    background: rgba(126,151,184,0.10);
     font-weight: 800;
+  }
+  .mode-combo-item-active::before {
+    content: '✓';
+    color: var(--c-long);
+    margin-right: 0.3rem;
   }
   .mode-combo-error {
     position: absolute;
