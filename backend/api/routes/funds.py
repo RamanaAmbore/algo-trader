@@ -34,7 +34,16 @@ _COL_MAP = {
                                                  # this reads avail.cash (direct funds) only.
     'net':                   'avail_margin',
     'util debits':           'used_margin',
-    'util option_premium':   'option_premium',  # cash spent on currently-held long options
+    'util option_premium':   'option_premium',  # Kite's "options premium utilised" — despite its
+                                                 # name, NOT long-only: confirmed live 2026-11-30
+                                                 # this goes NEGATIVE on a net-short-options book
+                                                 # (e.g. -15.1L on one account holding mostly short
+                                                 # MCX/NFO options), so it behaves as a NET premium
+                                                 # figure (long debits positive, short credits
+                                                 # negative), not a pure "cash spent on long options"
+                                                 # debit as earlier comments here described. Not
+                                                 # confirmed against Zerodha's own field-level docs —
+                                                 # inferred from this one empirical data point.
     'avail collateral':      'collateral',
 }
 
