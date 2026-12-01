@@ -469,7 +469,10 @@
   // Moved to portfolioAggregates (portfolioStore.svelte.js) — reads from SSOT.
   const _livePositionsPnl = $derived(portfolioAggregates.livePositionsPnl);
 
-  // P pill slot 2 — "Adjusted Market Change" (2026-12, operator request).
+  // P pill slot 2 — "Theoretical Day P&L" (2026-12, operator request;
+  // renamed from "Adjusted Market Change" on 2026-12-02 — same metric,
+  // clearer label, since what it shows IS a theoretical day P&L figure,
+  // not a generic "market change").
   // THEORETICAL counterpart to slot 1's raw/actual Day P&L: the frozen-vol
   // Black-Scholes/Black-76 reprice delta since this morning's baseline
   // (backend: `theoretical_daily_loss` — `grammar.py:_portfolio_theoretical_loss_daily()`,
@@ -785,7 +788,7 @@
   <span class="ps-agg">
     <span class="ps-agg-k ps-k-p"><InfoHint popup panel label="P" accentColor="#fbbf24"
       title="P — Positions P&L"
-      text="<b>Day P&L:</b> (realised + unrealised) − prior settlement snapshot, all accounts.<br><br><b>Adjusted Market Change:</b> Theoretical F&O-only counterpart to Day P&L — frozen-vol (Black-Scholes/Black-76) reprice delta since this morning's baseline. Blind to equity P&L and to vega (volatility) moves, since the vol input is frozen at this morning's value.<br><br><b>Lifetime P&L:</b> Cumulative since position opened. Includes realised + unrealised.<br><br><b>Expiry P&L:</b> Projected F&O value at expiry — intrinsic value (option payoff at spot, or spot itself for futures) minus cost basis, plus any realised P&L on the position." /></span>
+      text="<b>Day P&L:</b> (realised + unrealised) − prior settlement snapshot, all accounts.<br><br><b>Theoretical Day P&L:</b> Theoretical F&O-only counterpart to Day P&L — frozen-vol (Black-Scholes/Black-76) reprice delta since this morning's baseline. Blind to equity P&L and to vega (volatility) moves, since the vol input is frozen at this morning's value.<br><br><b>Lifetime P&L:</b> Cumulative since position opened. Includes realised + unrealised.<br><br><b>Expiry P&L:</b> Projected F&O value at expiry — intrinsic value (option payoff at spot, or spot itself for futures) minus cost basis, plus any realised P&L on the position." /></span>
     <span class={'ps-agg-v ' + (dispPositionsToday > 0 ? 'ps-pos' : dispPositionsToday < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pd')}
       style="cursor:pointer"
       role="button"
@@ -795,14 +798,17 @@
       onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'P')}
       >{fmtMoney(dispPositionsToday)}</span
     ><span class="ps-agg-sep">|</span
-    ><!-- Adjusted Market Change — THEORETICAL (frozen-vol reprice), distinct
+    ><!-- Theoretical Day P&L — THEORETICAL (frozen-vol reprice), distinct
          from the raw/actual Day P&L to its left. .ps-theo signals
          "theoretical, not actual" without borrowing another pill's hue.
-         STUB (2026-12): _theoDayPnl is null until a companion backend
-         change exposes the real field — renders '—', never a fabricated 0. -->
+         Renamed from "Adjusted Market Change" 2026-12-02 (clearer label,
+         same metric). Wired to `portfolioAggregates.theoreticalDailyLoss`
+         — null (never a fabricated 0) whenever no live tick has published
+         this process, the cached tick is from a prior session, or the
+         book holds no F&O underlying. -->
     ><span class={'ps-agg-v ps-theo ' + (_theoDayPnl > 0 ? 'ps-pos' : _theoDayPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pt')}
       style="cursor:pointer" role="button" tabindex="0"
-      title="Adjusted Market Change — theoretical, F&O only (not yet wired to live data)"
+      title="Theoretical Day P&L — theoretical, F&O only"
       onclick={(e) => _openBreakdown(e, 'P')}
       onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'P')}
       >{fmtMoney(_theoDayPnl)}</span
@@ -1099,11 +1105,11 @@
   .ps-margin-dim { color: var(--algo-violet-text); }      /* slot 2: total capacity (pastel violet) */
   /* Expiry profit — amber action palette; signals a time-bound outcome. */
   .ps-exp  { color: var(--c-action); }
-  /* Adjusted Market Change (P pill slot 2) — THEORETICAL, distinct from
-     the raw/actual Day P&L beside it. Italic + a dashed underline signal
-     "model estimate" without borrowing another pill's hue (amber/violet/
-     sky/cyan are all already spoken for). Sign-aware color (ps-pos/ps-neg/
-     ps-flat) still applies once the real value is wired. */
+  /* Theoretical Day P&L (P pill slot 2, renamed from "Adjusted Market
+     Change" 2026-12-02) — THEORETICAL, distinct from the raw/actual Day
+     P&L beside it. Italic + a dashed underline signal "model estimate"
+     without borrowing another pill's hue (amber/violet/sky/cyan are all
+     already spoken for). Sign-aware color (ps-pos/ps-neg/ps-flat). */
   .ps-theo {
     font-style: italic;
     text-decoration: underline dashed;

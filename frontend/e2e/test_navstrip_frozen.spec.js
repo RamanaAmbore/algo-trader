@@ -126,7 +126,8 @@ test.describe('NavStrip data completeness', () => {
     }, { timeout: 30_000 });
 
     // P pill (first .ps-agg) must have exactly 4 .ps-agg-v slots — Day P&L,
-    // Adjusted Market Change (theoretical — .ps-theo, wired 2026-12-01 to
+    // Theoretical Day P&L (renamed from "Adjusted Market Change" 2026-12-02;
+    // theoretical — .ps-theo, wired 2026-12-01 to
     // PositionsResponse.theoretical_daily_loss), Lifetime P&L, Expiry P&L.
     const pPillVals = page.locator('.ps-agg').first().locator('.ps-agg-v');
     await expect(pPillVals).toHaveCount(4, { timeout: 10_000 });
@@ -136,9 +137,10 @@ test.describe('NavStrip data completeness', () => {
     await expect(pPillSeps).toHaveCount(3, { timeout: 5_000 });
 
     // Slots 0, 2, 3 (Day/Lifetime/Expiry) must be non-blank. Slot 1
-    // (Adjusted Market Change) is a deliberate stub pending a companion
-    // backend change — it renders '—', not blank, so it IS covered by
-    // the loop below (an em-dash is non-blank text).
+    // (Theoretical Day P&L) is wired to a real backend field but
+    // legitimately renders '—' (not blank) whenever no live tick has
+    // published yet this process — still covered by the loop below
+    // (an em-dash is non-blank text).
     for (let i = 0; i < 4; i++) {
       const val = pPillVals.nth(i);
       const text = await val.innerText();
@@ -216,7 +218,8 @@ test.describe('NavStrip data completeness', () => {
     ).toBeGreaterThanOrEqual(8);
 
     // No value slot should be a literal dash (that indicates null/failed data)
-    // EXCEPT the P pill's Adjusted Market Change slot (.ps-theo) — wired
+    // EXCEPT the P pill's Theoretical Day P&L slot (.ps-theo, renamed from
+    // "Adjusted Market Change" 2026-12-02) — wired
     // 2026-12-01 to a real backend field, but that field's own missing-vs-
     // zero contract (get_live_theoretical_daily_loss, agent_engine.py)
     // legitimately returns null whenever no live (non-sim/replay) tick has

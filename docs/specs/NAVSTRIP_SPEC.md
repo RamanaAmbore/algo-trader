@@ -4,7 +4,7 @@ Single source of truth for the NavStrip header band behavior across all market s
 and execution modes. The NavStrip is a fixed band pinned below the navbar showing live
 P&L, margin, cash, and holdings aggregates across all broker accounts.
 
-**Version**: 2.3.1 — 2026-12-01  
+**Version**: 2.3.2 — 2026-12-02  
 **Owner**: Platform  
 **Linked files**: `frontend/src/lib/PositionStrip.svelte` · `frontend/src/lib/NavBreakdown.svelte` · `frontend/src/lib/BrokerHealthBadge.svelte` · `frontend/src/lib/InfoHint.svelte` · `frontend/src/lib/data/nav.js` · `backend/api/routes/positions.py` · `backend/api/routes/nav.py` · `backend/api/algo/nav.py` · `backend/api/algo/pnl_math.py`
 
@@ -103,16 +103,21 @@ Formula: four slots displaying position profit from four perspectives.
 | Slot | Value | Scope | Formula |
 |---|---|---|---|
 | 1 | Today's Day P&L (actual) | All positions (NSE/BSE/NFO/MCX/CDS) | `positionsDerivedStore.total.day_pnl` (5s cadence) |
-| 2 | Adjusted Market Change (theoretical) | F&O positions only | `portfolioAggregates.theoreticalDailyLoss` (see below) |
+| 2 | Theoretical Day P&L | F&O positions only | `portfolioAggregates.theoreticalDailyLoss` (see below) |
 | 3 | Lifetime P&L | All positions (NSE/BSE/NFO/MCX/CDS) | `Σ p.pnl` + live-tick delta |
 | 4 | F&O expiry profit | Derivatives only (NFO/MCX/CDS/BFO) | `positionsDerivedStore.total.exp_pnl` (5s cadence) |
 
-**Slot 2 — Adjusted Market Change (added 2026-12).** A portfolio-wide *theoretical* Day P&L
+**Slot 2 — Theoretical Day P&L (added 2026-12; renamed 2026-12-02 from "Adjusted Market
+Change" — same metric, clearer label).** A portfolio-wide *theoretical* Day P&L
 move: every F&O leg is repriced with the frozen-vol Black-Scholes/Black-76 model against this
 morning's baseline. It is distinct from slot 1, which is the actual (market) Day P&L. The two
 values diverge by the theta and vega bleed that the market mark does not show. It is rendered
 in italic with a dashed underline (`.ps-theo`) so it reads as a model estimate, and it is
 sign-coloured (`ps-pos` / `ps-neg` / `ps-flat`) like the other P slots.
+- **Also referenced from the breakdown popup (2026-12-02).** Clicking any P-pill value opens
+  `NavBreakdown.svelte`'s P panel; its caption footnote now also states the current
+  Theoretical Day P&L total (portfolio-wide, no per-account breakdown exists for this metric,
+  so it is not a grid column).
 
 - **Backend source.** `PositionsResponse.theoretical_daily_loss` (`backend/api/schemas.py`).
   `agent_engine.py`'s `run_cycle` publishes it once per live tick via
@@ -405,7 +410,7 @@ Every value must match a canonical source to stay in sync with other surfaces.
 | Slot | SSOT Surface | Implementation |
 |---|---|---|
 | P:1 | `positionsDerivedStore.total.day_pnl` (module-level singleton) | 5s book-poll cadence + immediate on postback fill. Store exports `{ total, byKey }` unifying day P&L and exp P&L computation. Consumed by PositionStrip P pill, MarketPulse grid cells, dashboard hero. |
-| P:2 | `portfolioAggregates.theoreticalDailyLoss` (Adjusted Market Change) | Backend `PositionsResponse.theoretical_daily_loss`, published per live tick by `run_cycle`; read via `marketDataStores.svelte.js` `getTheoreticalDailyLoss()`. `null` when unavailable, never 0. |
+| P:2 | `portfolioAggregates.theoreticalDailyLoss` (Theoretical Day P&L) | Backend `PositionsResponse.theoretical_daily_loss`, published per live tick by `run_cycle`; read via `marketDataStores.svelte.js` `getTheoreticalDailyLoss()`. `null` when unavailable, never 0. |
 | P:3 | MarketPulse Positions grid TOTAL row, P&L column | `Σ p.pnl` summed + live delta |
 | P:4 | `positionsDerivedStore.total.exp_pnl` (module-level singleton) | 5s book-poll cadence + immediate on postback fill. Same store as P:1 day_pnl but expiry-focused. Closed legs use `realised || pnl`, open legs use `expiryPnl(spot) + realised`. Spot sourced from `underlyingSpotStore`. |
 | M:1, M:2 | `/api/funds` response margin fields | `funds[].avail_margin`, `funds[].used_margin` |
@@ -708,7 +713,7 @@ Slot hint content by position:
 | Slot | Title | Content |
 |---|---|---|
 | P:1 Day P&L | "Day P&L" | Live tick price − prev close × net qty across all accounts. New intraday positions (overnight_quantity=0) use pnl directly. |
-| P:2 Adjusted Market Change | "Adjusted Market Change" | Portfolio-wide theoretical Day P&L move, frozen-vol Black-Scholes/Black-76 reprice since this morning's baseline. Distinct from P:1 (actual market move). |
+| P:2 Theoretical Day P&L | "Theoretical Day P&L" | Portfolio-wide theoretical Day P&L move, frozen-vol Black-Scholes/Black-76 reprice since this morning's baseline. Distinct from P:1 (actual market move). |
 | P:3 Lifetime P&L | "Lifetime P&L" | Cumulative P&L since position opened. Includes realised + unrealised. |
 | P:4 Expiry P&L | "Expiry P&L" | Projected P&L at expiry using lognormal model. Shows what the F&O portfolio returns if held to expiry at current spot. |
 | M:1 Available Margin | "Available Margin" | Cash deployable right now for new orders. = Total margin − used margin. Updated after every order fill. |
@@ -750,7 +755,7 @@ figure reads louder:
 ### Non-directional values
 
 - **Expiry profit** (P:4): amber action palette (`ps-exp`, `var(--c-action)`), neutral/time-bound signal
-- **Adjusted Market Change** (P:2): sign-coloured like P:1, but italic + dashed underline (`.ps-theo`)
+- **Theoretical Day P&L** (P:2): sign-coloured like P:1, but italic + dashed underline (`.ps-theo`)
   so it reads as a model estimate, not an actual move
 - When a normally-positive slot (M:1, M:2, M:3) goes negative: flips to `ps-neg` (red)
 
@@ -772,7 +777,7 @@ horizontally on narrow screens.
 
 ### No positions or holdings
 
-- P pill shows `0.0 / —  / 0.0 / 0.0` (slot 2 Adjusted Market Change is `—` when no
+- P pill shows `0.0 / —  / 0.0 / 0.0` (slot 2 Theoretical Day P&L is `—` when no
   F&O underlying is held or no live tick has published yet; see §1 slot 2)
 - H pill shows `0.0 / 0.0 / 0.0`
 - M pill reflects margin capacity (typically all available); slot 3 shows broker cash only
@@ -880,7 +885,7 @@ after close (snapshot path). See [DESIGN_GUIDE.md §21.5.5](DESIGN_GUIDE.md) for
 
 - **Slot alignment**: P pill renders slot 1 / slot 2 / slot 3 / slot 4 with correct delimiters; M pill renders three slots (Available / Total / Cash) and no standalone C pill exists
 - **SSOT synchronization**: P:1 matches MarketPulse Positions TOTAL row Day P&L; P:3 matches Positions TOTAL P&L
-- **Adjusted Market Change (P:2)**: `.ps-theo` class present; shows `—` (null) with no live tick or no F&O underlying, never `0`; same value across NavStrip and any other reader of `portfolioAggregates.theoreticalDailyLoss`
+- **Theoretical Day P&L (P:2)**: `.ps-theo` class present; shows `—` (null) with no live tick or no F&O underlying, never `0`; same value across NavStrip and any other reader of `portfolioAggregates.theoreticalDailyLoss`; also referenced in the P-pill breakdown popup caption (`NavBreakdown.svelte`)
 - **Holdings slots**: H:1, H:2, H:3 match Holdings grid TOTAL row values
 - **H:1 live recomputation**: When holding LTP available (SSE tick or `h.last_price` fallback), computes `(ltp − close) × qty`; uses `previous_close` as price reference; post-settlement guard skips formula when `|ltp − close| ≤ 0.005` and falls back to snapshot `day_change_val`
 - **H:1 fallback path**: When no live LTP available (cold-cache, unwatched equity), displays snapshot `day_change_val` directly
@@ -944,3 +949,4 @@ after close (snapshot path). See [DESIGN_GUIDE.md §21.5.5](DESIGN_GUIDE.md) for
 | 2026-11-30 | v2.2 NAV aggregate per-account formula (commit `a207434e5`): new §2 subsection "NAV aggregate — per-account formula". Covered accounts (Kite, real `broker_pnl_history` coverage) use v5 (`cumulative_realized_pnl` replaces the day-scoped realised leg, cash excluded); uncovered accounts (Dhan, Groww) use the unchanged v4 formula. `nav_formula` field added per account. `understated` no longer triggers on missing P&L history sync. Known limits: gross of charges, Kite coverage from 2026-04-01, `cash_flows_net` placeholder at 0.0. Files: `backend/api/algo/nav.py`, `backend/api/routes/nav.py`. |
 | 2026-12-01 | v2.3 NavStrip restructure: (1) standalone C pill removed; Available Cash is the third value of the M pill (§1 M pill, §2 SSOT, §6 colours). NavBreakdown M-panel gained a Cash column. (2) P pill gained slot 2 "Adjusted Market Change" (`.ps-theo`), a theoretical frozen-vol Day P&L move from `PositionsResponse.theoretical_daily_loss`; slots 3 and 4 are Lifetime and Expiry. Null, never 0. (3) FIRM NAV card on `/performance`: Day P&L, Realized and Unrealized open a centred breakdown popup (`NavCardBreakdown.svelte`), reconciled to the card total. (4) `portfolioAggregates.unrealizedTotal` and `todaysClosedRealized` are shared live getters, with per-account maps, in `portfolioStore.svelte.js`. Files: `frontend/src/lib/PositionStrip.svelte`, `frontend/src/lib/NavBreakdown.svelte`, `frontend/src/lib/NavCard.svelte`, `frontend/src/lib/NavCardBreakdown.svelte`, `frontend/src/lib/data/portfolioStore.svelte.js`, `frontend/src/lib/data/marketDataStores.svelte.js`, `backend/api/schemas.py`. |
 | 2026-12-01 | v2.3.1 FIRM NAV breakdown popup follow-up (commit `f07025c56`): (1) popup gated to `isLoggedIn` — anonymous visitors still see the FIRM NAV figures, just not the per-account drill-down. (2) Popup palette now matches the mounting page's theme (`theme` prop resolved from the DOM ancestor at click time) instead of the hardcoded dark/algo look — `/performance` renders the public cream palette (`ag-theme-ramboq` grid). (3) NavStrip's `.ps-strip-scroll` gap widened 0.6rem → 1rem so the P/M/H pill groups read as clearly separated. Files: `frontend/src/lib/NavCard.svelte`, `frontend/src/lib/NavCardBreakdown.svelte`, `frontend/src/lib/PositionStrip.svelte`. |
+| 2026-12-02 | v2.3.2 P pill slot 2 renamed "Adjusted Market Change" → "Theoretical Day P&L" (operator: "Is it the adjustment or theoretical day p&l. I want to see theoretical day p&l"), everywhere the label appears — InfoHint tooltip, the slot's own `title` attribute, code comments, this spec. The stale "not yet wired to live data" title text was also corrected (the field has been live since 2026-12-01). The P-pill breakdown popup (`NavBreakdown.svelte`, opened by any of the four P-pill values) now also references the current Theoretical Day P&L total in its caption footnote, reconciled from the same `portfolioAggregates.theoreticalDailyLoss` getter the pill itself reads — it is a portfolio-wide scalar with no per-account breakdown, so it is a caption figure, not a 4th grid column. Files: `frontend/src/lib/PositionStrip.svelte`, `frontend/src/lib/NavBreakdown.svelte`, `frontend/src/lib/data/portfolioStore.svelte.js`. |

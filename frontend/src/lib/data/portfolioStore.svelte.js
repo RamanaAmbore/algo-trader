@@ -1152,6 +1152,7 @@ export const portfolioAggregates = {
    *  theoretical_daily_loss`, published from the last successful
    *  `positionsStore` fetch (see marketDataStores.svelte.js). null when
    *  never published or the backend has nothing to report. Feeds
-   *  PositionStrip's "Adjusted Market Change" node (2026-12-01). */
+   *  PositionStrip's "Theoretical Day P&L" node (2026-12-01; renamed
+   *  from "Adjusted Market Change" 2026-12-02). */
   get theoreticalDailyLoss(){ return getTheoreticalDailyLoss(); },
 };

@@ -148,7 +148,9 @@ test.describe('NavStrip — degraded positions fetch freezes at last-known-good'
     // P pill group is the first .ps-agg; slot index 2 (0-based) within it
     // is _livePositionsPnl (lifetime P&L, Σ r.pnl — no baseline-diff math,
     // the most deterministic slot to assert a frozen value against).
-    // Index 1 is the 2026-12 "Adjusted Market Change" stub (always '—').
+    // Index 1 is "Theoretical Day P&L" (renamed from "Adjusted Market
+    // Change" 2026-12-02) — not asserted here since its null-vs-live-tick
+    // state is independent of this test's degraded-positions scenario.
     const pLifetimeCell = strip.locator('.ps-agg').first().locator('.ps-agg-v').nth(2);
 
     // Wait for the first (healthy) poll to land and paint the real value.
