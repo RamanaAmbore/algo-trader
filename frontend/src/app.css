@@ -1640,6 +1640,79 @@
   color: #6b7280;
 }
 
+/* Horizontal-scroll row consistency fix (operator-reported: "scroll bar
+   thickness, scroll display on the first column is not consistent") —
+   confirmed via a live computed-style + screenshot probe against the
+   real /performance page (both 1280px and 360px, both the Breakdown
+   grid and the Historical Performance grid). Root cause: .ag-theme-ramboq
+   is mounted ONLY by the public /performance route, OUTSIDE
+   .algo-viewport/.algo-content (see the B2 comment on this theme block
+   above), so it never inherits the admin shell's ambient
+   ::-webkit-scrollbar styling ((algo)/+layout.svelte's
+   `:global(.algo-content ::-webkit-scrollbar...)` rules). Left unstyled,
+   AG Grid's own stock CSS (ag-grid.css) gives a pinned-left column's
+   horizontal-scroll row THREE sibling elements —
+   .ag-horizontal-left-spacer (under the pinned column; forces
+   `overflow-x: scroll` even with ZERO real scrollable distance, purely
+   to reserve native-scrollbar HEIGHT for row alignment),
+   .ag-body-horizontal-scroll-viewport (the real scrollable region) and
+   .ag-horizontal-right-spacer (right-pinned mirror) — each rendering its
+   OWN unstyled native browser scrollbar. A native thumb's painted
+   coverage is proportional to clientWidth/scrollWidth: for the spacer
+   that ratio is always exactly 1.0 (nothing to scroll), so its thumb
+   fills the ENTIRE track as one solid, edge-to-edge, plain-grey bar;
+   the real viewport's ratio is a small fraction, so its thumb is a
+   short, centered, rounded native pill. Both already reserve the
+   identical 16px height (AG Grid's own doing) — this was purely a
+   painted-thumb-SHAPE/style mismatch, not a sizing one. Styling all
+   three siblings identically (same track/thumb/radius) brings this
+   page to parity with how the admin shell already treats every
+   ::-webkit-scrollbar uniformly. Deliberately NO inset border /
+   background-clip: padding-box here (unlike the admin ambient rule) —
+   that technique makes an already-thin thumb look thinner/dimmer still,
+   which is the exact secondary inconsistency found on the derivatives
+   page's .byund-scroll (falls through to that ambient rule) vs
+   .cand-scroll (its own opaque, border-free thumb) — kept out of scope
+   here per "fix one issue at a time," but the lesson not to re-introduce
+   it applies. Do NOT also declare scrollbar-color/scrollbar-width on
+   these same selectors — Chromium silently drops ::-webkit-scrollbar
+   sizing when both are present on one element (the exact, separately-
+   documented root cause behind the derivatives page's own
+   .cand-scroll/.byund-scroll history — see that file's comments and
+   derivatives_legs_scrollbar_overlap_regression.spec.js). The
+   standards-track properties stay confined to the @supports fallback
+   below, for a browser with no ::-webkit-scrollbar pseudo-element path
+   at all (Firefox). */
+.ag-theme-ramboq .ag-horizontal-left-spacer::-webkit-scrollbar,
+.ag-theme-ramboq .ag-body-horizontal-scroll-viewport::-webkit-scrollbar,
+.ag-theme-ramboq .ag-horizontal-right-spacer::-webkit-scrollbar {
+  height: 8px;
+}
+.ag-theme-ramboq .ag-horizontal-left-spacer::-webkit-scrollbar-track,
+.ag-theme-ramboq .ag-body-horizontal-scroll-viewport::-webkit-scrollbar-track,
+.ag-theme-ramboq .ag-horizontal-right-spacer::-webkit-scrollbar-track {
+  background: #efebdf;
+}
+.ag-theme-ramboq .ag-horizontal-left-spacer::-webkit-scrollbar-thumb,
+.ag-theme-ramboq .ag-body-horizontal-scroll-viewport::-webkit-scrollbar-thumb,
+.ag-theme-ramboq .ag-horizontal-right-spacer::-webkit-scrollbar-thumb {
+  background: #b8ac90;
+  border-radius: 4px;
+}
+.ag-theme-ramboq .ag-horizontal-left-spacer::-webkit-scrollbar-thumb:hover,
+.ag-theme-ramboq .ag-body-horizontal-scroll-viewport::-webkit-scrollbar-thumb:hover,
+.ag-theme-ramboq .ag-horizontal-right-spacer::-webkit-scrollbar-thumb:hover {
+  background: #a0906d;
+}
+@supports not selector(::-webkit-scrollbar) {
+  .ag-theme-ramboq .ag-horizontal-left-spacer,
+  .ag-theme-ramboq .ag-body-horizontal-scroll-viewport,
+  .ag-theme-ramboq .ag-horizontal-right-spacer {
+    scrollbar-width: thin;
+    scrollbar-color: #b8ac90 #efebdf;
+  }
+}
+
 /* ── AG Grid — Algo theme (dark amber terminal) ───────────────────────────── */
 /*
  * AG Grid theme for the algo console. Header: muted-slate text + amber
