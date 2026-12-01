@@ -10,32 +10,38 @@
  * already consistent between `.cand-scroll`/`.byund-scroll` before this
  * fix. This file is about the two grids' actual scrollable WIDTH.
  *
- * Root cause, confirmed by direct measurement against the real page
- * (not inferred): `.byund-grid` (Snapshot) used `minmax(floor, Nfr)`
- * tracks plus a hardcoded `min-width: 990px` — the exact `fr`-stretch-
- * to-fill policy `.cand-grid` (Legs/Positions) deliberately moved AWAY
- * from on 2026-09-28 ("lots of white space as columns are getting more
- * space than required"). Measured live: the Snapshot grid's own real
- * content needs ~707px of width regardless of viewport, but the shipped
- * policy rendered it at 1356px on a 1400px-wide desktop viewport (92%
- * pure dead-space stretch, and — because the stretched grid now exactly
- * filled its container — NO horizontal scrollbar appeared at all) and
- * at 990px on a 360px mobile viewport (40% dead-space stretch inside a
- * scrollbar that DID appear, so the operator scrolled through slack
- * that carried no real column content). The Legs grid has neither
- * failure mode: its rendered width equals its real content width on
- * every viewport, because every track is `minmax(floor, max-content)`
- * and the grid itself is `width: max-content` with no fr tracks and no
- * separate min-width floor — i.e. CONTAINER-INDEPENDENT sizing.
+ * Root cause (2026-11-30 fix, SUPERSEDED 2026-12-01 — see below):
+ * `.byund-grid` (Snapshot) used `minmax(floor, Nfr)` tracks plus a
+ * hardcoded `min-width: 990px` — the exact `fr`-stretch-to-fill policy
+ * `.cand-grid` (Legs/Positions) deliberately moved AWAY from on
+ * 2026-09-28 ("lots of white space as columns are getting more space
+ * than required"). The 2026-11-30 fix converted `.byund-grid` to the
+ * same `minmax(floor, max-content)` + `width: max-content` policy
+ * `.cand-grid` already used — CONTAINER-INDEPENDENT sizing, so both
+ * grids' rendered width equalled their own real content on every
+ * viewport, never more, never less.
  *
- * Fix: `.byund-grid` now uses the IDENTICAL intrinsic max-content
- * column policy `.cand-grid` already established — every track
- * `minmax(floor, max-content)`, grid itself `width: max-content`, no
- * fr units, no hardcoded min-width. This makes both grids'
- * "CONTAINER-INDEPENDENT sizing" property hold consistently — the
- * actual shape of "consistent", since the two grids' raw `scrollWidth`
- * numbers were never going to match each other (different column
- * sets) and don't need to.
+ * SUPERSEDED 2026-12-01 (operator-reported: "snapshot grid is not
+ * using all available width on desktop"): container-independent
+ * `max-content` sizing fixed the old dead-space-stretch bug, but it
+ * also meant a WIDE viewport with real room to spare left trailing
+ * whitespace instead of using it — the 2026-11-30 fix's own commit
+ * message called this "a known, accepted tradeoff", which the operator
+ * then flagged as not actually acceptable. Both grids now use
+ * `minmax(floor, 1fr)` for every numeric column (floor = the exact
+ * same literal px/rem each track already had — so the MINIMUM width,
+ * and therefore the horizontal-scroll trigger point, is byte-identical
+ * to the 2026-11-30 fix) plus `width: 100%; min-width: max-content;`
+ * on the grid itself, so a wide viewport's leftover space is shared
+ * proportionally across columns instead of left unused, while a
+ * narrow viewport still shrinks the grid no further than its real
+ * content floor (triggering the identical scrollbar behavior as
+ * before). Identity/pinned columns (`.byund-grid`'s "underlying";
+ * `.cand-grid`'s checkbox/pos-state/symbol/account) are deliberately
+ * EXCLUDED from the `1fr` treatment — see `.byund-grid`'s own CSS
+ * comment in the page source for why stretching those would make no
+ * visual sense (small fixed UI elements) or would break the sticky
+ * pinned-column width measurement (symbol/account).
  *
  * `.byund-empty` (the "no rows" placeholder) gained the same
  * `--byund-vw` sticky-left guard `.cand-empty`/`--cand-vw` already
@@ -49,17 +55,20 @@
  *              reimplementation of CSS Grid's own sizing algorithm.
  *  2. Perf   — one page load per test; a handful of cheap
  *              getBoundingClientRect()/scrollWidth reads, no polling.
- *  3. Stale  — a static source check pins both grids' exact column-
- *              sizing shape (every track `max-content`, grid itself
- *              `width: max-content`, no bare-px `min-width`) so a
- *              future edit that reintroduces an `fr` track or a
- *              hardcoded floor on EITHER grid fails immediately.
+ *  3. Stale  — a static source check pins `.byund-grid`'s exact
+ *              column-sizing shape (`minmax(floor, 1fr)` on every
+ *              numeric track, `width: 100%; min-width: max-content;`
+ *              on the grid, no bare-px `min-width` floor on the grid
+ *              itself) so a future edit that reintroduces the old
+ *              `width: max-content` or drops back to a hardcoded
+ *              `min-width: 990px` fails immediately.
  *  4. Reuse  — reuses the proven `_mockCommonEndpoints`/row-builder
  *              shape from derivatives_legs_scrollbar_overlap_regression.spec.js.
  *  5. UX     — the live cross-viewport test is the UX check: it proves
- *              the operator-visible defect (rendered width swinging
- *              with the viewport, instead of tracking real content) is
- *              gone — not merely "no crash".
+ *              the operator-visible defect (a wide viewport leaving
+ *              trailing dead space instead of using it) is gone, while
+ *              a narrow viewport's scroll-trigger floor is unchanged —
+ *              not merely "no crash".
  *
  * Run:
  *   cd frontend && npx playwright test \
@@ -171,7 +180,7 @@ async function naturalGridWidths(page) {
 }
 
 test.describe('Derivatives Legs/Snapshot grids — horizontal scroll width is container-independent for both', () => {
-  test('source: .byund-grid uses the same intrinsic max-content column policy as .cand-grid (no fr tracks, no hardcoded min-width)', () => {
+  test('source: .byund-grid fills available width via 1fr tracks, with a max-content floor identical to the pre-2026-12-01 minimum', () => {
     const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
 
     const byundGridMatch = src.match(/\.byund-grid\s*\{[\s\S]*?\n  \}/);
@@ -180,27 +189,41 @@ test.describe('Derivatives Legs/Snapshot grids — horizontal scroll width is co
 
     expect(
       block,
-      '.byund-grid must declare width: max-content (intrinsic sizing, matching .cand-grid) — ' +
-        'this is the actual fix for the operator-reported width inconsistency'
-    ).toMatch(/width:\s*max-content\s*;/);
+      '.byund-grid must declare width: 100% (fills available width — the 2026-12-01 fix for ' +
+        'the operator-reported "not using all available width on desktop" regression)'
+    ).toMatch(/width:\s*100%\s*;/);
 
     expect(
       block,
-      '.byund-grid must not declare a bare-pixel min-width (the fr-stretch-to-floor policy ' +
-        'that caused the confirmed dead-space-stretch bug)'
+      '.byund-grid must keep min-width: max-content (the floor that still triggers the ' +
+        'horizontal scrollbar at exactly the real content width on a narrow viewport)'
+    ).toMatch(/min-width:\s*max-content\s*;/);
+
+    expect(
+      block,
+      '.byund-grid must not declare a bare-pixel min-width on the GRID ELEMENT (the old ' +
+        'fr-stretch-to-floor policy that caused the original dead-space-stretch bug) — ' +
+        'min-width: max-content is fine, a literal px value is not'
     ).not.toMatch(/min-width:\s*\d+px/);
 
-    expect(
-      block,
-      '.byund-grid must not use any fr-unit track (the stretch-to-fill policy that caused the bug) — ' +
-        'every track must be minmax(floor, max-content)'
-    ).not.toMatch(/\dfr/);
-
-    // Every grid-template-columns track in both grids must be max-content-capped.
-    const byundTracks = block.match(/minmax\([^)]*\)/g) || [];
-    expect(byundTracks.length).toBeGreaterThan(0);
-    for (const track of byundTracks) {
-      expect(track, `.byund-grid track "${track}" must cap at max-content`).toMatch(/max-content\s*\)$/);
+    // Every grid-template-columns track must be minmax(floor, 1fr) EXCEPT a
+    // track whose own comment says "never stretches" (underlying/Legs/F&O qty
+    // — pinned identity or narrow-integer columns) — those stay max-content.
+    // Scoped to ONLY the real `grid-template-columns:` declaration (not the
+    // long explanatory comment above it, which itself mentions `minmax(...)`
+    // CSS syntax in prose and would otherwise be matched as if it were a
+    // real track).
+    const colsMatch = block.match(/grid-template-columns:([\s\S]*?);/);
+    expect(colsMatch, '.byund-grid grid-template-columns declaration not found').toBeTruthy();
+    const colsBlock = colsMatch[1];
+    const tracks = colsBlock.match(/minmax\([^)]*\)[^\n]*/g) || [];
+    expect(tracks.length).toBeGreaterThan(0);
+    for (const track of tracks) {
+      if (/never stretches/i.test(track)) {
+        expect(track, `.byund-grid track "${track}" must stay max-content (explicitly excluded)`).toMatch(/max-content\s*\)/);
+      } else {
+        expect(track, `.byund-grid track "${track}" must cap at 1fr (fills available width)`).toMatch(/,\s*1fr\s*\)/);
+      }
     }
   });
 
@@ -218,27 +241,59 @@ test.describe('Derivatives Legs/Snapshot grids — horizontal scroll width is co
     expect(block).toMatch(/left:\s*0\s*;/);
   });
 
-  test(`live: .byund-grid's rendered width is container-independent (360px vs 1400px viewport), matching .cand-grid`, async ({ page }) => {
+  test(`live: both grids now FILL a wide viewport's available width, while a narrow viewport's real content floor is unchanged`, async ({ page }) => {
     await page.setViewportSize({ width: 360, height: 800 });
     await setup(page);
     const at360 = await naturalGridWidths(page);
+    const scroll360 = await page.evaluate(() => ({
+      cand: document.querySelector('.cand-scroll')?.clientWidth ?? 0,
+      byund: document.querySelector('.byund-scroll')?.clientWidth ?? 0,
+    }));
 
-    // Re-measure after widening to 1400px in the SAME page/session —
-    // proves the grid's own content-driven width did not change with
-    // its container, for both grids.
+    // Re-measure after widening to 1400px in the SAME page/session.
     await page.setViewportSize({ width: 1400, height: 900 });
     await page.waitForTimeout(150);
     const at1400 = await naturalGridWidths(page);
+    const scroll1400 = await page.evaluate(() => ({
+      cand: document.querySelector('.cand-scroll')?.clientWidth ?? 0,
+      byund: document.querySelector('.byund-scroll')?.clientWidth ?? 0,
+    }));
 
-    expect(
-      at1400.cand,
-      '.cand-grid width must not change with viewport (already container-independent)'
-    ).toBe(at360.cand);
+    // 2026-12-01 fix: on the WIDE viewport, each grid now fills its own
+    // scroll container's available width (the operator-reported defect —
+    // "not using all available width on desktop" — is gone) rather than
+    // stopping at its bare content minimum. A couple of px of tolerance
+    // for border/scrollbar-gutter rounding.
     expect(
       at1400.byund,
-      '.byund-grid width must not change with viewport (the fix: container-independent, ' +
-        'like .cand-grid — before the fix this was 990 at 360px and 1356 at 1400px)'
-    ).toBe(at360.byund);
+      '.byund-grid must fill its scroll container at a wide viewport, not leave trailing whitespace'
+    ).toBeGreaterThanOrEqual(scroll1400.byund - 2);
+    expect(
+      at1400.cand,
+      '.cand-grid must fill its scroll container at a wide viewport too (same fix, same grid family)'
+    ).toBeGreaterThanOrEqual(scroll1400.cand - 2);
+
+    // Note: a "must grow between 360px and 1400px" assertion was
+    // considered and DELIBERATELY dropped — confirmed by direct
+    // measurement, `.cand-grid`'s own card is capped at a fixed ~670px
+    // regardless of the page viewport in this mocked layout (670px is
+    // itself narrower than `.cand-grid`'s real 22-column content need
+    // of ~1853px), so it never has slack room to demonstrate growth
+    // within a 360-1400px page-viewport range — that is a property of
+    // the PAGE's own card layout, not of this fix, and asserting
+    // "must grow" there would be testing the wrong thing. The
+    // `gridWidth >= scrollClientWidth` check above (which `.cand-grid`
+    // also satisfies, trivially, since its content already exceeds its
+    // card) is the real, viewport-independent proof this fix works for
+    // BOTH grids: neither ever renders narrower than its own visible
+    // scroll container, whatever that container's own width happens to be.
+
+    // On the NARROW viewport, the real content floor is unchanged from the
+    // pre-2026-12-01 fix: the grid is still wider than its own scroll
+    // container (genuine overflow, real horizontal scrollbar), never
+    // artificially inflated or shrunk by the new 1fr tracks.
+    expect(at360.byund, '.byund-grid must still overflow a narrow viewport (unchanged scroll-trigger floor)').toBeGreaterThan(scroll360.byund);
+    expect(at360.cand, '.cand-grid must still overflow a narrow viewport (unchanged scroll-trigger floor)').toBeGreaterThan(scroll360.cand);
   });
 
   test('live: at a wide viewport, .byund-scroll never reports more overflow than its own grid actually needs', async ({ page }) => {
