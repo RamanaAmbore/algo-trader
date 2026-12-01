@@ -3,7 +3,7 @@
 Single source of truth for the `/pulse` page behavior across all market states, user states,
 and data sources. Code, tests, and documentation must stay in sync with this file.
 
-**Version**: 1.25 — 2026-10-19  
+**Version**: 1.30 — 2026-12-02  
 **Owner**: Platform  
 **Linked files**: `frontend/src/lib/MarketPulse.svelte` · `frontend/src/lib/data/marketDataStores.svelte.js` · `frontend/src/lib/data/positionsDayPnlStore.svelte.js` · `frontend/src/lib/data/holdingsDayPnlStore.svelte.js` · `frontend/src/app.css` · `frontend/src/lib/data/quoteStream.js` · `frontend/src/lib/data/tickStaleness.svelte.js` · `frontend/src/lib/RefreshButton.svelte` · `backend/api/background.py` · `backend/api/routes/quote.py` · `backend/api/routes/watchlist.py` · `backend/api/helpers/snapshot_gate.py` · `backend/api/algo/daily_snapshot.py` · `backend/api/routes/holdings.py`
 
@@ -1667,46 +1667,53 @@ For Snapshot EXP column (MarketPulse Derivatives view):
 - **Open leg** (qty ≠ 0): `expiryPnl(c, spot) + (c.realised || 0)`
 - **Closed leg** (qty = 0): `c.realised || c.pnl` (locked value, not null/empty)
 
-### 17.1 Payoff Chart Spot Price Resolution — Front-Month vs Anchor Contract
+### 17.1 Payoff Chart Spot Price Resolution — Held Real Anchor vs Front-Month Browsing Default
 
-The derivatives page (Snapshot grid, Payoff overlay, NavStrip) resolve underlying spot 
-prices through a **unified front-month path** and a **separate anchor-contract path for 
-the payoff marker** (Sep 2026, commit b1b946a8).
+**Superseded 2026-12-02** — the "always front-month for Snapshot/NavStrip, anchor-only-for-the-Payoff-marker"
+split documented below (Sep 2026, commit b1b946a8) was an **operator-confirmed design at the time**, but
+produced a visible, confusing mismatch for GOLD/GOLDM/SILVER/SILVERM specifically: their futures trade on a
+wider cycle than their options (a held December option's real settlement partner is the February future, not
+December), so front-month and the real anchor are genuinely different contracts/prices for these four roots —
+unlike every other MCX root, where front-month already equals the anchor. Operator: "whatever you show in
+payoff layover for underlying price, show it in position legs of derivatives too and snapshot and other
+places. It should be consistent across." This reverses the split below for any HELD position; an unheld/
+browsing-only root is unaffected.
 
-**Snapshot grid and NavStrip spot prices (always front-month)**:
-- `_undLive` derived in `+page.svelte` iterates `_underlyingQuoteKeys` and resolves each 
-  root via `resolveUnderlyingTradingsymbol()` to the front-month contract (e.g., MCX 
-  "CRUDEOIL" → "CRUDEOIL26OCTFUT"; index "NIFTY" → "NIFTY 50").
-- `getUnderlyingSpot(root)` in `underlyingSpotStore.svelte.js` applies the same 
-  resolution, ensuring NavStrip's Exp P&L uses front-month for all MCX/index underlyings.
-- Both sources read `liveSnap(tradingsymbol)?.ltp` (SSE, 4Hz), falling back to 
-  batchQuote cache, ensuring unified LTP source across all surfaces.
+**Current rule**: when a position is HELD for a root, Snapshot/NavStrip/Pulse now resolve the SAME real
+settlement-anchor contract the Payoff marker already used — `backend/api/schemas.py:PositionRow.
+underlying_anchor_contract` (stamped in `positions.py:_enrich_position_greeks`, from the same
+`option_underlying_quote_key()` call that prices `underlying_ltp`), picked per root via
+`resolveUnderlying.js:pickHeldAnchorContract()`/`resolveDisplayUnderlyingTs()`, and live-ticked via
+`resolveAnchorContractSpot()` (the same Tier-1-live-tick/Tier-2-fallback core `payoffSpot` itself uses).
+`underlyingSpotStore.svelte.js:getUnderlyingSpot(root, anchorTs)` and `pulseLoad.js:collectUnderlyings()`
+carry the same fix. A root with NO held position keeps the original front-month resolution below exactly —
+that case is unaffected and is not a regression.
 
-**Payoff overlay marker (anchor-contract specific)**:
-- `payoffSpot` derived in `+page.svelte` Tier 1 reads `liveSnap(anchor)` where 
-  `anchor = strategy?.spot_anchor_contract` (the contract the backend priced the curve 
-  against).
-- Tier 2 falls back to `strategy?.spot` (backend's resolved anchor-contract price, 
-  guaranteed accurate after cold-start fix: no `spot` override sent, so backend always 
-  resolves correctly).
-- Tier 3 falls back to `liveSpot` (front-month) when strategy not yet loaded.
-- **Operator-confirmed design**: the marker sits on the anchor contract to match the 
-  payoff curve's pricing basis. On contango MCX roots, the marker and curve anchor may 
-  differ from Snapshot's front-month price — this is intentional, not a desync.
+**Unheld/browsing-only root (front-month, unchanged from the original design)**:
+- `_undLive` derived in `+page.svelte` iterates `_underlyingQuoteKeys` and resolves each
+  root via `resolveUnderlyingTradingsymbol()` to the front-month contract (e.g., MCX
+  "CRUDEOIL" → "CRUDEOIL26OCTFUT"; index "NIFTY" → "NIFTY 50") when no held position's real
+  anchor is available.
+- Both the held-anchor and front-month paths read `liveSnap(tradingsymbol)?.ltp` (SSE, 4Hz),
+  falling back to batchQuote cache.
 
-**Spot price tick refresh (Sep 2026, commit d8633d4e, refined b1b946a8)**:
-- `Snapshot` grid LTP resolves front-month via `liveSnap(resolveUnderlyingTradingsymbol(root))`
-  and updates at 4Hz SSE rate.
-- `Payoff marker` price resolves anchor contract via `liveSnap(strategy.spot_anchor_contract)` 
-  and updates at 4Hz SSE rate.
-- Both refresh immediately on SSE tick arrival; poll-driven batchQuote completions 
-  trigger re-derive via `_quoteGeneration` counter.
+**Payoff overlay marker (unchanged — this is the value every other surface now matches for a held root)**:
+- `payoffSpot` derived in `+page.svelte` Tier 1 reads `liveSnap(anchor)` where
+  `anchor = strategy?.spot_anchor_contract` (the contract the backend priced the curve
+  against), via the shared `resolveAnchorContractSpot()` core.
+- Tier 2 falls back to `strategy?.spot` (backend's resolved anchor-contract price).
+- Tier 3 falls back to `liveSpot` (front-month) when strategy not yet loaded — identical to the
+  held-anchor-unavailable fallback the other surfaces now also use.
 
-**Rationale**: Front-month resolution ensures consistent LTP display across Snapshot, 
-NavStrip, and MarketPulse grids — all operators see the same "current market" price 
-regardless of where they look. Anchor-contract marker ensures the payoff curve and its 
-spot reference point sit on the same contract (the legs' modal expiry), eliminating 
-visual misalignment on multi-leg strategies spanning different expirations.
+**Spot price tick refresh** — all surfaces refresh immediately on SSE tick arrival (4Hz), whichever
+contract (front-month or real anchor) they're currently resolved to; poll-driven batchQuote completions
+trigger re-derive via `_quoteGeneration` counter.
+
+**Rationale (current)**: a held position's real settlement-anchor contract is the single number that
+actually matches that position's P&L math, so every surface showing "this underlying's price" for a held
+root now shows that number, never an independently-derived front-month guess that can diverge from it. An
+unheld/browsing root still shows front-month, since there's no anchor to prefer and front-month remains the
+correct generic "what's the market doing" default there.
 
 ### 17.2 OptionsPayoff Overlay — SPOT and CHG% Flash on Tick
 
@@ -2837,4 +2844,5 @@ See `PULSE_SPEC.md §9 Known Defects` section (BD1–BD4 fixed in `b1d7654c`, D1
 | 2026-10-20 | v1.26 Single arbitrated source per field (commits 9a983ca5, 8d6be90e, 5ea76387): new §11.3. Day P&L % denominator now reads backend `prev_close` only (`_prevCloseSsot`), never live-quote `row.close`; zero-prior-settlement rows fall back to cost basis instead of blanking. Underlying-anchor rows consolidate onto `_applyQuoteFields`; `_applyUnderlyingQuoteFields` deleted. Left-grid `change_pct` (raw symbol change) is unchanged and remains live-quote-sourced. |
 | 2026-10-21 | v1.27 Draft positions UX round 2 (commit `d361bf9c`): §4.4.1 new subsection. Long-press (touch) / right-click (desktop) on a draft row replaces the per-row checkbox for bulk clear; the Clear button is hidden until a draft is selected, with a Cancel control beside it. OrderBook and LogPanel relabel draft `AlgoOrder` rows with a DRAFT pill and exclude them from every status chip. Derivatives payoff gains a per-underlying DRAFT ON/OFF toggle, gated through `_isLegEnabled`. |
 | 2026-10-22 | v1.28 Draft sweep + unified context menu (commits `e8ca302b`, `85a275cd`): §4.4.1 amended. A draft surviving to the next trading-day 08:00 IST boundary after its creation is auto-cleared (no new UI). Long-press/right-click on a draft row no longer selects it directly — it opens the same unified `SymbolContextMenu.svelte` every other row type opens, with "Select for clear"/"Promote to real" as draft-only menu items. MarketPulse's separate hand-rolled context menu is removed; all six of its buckets now use the shared component. Also fixes the derivatives Legs grid's "No candidates" empty-state rendering shifted off the visible scroll viewport in fullscreen. |
-| 2026-12-01 | v1.29 Legs grid closed-leg checkbox (dev, not yet on main): §17.7a new. The dim on `cand-closed` rows now targets every direct child cell except the payoff checkbox (`.cand-pin-cb`), so a closed leg's checkbox reads as a live control. Visual only; payoff and TOTAL-row inclusion logic unchanged. Files: `frontend/src/routes/(algo)/admin/derivatives/CandidateLegRow.svelte`. |
+| 2026-12-01 | v1.29 Legs grid closed-leg checkbox: §17.7a new. The dim on `cand-closed` rows now targets every direct child cell except the payoff checkbox (`.cand-pin-cb`), so a closed leg's checkbox reads as a live control. Visual only; payoff and TOTAL-row inclusion logic unchanged. Files: `frontend/src/routes/(algo)/admin/derivatives/CandidateLegRow.svelte`. |
+| 2026-12-02 | v1.30 Real settlement-anchor contract supersedes front-month for a HELD GOLD/GOLDM/SILVER/SILVERM position, everywhere: §17.1 rewritten. Snapshot/NavStrip/Pulse now show the same real anchor contract the Payoff marker already used, for any held position — front-month is unchanged for an unheld/browsing root. New `PositionRow.underlying_anchor_contract` field; new shared resolver `resolveAnchorContractSpot()`/`pickHeldAnchorContract()`/`resolveDisplayUnderlyingTs()` (`resolveUnderlying.js`). Files: `backend/api/schemas.py`, `backend/api/routes/positions.py`, `backend/api/background.py`, `frontend/src/lib/data/resolveUnderlying.js`, `frontend/src/lib/data/underlyingSpotStore.svelte.js`, `frontend/src/lib/data/pulseLoad.js`, `frontend/src/lib/data/portfolioStore.svelte.js`, `frontend/src/lib/PositionStrip.svelte`, `frontend/src/routes/(algo)/admin/derivatives/+page.svelte`. |

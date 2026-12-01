@@ -4,7 +4,7 @@ Single source of truth for the NavStrip header band behavior across all market s
 and execution modes. The NavStrip is a fixed band pinned below the navbar showing live
 P&L, margin, cash, and holdings aggregates across all broker accounts.
 
-**Version**: 2.3.2 — 2026-12-02  
+**Version**: 2.3.3 — 2026-12-02  
 **Owner**: Platform  
 **Linked files**: `frontend/src/lib/PositionStrip.svelte` · `frontend/src/lib/NavBreakdown.svelte` · `frontend/src/lib/BrokerHealthBadge.svelte` · `frontend/src/lib/InfoHint.svelte` · `frontend/src/lib/data/nav.js` · `backend/api/routes/positions.py` · `backend/api/routes/nav.py` · `backend/api/algo/nav.py` · `backend/api/algo/pnl_math.py`
 
@@ -207,6 +207,14 @@ surfaces share a single SSOT: `underlyingSpotStore` in `frontend/src/lib/data/un
 - `/admin/derivatives` page's `loadUnderlyingQuotes()` also delegates to 
   `loadUnderlyingSpots()`, writing to the same shared store
 - Both pages read via `getUnderlyingSpot(root)` → converged Exp P&L values
+
+**Real anchor contract for a HELD position (2026-12-02)** — `getUnderlyingSpot(root, anchorTs)` gained an
+optional second argument: when a position is held for `root` and its row carries a resolved
+`underlying_anchor_contract` (backend, MCX bimonthly roots only — GOLD/GOLDM/SILVER/SILVERM), the caller
+passes that symbol and the LTP resolves against it instead of the plain front-month lookup — the SAME real
+contract the Payoff chart's own marker uses, per `docs/specs/PULSE_SPEC.md` §17.1 (rewritten that same day).
+Omitting `anchorTs` preserves the original front-month behavior exactly (every other root, and any
+root with no held position, is unaffected).
 
 #### Positions Derived Store (positionsDerivedStore)
 
@@ -950,3 +958,4 @@ after close (snapshot path). See [DESIGN_GUIDE.md §21.5.5](DESIGN_GUIDE.md) for
 | 2026-12-01 | v2.3 NavStrip restructure: (1) standalone C pill removed; Available Cash is the third value of the M pill (§1 M pill, §2 SSOT, §6 colours). NavBreakdown M-panel gained a Cash column. (2) P pill gained slot 2 "Adjusted Market Change" (`.ps-theo`), a theoretical frozen-vol Day P&L move from `PositionsResponse.theoretical_daily_loss`; slots 3 and 4 are Lifetime and Expiry. Null, never 0. (3) FIRM NAV card on `/performance`: Day P&L, Realized and Unrealized open a centred breakdown popup (`NavCardBreakdown.svelte`), reconciled to the card total. (4) `portfolioAggregates.unrealizedTotal` and `todaysClosedRealized` are shared live getters, with per-account maps, in `portfolioStore.svelte.js`. Files: `frontend/src/lib/PositionStrip.svelte`, `frontend/src/lib/NavBreakdown.svelte`, `frontend/src/lib/NavCard.svelte`, `frontend/src/lib/NavCardBreakdown.svelte`, `frontend/src/lib/data/portfolioStore.svelte.js`, `frontend/src/lib/data/marketDataStores.svelte.js`, `backend/api/schemas.py`. |
 | 2026-12-01 | v2.3.1 FIRM NAV breakdown popup follow-up (commit `f07025c56`): (1) popup gated to `isLoggedIn` — anonymous visitors still see the FIRM NAV figures, just not the per-account drill-down. (2) Popup palette now matches the mounting page's theme (`theme` prop resolved from the DOM ancestor at click time) instead of the hardcoded dark/algo look — `/performance` renders the public cream palette (`ag-theme-ramboq` grid). (3) NavStrip's `.ps-strip-scroll` gap widened 0.6rem → 1rem so the P/M/H pill groups read as clearly separated. Files: `frontend/src/lib/NavCard.svelte`, `frontend/src/lib/NavCardBreakdown.svelte`, `frontend/src/lib/PositionStrip.svelte`. |
 | 2026-12-02 | v2.3.2 P pill slot 2 renamed "Adjusted Market Change" → "Theoretical Day P&L" (operator: "Is it the adjustment or theoretical day p&l. I want to see theoretical day p&l"), everywhere the label appears — InfoHint tooltip, the slot's own `title` attribute, code comments, this spec. The stale "not yet wired to live data" title text was also corrected (the field has been live since 2026-12-01). The P-pill breakdown popup (`NavBreakdown.svelte`, opened by any of the four P-pill values) now also references the current Theoretical Day P&L total in its caption footnote, reconciled from the same `portfolioAggregates.theoreticalDailyLoss` getter the pill itself reads — it is a portfolio-wide scalar with no per-account breakdown, so it is a caption figure, not a 4th grid column. Files: `frontend/src/lib/PositionStrip.svelte`, `frontend/src/lib/NavBreakdown.svelte`, `frontend/src/lib/data/portfolioStore.svelte.js`. |
+| 2026-12-02 | v2.3.3 NavStrip's Exp P&L (P:4) now reads the real settlement-anchor contract for a HELD GOLD/GOLDM/SILVER/SILVERM position, same as the Payoff chart marker, instead of always front-month — `getUnderlyingSpot(root, anchorTs)` gained the optional `anchorTs` param, threaded from `PositionStrip.svelte`'s own `_loadUnderlyingSpots()` anchor subscription. See `docs/specs/PULSE_SPEC.md` §17.1 (rewritten) for the full cross-surface fix this is one consumer of. Files: `frontend/src/lib/data/underlyingSpotStore.svelte.js`, `frontend/src/lib/PositionStrip.svelte`. |
