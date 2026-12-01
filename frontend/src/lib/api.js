@@ -430,7 +430,7 @@ function _payoffClipErrorText(/** @type {number} */ status, /** @type {unknown} 
 }
 
 /**
- * @param {{underlying: string, account: string, start_date?: string, end_date?: string}} payload
+ * @param {{underlying: string, accounts: string[], start_date?: string, end_date?: string}} payload
  * @param {{signal?: AbortSignal}} [opts] - Pass an AbortSignal (e.g. tied
  *   to component unmount) to cancel an in-flight render; omitting it
  *   falls back to an internal 150s ceiling (the render can legitimately

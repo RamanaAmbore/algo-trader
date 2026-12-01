@@ -133,7 +133,7 @@ class TestClosedPositionAppearsThenDisappears:
         ])
         with _patch_async_session(clip_session_factory), _patch_today(date(2026, 9, 25)):
             frames = await pc.reconstruct_position_timeline(
-                account, "GOLD", date(2026, 9, 18), date(2026, 9, 24),
+                [account], "GOLD", date(2026, 9, 18), date(2026, 9, 24),
             )
 
         assert len(frames) == 2, [f.as_of for f in frames]
@@ -269,7 +269,7 @@ class TestSettlementLabelling:
         ])
         with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 28)):
             frames = await pc.reconstruct_position_timeline(
-                account, "GOLDM", date(2026, 11, 26), date(2026, 11, 27),
+                [account], "GOLDM", date(2026, 11, 26), date(2026, 11, 27),
             )
         settlement_frames = [f for f in frames if f.event_type == "settlement"]
         assert len(settlement_frames) == 1
@@ -302,7 +302,7 @@ class TestSettlementLabelling:
         ])
         with _patch_async_session(clip_session_factory), _patch_today(date(2026, 9, 20)):
             frames = await pc.reconstruct_position_timeline(
-                account, "GOLD", date(2026, 9, 18), date(2026, 9, 18),
+                [account], "GOLD", date(2026, 9, 18), date(2026, 9, 18),
             )
         assert len(frames) == 1
         assert frames[0].event_type == "trade"
@@ -330,7 +330,7 @@ class TestFrameCapEnforced:
 
         with _patch_async_session(clip_session_factory), _patch_today(end + timedelta(days=1)):
             with pytest.raises(pc.FrameCapExceeded) as exc_info:
-                await pc.reconstruct_position_timeline(account, "GOLD", start, end)
+                await pc.reconstruct_position_timeline([account], "GOLD", start, end)
         assert exc_info.value.count > pc.MAX_FRAMES
 
 
@@ -359,7 +359,7 @@ class TestTodayBucket:
 
         with _patch_async_session(clip_session_factory), _patch_today(today):
             frames = await pc.reconstruct_position_timeline(
-                account, "GOLD", date(2026, 11, 26), today,
+                [account], "GOLD", date(2026, 11, 26), today,
             )
 
         today_frames = [f for f in frames if f.event_type == "today"]
@@ -397,13 +397,260 @@ class TestTodayBucket:
 
         with _patch_async_session(clip_session_factory), _patch_today(today):
             frames = await pc.reconstruct_position_timeline(
-                account, "GOLD", date(2026, 11, 26), today,
+                [account], "GOLD", date(2026, 11, 26), today,
             )
         today_frames = [f for f in frames if f.event_type == "today"]
         assert len(today_frames) == 1
         leg = next(l for l in today_frames[0].legs if l["symbol"] == sym)
         # If double-counted this would be 200, not 100.
         assert leg["qty"] == 100
+
+
+# ---------------------------------------------------------------------------
+# Multi-account combining — reconstruct_position_timeline(accounts: list[str])
+# ---------------------------------------------------------------------------
+
+class TestMultiAccountCombining:
+    @pytest.mark.asyncio
+    async def test_two_accounts_each_holding_a_leg_combine_into_one_curve(self, clip_session_factory):
+        """Two different accounts each hold a leg of the SAME underlying
+        on the SAME day -- both legs must appear in the one combined
+        frame, summed correctly in the payoff math, never one
+        overwriting the other (the whole point of keying `running` by
+        `(account, symbol)` instead of bare `symbol`)."""
+        acct_a, acct_b = "ZG0790", "ZJ6294"
+        d = date(2026, 11, 26)
+        await _seed(clip_session_factory, [
+            _dbook(acct_a, d, "GOLD26DECFUT", -40, 125001.0, ltp=125000.0, lot_size=10),
+            _dbook(acct_b, d, "GOLD26NOV123000CE", -100, 2805.5, ltp=713.0),
+        ])
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 27)):
+            frames = await pc.reconstruct_position_timeline(
+                [acct_a, acct_b], "GOLD", d, d,
+            )
+        assert len(frames) == 1
+        legs = frames[0].legs
+        assert len(legs) == 2
+        leg_a = next(l for l in legs if l["account"] == acct_a)
+        leg_b = next(l for l in legs if l["account"] == acct_b)
+        assert leg_a["symbol"] == "GOLD26DECFUT" and leg_a["qty"] == -40
+        assert leg_b["symbol"] == "GOLD26NOV123000CE" and leg_b["qty"] == -100
+
+        combined = pc.render_frame_curve(legs)
+        assert combined is not None
+        assert combined["active_legs"] == 2
+
+        from backend.api.algo.derivatives import multileg_payoff_curve
+        manual = multileg_payoff_curve(
+            [
+                {"kind": "fut", "qty": -40, "entry_price": 125001.0},
+                {"kind": "opt", "qty": -100, "entry_price": 2805.5,
+                 "strike": 123000.0, "opt_type": "CE", "is_mcx": True},
+            ],
+            S=125000.0, span_pct=pc.SPOT_SPAN_PCT, points=pc.CURVE_POINTS, eval_T=None,
+        )
+        assert [p["expiry_value"] for p in combined["curve"]] == pytest.approx(
+            [p["expiry_value"] for p in manual],
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_day_only_one_account_changes_still_emits_both_accounts_state(self, clip_session_factory):
+        """On a date where only account A's leg actually changes,
+        account B's unchanged (carried-forward) leg must still appear in
+        the emitted frame -- a frame always reflects the CURRENT combined
+        state of every account, not just whichever one moved that day."""
+        acct_a, acct_b = "ZG0790", "ZJ6294"
+        sym_a = "GOLD26NOV123000CE"
+        sym_b = "GOLD26NOV124000PE"
+        await _seed(clip_session_factory, [
+            # Seed day (before start_date) -- both accounts already open.
+            _dbook(acct_a, date(2026, 11, 24), sym_a, -100, 2805.5, ltp=700.0),
+            _dbook(acct_b, date(2026, 11, 24), sym_b, 50, 610.0, ltp=600.0),
+            # start_date=25th: A's qty changes, B's row is an unchanged
+            # carry-forward (same qty/avg_cost as the seed day).
+            _dbook(acct_a, date(2026, 11, 25), sym_a, -150, 2805.5, ltp=720.0),
+            _dbook(acct_b, date(2026, 11, 25), sym_b, 50, 610.0, ltp=605.0),
+        ])
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 26)):
+            frames = await pc.reconstruct_position_timeline(
+                [acct_a, acct_b], "GOLD", date(2026, 11, 25), date(2026, 11, 25),
+            )
+        # A nonzero seed state (both legs already open the day before
+        # start_date) always produces its own 'seed' frame -- see
+        # `_build_history_frames()`'s docstring; this is unchanged,
+        # pre-existing single-account behaviour, not new. The frame
+        # that matters for THIS test is the one for the requested
+        # start_date itself (2026-11-25), i.e. the LAST frame.
+        assert len(frames) == 2
+        assert frames[0].event_type == "seed"
+        legs = frames[-1].legs
+        leg_a = next(l for l in legs if l["account"] == acct_a)
+        leg_b = next(l for l in legs if l["account"] == acct_b)
+        assert leg_a["qty"] == -150  # the account that actually changed
+        assert leg_b["qty"] == 50    # unchanged, but still present
+
+    @pytest.mark.asyncio
+    async def test_divergent_per_account_seed_dates_both_seed_correctly(self, clip_session_factory):
+        """Account A's last daily_book row before start_date is much
+        earlier than account B's -- each account must still seed from
+        its OWN latest pre-start_date row, not be silently dropped
+        because its own seed date isn't the single most-recent one."""
+        acct_a, acct_b = "ZG0790", "ZJ6294"
+        sym_a = "GOLD26NOV123000CE"
+        sym_b = "GOLD26DEC124000CE"
+        await _seed(clip_session_factory, [
+            # A's last known row is well before start_date; nothing
+            # later exists for A at all (a genuine divergent history).
+            _dbook(acct_a, date(2026, 11, 10), sym_a, -100, 2805.5, ltp=700.0),
+            # B's last known row is right before start_date.
+            _dbook(acct_b, date(2026, 11, 24), sym_b, 60, 905.0, ltp=850.0),
+            # start_date itself: only B has a change.
+            _dbook(acct_b, date(2026, 11, 25), sym_b, 80, 905.0, ltp=860.0),
+        ])
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 26)):
+            frames = await pc.reconstruct_position_timeline(
+                [acct_a, acct_b], "GOLD", date(2026, 11, 25), date(2026, 11, 25),
+            )
+        # The seed frame itself (dated at the LATEST of the two
+        # per-account seed dates, 2026-11-24) must already carry BOTH
+        # accounts' legs -- A seeded from 11-10, B seeded from 11-24.
+        assert len(frames) == 2
+        seed_frame = frames[0]
+        assert seed_frame.event_type == "seed"
+        assert seed_frame.as_of == date(2026, 11, 24)
+        seed_leg_a = next(l for l in seed_frame.legs if l["account"] == acct_a)
+        assert seed_leg_a["qty"] == -100
+
+        # A's leg must have survived the seed step (still -100), summed
+        # alongside B's changed leg (80) in the frame for the requested
+        # start_date itself.
+        legs = frames[-1].legs
+        leg_a = next(l for l in legs if l["account"] == acct_a)
+        leg_b = next(l for l in legs if l["account"] == acct_b)
+        assert leg_a["qty"] == -100
+        assert leg_b["qty"] == 80
+
+    @pytest.mark.asyncio
+    async def test_masked_account_collision_skips_tradebook_not_algo_order(self, clip_session_factory):
+        """Two raw accounts that mask to the SAME string (the
+        unregistered-fallback collision case) must never have their
+        tradebook rows double-counted or misattributed. A real,
+        AMBIGUOUS tradebook row under the colliding mask must be
+        skipped entirely for BOTH accounts (never applied to either,
+        never double-applied to one) -- only each account's own
+        AlgoOrder fills (which are keyed on the real raw account, never
+        the mask) still apply correctly. A WARNING naming the colliding
+        mask must be logged."""
+        from backend.api.models import AlgoOrder, BrokerPnlHistory
+        from backend.shared.helpers.utils import mask_account
+
+        acct_a, acct_b = "ZZ0001", "ZZ0002"  # both mask to the same fallback pattern
+        collided_mask = mask_account(acct_a)
+        assert collided_mask == mask_account(acct_b), (
+            "test fixture assumption: these two codes must collide under "
+            "the unregistered-fallback mask_account() pattern"
+        )
+        sym = "GOLD26NOV123000PE"
+        today = date(2026, 11, 28)
+        await _seed(clip_session_factory, [
+            _dbook(acct_a, date(2026, 11, 26), sym, 0, 963.0, ltp=1500.0),
+            _dbook(acct_b, date(2026, 11, 26), sym, 0, 963.0, ltp=1500.0),
+            # An AMBIGUOUS tradebook row under the colliding mask --
+            # without the collision guard, this row would be pulled by
+            # BOTH accounts' tradebook query (since the query only
+            # filters on the masked string), double-counting account A
+            # (its own AlgoOrder fill PLUS this phantom tradebook fill)
+            # and fabricating a position for account B out of thin air.
+            BrokerPnlHistory(
+                broker="kite", account=collided_mask, segment="commodities",
+                report_type="tradebook", dedup_key="t-collision", symbol=sym,
+                exchange="MCX", trade_date=today, trade_id="t-collision", order_id="O-PHANTOM",
+                buy_qty=100, buy_value=120000.0,
+                raw_row={"price": "1200.0", "order_execution_time": f"{today.isoformat()}T08:00:00"},
+            ),
+        ])
+        async with clip_session_factory() as session:
+            session.add(AlgoOrder(
+                account=acct_a, symbol=sym, exchange="MCX",
+                transaction_type="BUY", quantity=100, filled_quantity=100,
+                fill_price=1200.0, status="FILLED", mode="live", engine="manual",
+                broker_order_id="O-REAL",
+                created_at=datetime(today.year, today.month, today.day, 10, tzinfo=timezone.utc),
+                filled_at=datetime(today.year, today.month, today.day, 10, tzinfo=timezone.utc),
+            ))
+            await session.commit()
+
+        with _patch_async_session(clip_session_factory), _patch_today(today), \
+             patch.object(pc.logger, "warning") as warn_mock:
+            frames = await pc.reconstruct_position_timeline(
+                [acct_a, acct_b], "GOLD", date(2026, 11, 26), today,
+            )
+
+        warn_texts = [str(c.args[0]) for c in warn_mock.call_args_list]
+        assert any(collided_mask in t for t in warn_texts), warn_texts
+
+        today_frames = [f for f in frames if f.event_type == "today"]
+        assert len(today_frames) == 1
+        leg_a = next(l for l in today_frames[0].legs if l["account"] == acct_a)
+        # Account A's own AlgoOrder fill still applies normally -- NOT
+        # doubled by the phantom tradebook row under the colliding mask.
+        assert leg_a["qty"] == 100
+        # Account B has no AlgoOrder of its own and the tradebook row is
+        # skipped for the colliding mask -- it must NEVER pick up the
+        # phantom +100 from account A's tradebook row.
+        leg_b = next((l for l in today_frames[0].legs if l["account"] == acct_b), None)
+        assert leg_b is None or leg_b["qty"] == 0
+
+    @pytest.mark.asyncio
+    async def test_expired_leg_zeroes_without_retroactively_mutating_an_earlier_emitted_frame(
+        self, clip_session_factory,
+    ):
+        """A leg whose contract genuinely expires with no trailing
+        qty=0 row (the real prod defect `_expire_past_dated_legs()`
+        guards against) must still zero out correctly in a LATER frame,
+        AND the earlier frame (built before the expiry) must keep
+        showing the real open quantity it had at the time -- never
+        retroactively rewritten by a later in-place mutation of a
+        shared dict object."""
+        acct_a, acct_b = "ZG0790", "ZJ6294"
+        sym_a = "GOLD26SEP153000PE"   # expires well before the later frame
+        sym_b = "GOLD26NOV124000CE"
+        await _seed(clip_session_factory, [
+            _dbook(acct_a, date(2026, 9, 18), sym_a, -100, 2150.0, ltp=974.5),
+            _dbook(acct_b, date(2026, 9, 18), sym_b, 50, 610.0, ltp=600.0),
+            # A's row never appears again (genuine expiry w/ no trailing
+            # qty=0 row); B changes on 11-20, well after A's own expiry.
+            _dbook(acct_b, date(2026, 11, 20), sym_b, 70, 610.0, ltp=650.0),
+        ])
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 21)):
+            frames = await pc.reconstruct_position_timeline(
+                [acct_a, acct_b], "GOLD", date(2026, 9, 18), date(2026, 11, 20),
+            )
+        # start_date coincides with the very first daily_book row for
+        # both accounts, so there is no row strictly BEFORE start_date
+        # and no 'seed' frame is produced -- the opening state is
+        # instead captured by the first main-loop frame itself. That's
+        # the "earlier frame" this test cares about.
+        assert len(frames) >= 2
+        earlier_frame = frames[0]
+        later_frame = frames[-1]
+        assert later_frame is not earlier_frame
+
+        seed_leg_a = next(l for l in earlier_frame.legs if l["account"] == acct_a)
+        assert seed_leg_a["qty"] == -100, (
+            "the earlier frame's own leg value must never be retroactively "
+            "zeroed by a later _expire_past_dated_legs() call mutating a "
+            "shared dict object"
+        )
+        # In the later frame, A's expired leg really is zero (dropped
+        # from the combined curve) while B's change is reflected. The
+        # key always stays in `running` (zeroed, never deleted), so it
+        # must be present -- a soft "if present" guard here would hide
+        # a real regression.
+        later_leg_b = next(l for l in later_frame.legs if l["account"] == acct_b)
+        assert later_leg_b["qty"] == 70
+        later_leg_a = next((l for l in later_frame.legs if l["account"] == acct_a), None)
+        assert later_leg_a is not None and later_leg_a["qty"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -504,7 +751,7 @@ class TestAccountScopeResolution:
 
     @pytest.mark.asyncio
     async def test_unresolvable_account_is_403(self):
-        from backend.api.routes.derivatives import _resolve_account_scope
+        from backend.api.routes.derivatives import _resolve_accounts_scope
         from litestar.exceptions import HTTPException
 
         fake_session = AsyncMock()
@@ -518,12 +765,24 @@ class TestAccountScopeResolution:
 
         with patch("backend.api.database.async_session", return_value=fake_cm):
             with pytest.raises(HTTPException) as exc_info:
-                await _resolve_account_scope(request, "NOT-A-REAL-ACCOUNT")
+                await _resolve_accounts_scope(request, ["NOT-A-REAL-ACCOUNT"])
         assert exc_info.value.status_code == 403
 
     @pytest.mark.asyncio
+    async def test_empty_accounts_list_is_422(self):
+        from backend.api.routes.derivatives import _resolve_accounts_scope
+        from litestar.exceptions import HTTPException
+
+        request = MagicMock()
+        request.state.token_payload = {"role": "trader", "sub": "trader1"}
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _resolve_accounts_scope(request, [])
+        assert exc_info.value.status_code == 422
+
+    @pytest.mark.asyncio
     async def test_trader_out_of_assigned_scope_is_403(self):
-        from backend.api.routes.derivatives import _resolve_account_scope
+        from backend.api.routes.derivatives import _resolve_accounts_scope
         from litestar.exceptions import HTTPException
 
         fake_session = AsyncMock()
@@ -548,12 +807,12 @@ class TestAccountScopeResolution:
                  new=AsyncMock(return_value=(["ZJ6294"], [])),
              ):
             with pytest.raises(HTTPException) as exc_info:
-                await _resolve_account_scope(request, "ZG0790")
+                await _resolve_accounts_scope(request, ["ZG0790"])
         assert exc_info.value.status_code == 403
 
     @pytest.mark.asyncio
     async def test_trader_within_assigned_scope_resolves(self):
-        from backend.api.routes.derivatives import _resolve_account_scope
+        from backend.api.routes.derivatives import _resolve_accounts_scope
 
         fake_session = AsyncMock()
         fake_session.execute = AsyncMock(
@@ -575,12 +834,12 @@ class TestAccountScopeResolution:
                  "backend.api.routes.derivatives.user_scope_for_connection",
                  new=AsyncMock(return_value=(["ZG0790"], [])),
              ):
-            result = await _resolve_account_scope(request, "ZG0790")
-        assert result == "ZG0790"
+            result = await _resolve_accounts_scope(request, ["ZG0790"])
+        assert result == ["ZG0790"]
 
     @pytest.mark.asyncio
     async def test_masked_account_input_resolves_to_raw_code(self):
-        from backend.api.routes.derivatives import _resolve_account_scope
+        from backend.api.routes.derivatives import _resolve_accounts_scope
 
         fake_session = AsyncMock()
         fake_session.execute = AsyncMock(
@@ -598,12 +857,12 @@ class TestAccountScopeResolution:
                  "backend.api.routes.derivatives.resolve_role_from_connection",
                  return_value="designated",
              ):
-            result = await _resolve_account_scope(request, "ZG####")
-        assert result == "ZG0790"
+            result = await _resolve_accounts_scope(request, ["ZG####"])
+        assert result == ["ZG0790"]
 
     @pytest.mark.asyncio
     async def test_admin_role_is_rejected_by_view_derivatives_cap(self):
-        from backend.api.routes.derivatives import _resolve_account_scope
+        from backend.api.routes.derivatives import _resolve_accounts_scope
         from litestar.exceptions import HTTPException
 
         fake_session = AsyncMock()
@@ -621,8 +880,91 @@ class TestAccountScopeResolution:
                  return_value="admin",
              ):
             with pytest.raises(HTTPException) as exc_info:
-                await _resolve_account_scope(request, "ZG0790")
+                await _resolve_accounts_scope(request, ["ZG0790"])
         assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_multi_account_resolves_both_when_both_authorised(self):
+        """Two distinct, valid accounts both resolve -- the normal
+        combined-clip case."""
+        from backend.api.routes.derivatives import _resolve_accounts_scope
+
+        fake_session = AsyncMock()
+        fake_session.execute = AsyncMock(
+            return_value=self._fake_broker_account_rows(["ZG0790", "ZJ6294"]),
+        )
+        fake_cm = AsyncMock()
+        fake_cm.__aenter__.return_value = fake_session
+        fake_cm.__aexit__.return_value = False
+
+        request = MagicMock()
+        request.state.token_payload = {"role": "designated", "sub": "owner"}
+
+        with patch("backend.api.database.async_session", return_value=fake_cm), \
+             patch(
+                 "backend.api.routes.derivatives.resolve_role_from_connection",
+                 return_value="designated",
+             ):
+            result = await _resolve_accounts_scope(request, ["ZG0790", "ZJ6294"])
+        assert result == ["ZG0790", "ZJ6294"]
+
+    @pytest.mark.asyncio
+    async def test_multi_account_fails_whole_request_when_one_is_out_of_scope(self):
+        """A trader authorised for ZG0790 but NOT ZJ6294 requesting both
+        gets a 403 for the WHOLE request -- never a clip built from only
+        the authorised one."""
+        from backend.api.routes.derivatives import _resolve_accounts_scope
+        from litestar.exceptions import HTTPException
+
+        fake_session = AsyncMock()
+        fake_session.execute = AsyncMock(
+            return_value=self._fake_broker_account_rows(["ZG0790", "ZJ6294"]),
+        )
+        fake_cm = AsyncMock()
+        fake_cm.__aenter__.return_value = fake_session
+        fake_cm.__aexit__.return_value = False
+
+        request = MagicMock()
+        request.state.token_payload = {"role": "trader", "sub": "trader1"}
+
+        with patch("backend.api.database.async_session", return_value=fake_cm), \
+             patch(
+                 "backend.api.routes.derivatives.resolve_role_from_connection",
+                 return_value="trader",
+             ), \
+             patch(
+                 "backend.api.routes.derivatives.user_scope_for_connection",
+                 new=AsyncMock(return_value=(["ZG0790"], [])),
+             ):
+            with pytest.raises(HTTPException) as exc_info:
+                await _resolve_accounts_scope(request, ["ZG0790", "ZJ6294"])
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_duplicate_raw_and_masked_form_of_same_account_collapses_to_one(self):
+        """Requesting the same account once raw and once masked dedupes
+        to a single entry, resolved AFTER both forms are individually
+        validated."""
+        from backend.api.routes.derivatives import _resolve_accounts_scope
+
+        fake_session = AsyncMock()
+        fake_session.execute = AsyncMock(
+            return_value=self._fake_broker_account_rows(["ZG0790", "ZJ6294"]),
+        )
+        fake_cm = AsyncMock()
+        fake_cm.__aenter__.return_value = fake_session
+        fake_cm.__aexit__.return_value = False
+
+        request = MagicMock()
+        request.state.token_payload = {"role": "designated", "sub": "owner"}
+
+        with patch("backend.api.database.async_session", return_value=fake_cm), \
+             patch(
+                 "backend.api.routes.derivatives.resolve_role_from_connection",
+                 return_value="designated",
+             ):
+            result = await _resolve_accounts_scope(request, ["ZG0790", "ZG####"])
+        assert result == ["ZG0790"]
 
 
 class TestUnauthenticatedGuard:
@@ -641,7 +983,7 @@ class TestPayoffClipRequestShape:
     def test_include_closed_defaults_true(self):
         from backend.api.routes.derivatives import PayoffClipRequest
 
-        req = PayoffClipRequest(underlying="GOLD", account="ZG0790")
+        req = PayoffClipRequest(underlying="GOLD", accounts=["ZG0790"])
         assert req.include_closed is True
         assert req.start_date is None
         assert req.end_date is None
@@ -651,7 +993,7 @@ class TestPayoffClipRequestShape:
         from backend.api.routes.derivatives import PayoffClipRequest
 
         decoded = msgspec.json.decode(
-            b'{"underlying":"GOLD","account":"ZG0790","start_date":"2026-04-01","end_date":"2026-11-28"}',
+            b'{"underlying":"GOLD","accounts":["ZG0790"],"start_date":"2026-04-01","end_date":"2026-11-28"}',
             type=PayoffClipRequest,
         )
         assert decoded.start_date == date(2026, 4, 1)
@@ -675,10 +1017,10 @@ class TestPayoffClipHandlerEndToEnd:
         from backend.api.routes.derivatives import DerivativesController, PayoffClipRequest
         from litestar.exceptions import HTTPException
 
-        data = PayoffClipRequest(underlying="GOLD", account="ZG0790")
+        data = PayoffClipRequest(underlying="GOLD", accounts=["ZG0790"])
         with patch(
-            "backend.api.routes.derivatives._resolve_account_scope",
-            new=AsyncMock(return_value="ZG0790"),
+            "backend.api.routes.derivatives._resolve_accounts_scope",
+            new=AsyncMock(return_value=["ZG0790"]),
         ), patch(
             "backend.api.algo.payoff_clip.reconstruct_position_timeline",
             new=AsyncMock(return_value=[]),
@@ -695,7 +1037,7 @@ class TestPayoffClipHandlerEndToEnd:
         from litestar.exceptions import HTTPException
 
         data = PayoffClipRequest(
-            underlying="GOLD", account="ZG0790",
+            underlying="GOLD", accounts=["ZG0790"],
             start_date=date(2026, 11, 28), end_date=date(2026, 1, 1),
         )
         with pytest.raises(HTTPException) as exc_info:
@@ -710,10 +1052,10 @@ class TestPayoffClipHandlerEndToEnd:
         from backend.api.algo.payoff_clip import FrameCapExceeded
         from litestar.exceptions import HTTPException
 
-        data = PayoffClipRequest(underlying="GOLD", account="ZG0790")
+        data = PayoffClipRequest(underlying="GOLD", accounts=["ZG0790"])
         with patch(
-            "backend.api.routes.derivatives._resolve_account_scope",
-            new=AsyncMock(return_value="ZG0790"),
+            "backend.api.routes.derivatives._resolve_accounts_scope",
+            new=AsyncMock(return_value=["ZG0790"]),
         ), patch(
             "backend.api.algo.payoff_clip.reconstruct_position_timeline",
             new=AsyncMock(side_effect=FrameCapExceeded(99)),
@@ -729,9 +1071,9 @@ class TestPayoffClipHandlerEndToEnd:
         from backend.api.routes.derivatives import DerivativesController, PayoffClipRequest
         from litestar.exceptions import HTTPException
 
-        data = PayoffClipRequest(underlying="GOLD", account="ZJ6294")
+        data = PayoffClipRequest(underlying="GOLD", accounts=["ZJ6294"])
         with patch(
-            "backend.api.routes.derivatives._resolve_account_scope",
+            "backend.api.routes.derivatives._resolve_accounts_scope",
             new=AsyncMock(side_effect=HTTPException(status_code=403, detail="nope")),
         ):
             with pytest.raises(HTTPException) as exc_info:
@@ -741,19 +1083,46 @@ class TestPayoffClipHandlerEndToEnd:
         assert exc_info.value.status_code == 403
 
     @pytest.mark.asyncio
+    async def test_multi_account_rbac_failure_never_reaches_reconstruct(self):
+        """When ONE of two requested accounts is out of the caller's
+        scope, the whole request fails 403 BEFORE
+        `reconstruct_position_timeline` is ever called -- pinning the
+        no-partial-leak behaviour, not just the status code. A clip
+        built from only the authorised account, with no indication the
+        other one was dropped, would be the real failure mode here."""
+        from backend.api.routes.derivatives import DerivativesController, PayoffClipRequest
+        from litestar.exceptions import HTTPException
+
+        data = PayoffClipRequest(underlying="GOLD", accounts=["ZG0790", "ZJ6294"])
+        reconstruct_mock = AsyncMock()
+        with patch(
+            "backend.api.routes.derivatives._resolve_accounts_scope",
+            new=AsyncMock(side_effect=HTTPException(status_code=403, detail="nope")),
+        ), patch(
+            "backend.api.algo.payoff_clip.reconstruct_position_timeline",
+            new=reconstruct_mock,
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await DerivativesController.payoff_clip.fn(
+                    self=None, request=self._request(role="trader"), data=data,
+                )
+        assert exc_info.value.status_code == 403
+        reconstruct_mock.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_successful_response_is_a_masked_mp4_download(self):
         from backend.api.routes.derivatives import DerivativesController, PayoffClipRequest
         from backend.api.algo.payoff_clip import TimelineFrame
 
-        data = PayoffClipRequest(underlying="GOLD", account="ZG0790")
+        data = PayoffClipRequest(underlying="GOLD", accounts=["ZG0790"])
         frame = TimelineFrame(
             as_of=date(2026, 11, 27), event_type="settlement",
             legs=[{"symbol": "GOLDM26DECFUT", "qty": -40, "avg_cost": 125001.0,
                    "exchange": "MCX", "ltp": 125000.0}],
         )
         with patch(
-            "backend.api.routes.derivatives._resolve_account_scope",
-            new=AsyncMock(return_value="ZG0790"),
+            "backend.api.routes.derivatives._resolve_accounts_scope",
+            new=AsyncMock(return_value=["ZG0790"]),
         ), patch(
             "backend.api.algo.payoff_clip.reconstruct_position_timeline",
             new=AsyncMock(return_value=[frame]),
@@ -765,3 +1134,38 @@ class TestPayoffClipHandlerEndToEnd:
         assert b"ZG0790" not in response.content
         assert "ZG0790" not in response.headers["Content-Disposition"]
         assert response.headers["Content-Disposition"] == 'attachment; filename="payoff-clip-gold.mp4"'
+
+    @pytest.mark.asyncio
+    async def test_multi_account_success_passes_a_joined_masked_label_and_account_agnostic_filename(self):
+        """Two accounts resolved -- `generate_clip_video()` must receive
+        ONE joined masked label (never a raw account anywhere), and the
+        filename stays `payoff-clip-{underlying}.mp4` -- unchanged,
+        already account-agnostic."""
+        from backend.api.routes.derivatives import DerivativesController, PayoffClipRequest
+        from backend.api.algo.payoff_clip import TimelineFrame
+
+        data = PayoffClipRequest(underlying="GOLD", accounts=["ZG0790", "ZJ6294"])
+        frame = TimelineFrame(
+            as_of=date(2026, 11, 27), event_type="settlement",
+            legs=[{"account": "ZG0790", "symbol": "GOLD26DECFUT", "qty": -40,
+                   "avg_cost": 125001.0, "exchange": "MCX", "ltp": 125000.0}],
+        )
+        with patch(
+            "backend.api.routes.derivatives._resolve_accounts_scope",
+            new=AsyncMock(return_value=["ZG0790", "ZJ6294"]),
+        ), patch(
+            "backend.api.algo.payoff_clip.reconstruct_position_timeline",
+            new=AsyncMock(return_value=[frame]),
+        ), patch(
+            "backend.api.algo.payoff_clip.generate_clip_video",
+        ) as generate_mock:
+            generate_mock.return_value = b"fake-mp4-bytes"
+            response = await DerivativesController.payoff_clip.fn(
+                self=None, request=self._request(), data=data,
+            )
+        assert response.media_type == "video/mp4"
+        assert response.headers["Content-Disposition"] == 'attachment; filename="payoff-clip-gold.mp4"'
+        _, call_kwargs = generate_mock.call_args
+        assert call_kwargs["masked_account"] == "ZG####, ZJ####"
+        assert "ZG0790" not in call_kwargs["masked_account"]
+        assert "ZJ6294" not in call_kwargs["masked_account"]

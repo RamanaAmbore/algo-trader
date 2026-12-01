@@ -13,8 +13,9 @@
  *     (scoped to `.opt-payoff`, not the Legs/Snapshot cards' own
  *     unrelated CSV-export download buttons on the same page).
  *  2. Click sends the correct request shape (underlying from the
- *     currently-charted Payoff symbol, account auto-resolved from the
- *     single account candidatePositions touches for this underlying).
+ *     currently-charted Payoff symbol, accounts auto-resolved as the
+ *     full list of accounts candidatePositions touches for this
+ *     underlying — one combined clip, never a single-account pick).
  *  3. A genuine loading state (disabled + aria-busy + spinning icon +
  *     an info toast) renders while the server-side render is in flight —
  *     not an optimistic instant one.
@@ -29,7 +30,7 @@
  * page, so no real matplotlib/ffmpeg render ever runs in this spec.
  *
  * Five quality dimensions:
- *  1. SSOT   — the request body's `underlying`/`account` are read off the
+ *  1. SSOT   — the request body's `underlying`/`accounts` are read off the
  *              same `selectedUnderlying` / `candidatePositions` state the
  *              rest of the Payoff card already renders from; no second,
  *              independently-typed account resolution.
@@ -63,6 +64,7 @@ const SYMBOL      = 'NIFTY26DEC25000CE';
 const FUTURE_EXPIRY = '2026-12-31';
 const DERIV_URL   = `/admin/derivatives?u=${UNDERLYING}`;
 const ACCOUNT     = 'ZG0790';
+const ACCOUNT_2   = 'ZJ6294';
 
 // Scoped to the Payoff card only — the Legs grid and the top-level
 // Snapshot/positions card on this same page each wire their OWN
@@ -75,18 +77,18 @@ function _positionsBody(rows) {
   return { rows, summary: [], refreshed_at: new Date().toISOString(), source: 'snapshot', as_of: null };
 }
 
-function _realRow(qty = 50) {
+function _realRow(qty = 50, account = ACCOUNT) {
   return {
     tradingsymbol: SYMBOL, symbol: SYMBOL, exchange: 'NFO',
     quantity: qty, opening_quantity: qty, overnight_quantity: qty,
     day_buy_quantity: 0, day_sell_quantity: 0, day_sell_value: 0,
     average_price: 200.0, last_price: 210.0, close_price: 195.0,
     pnl: 500.0, day_change_val: 50.0, unrealised_pnl: 500.0, realised_pnl: 0,
-    account: ACCOUNT, source: 'live',
+    account, source: 'live',
   };
 }
 
-async function _mockCommonEndpoints(page) {
+async function _mockCommonEndpoints(page, { rows = [_realRow()] } = {}) {
   // loginAsAdmin's cached token is role='admin' on this harness — the
   // real backend's own view_derivatives capability deliberately EXCLUDES
   // admin/partner (backend/api/routes/derivatives.py's own module
@@ -111,7 +113,7 @@ async function _mockCommonEndpoints(page) {
   await page.route('**/api/positions**', (route) => {
     route.fulfill({
       status: 200, contentType: 'application/json',
-      body: JSON.stringify(_positionsBody([_realRow()])),
+      body: JSON.stringify(_positionsBody(rows)),
     });
   });
 
@@ -162,9 +164,10 @@ async function _mockCommonEndpoints(page) {
   // spec.js) left mid-run. A true `simActive` flips `wantedSource` to
   // 'sim' inside buildCandidatePositions, excluding this spec's own
   // `source: 'live'` mock row — the account-resolution guard then
-  // intermittently fires ("Select one account first.") with no
-  // deterministic cause visible from this file alone. Found via a flaky
-  // rerun of case (4) after running payoff_cards.spec.js moments earlier.
+  // intermittently fires ("No positions found for this underlying.")
+  // with no deterministic cause visible from this file alone. Found via
+  // a flaky rerun of case (4) after running payoff_cards.spec.js moments
+  // earlier.
   await page.route('**/api/simulator/status', (route) => {
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ active: false }) });
   });
@@ -174,15 +177,15 @@ async function _mockCommonEndpoints(page) {
   await page.routeWebSocket('**/ws/algo', (ws) => ws.close());
 }
 
-async function _gotoDerivatives(page) {
-  await _mockCommonEndpoints(page);
+async function _gotoDerivatives(page, { rows, rowCount = 1 } = {}) {
+  await _mockCommonEndpoints(page, rows ? { rows } : undefined);
   await page.goto(DERIV_URL, { waitUntil: 'domcontentloaded' });
   await expect(page.locator('.cand-grid')).toBeVisible({ timeout: 15_000 });
   // Wait for an actual leg row, not just the (always-rendered, possibly
   // empty) grid container — candidatePositions needs the mocked
   // /api/positions response to actually land first.
-  await expect(page.locator('.cand-grid .cand-row:not(.cand-row-total)').first())
-    .toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('.cand-grid .cand-row:not(.cand-row-total)'))
+    .toHaveCount(rowCount, { timeout: 15_000 });
   const btn = page.locator(PAYOFF_DOWNLOAD_BTN);
   await expect(btn).toBeVisible({ timeout: 15_000 });
   return btn;
@@ -231,7 +234,7 @@ test.describe('Derivatives — Payoff clip download', () => {
     expect(totalCount - payoffCount).toBeGreaterThanOrEqual(1);
   });
 
-  test('(2) click sends underlying + auto-resolved account in the request body', async ({ page }) => {
+  test('(2) click sends underlying + auto-resolved accounts (one account) in the request body', async ({ page }) => {
     await loginAsAdmin(page);
     const btn = await _gotoDerivatives(page);
 
@@ -254,7 +257,44 @@ test.describe('Derivatives — Payoff clip download', () => {
 
     expect(capturedBody, 'payoff-clip request never fired').not.toBeNull();
     expect(capturedBody.underlying).toBe(UNDERLYING);
-    expect(capturedBody.account).toBe(ACCOUNT);
+    // New plural `accounts: string[]` shape only — the old singular
+    // `account: string` field must be gone, not merely alongside it.
+    expect(capturedBody.accounts).toEqual([ACCOUNT]);
+    expect(capturedBody).not.toHaveProperty('account');
+  });
+
+  test('(2b) two accounts holding the same underlying combine into ONE clip request, never blocked as ambiguous', async ({ page }) => {
+    await loginAsAdmin(page);
+    // Both accounts hold the identical mocked strike (the instruments
+    // mock only knows SYMBOL) — the point under test is account UNION,
+    // not multi-strike resolution, which other specs already cover.
+    const btn = await _gotoDerivatives(page, {
+      rows: [_realRow(50, ACCOUNT), _realRow(30, ACCOUNT_2)],
+      rowCount: 2,
+    });
+
+    /** @type {any} */
+    let capturedBody = null;
+    await page.route('**/api/derivatives/payoff-clip', async (route) => {
+      capturedBody = route.request().postDataJSON();
+      await route.fulfill({
+        status: 200, contentType: 'video/mp4',
+        headers: { 'Content-Disposition': 'attachment; filename="payoff-clip-nifty.mp4"' },
+        body: Buffer.from('fake-mp4-bytes'),
+      });
+    });
+
+    // No "Select one account first." / ambiguous-account error toast —
+    // the click proceeds straight to a real download.
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 15_000 }),
+      btn.click(),
+    ]);
+    expect(download).toBeTruthy();
+
+    expect(capturedBody, 'payoff-clip request never fired').not.toBeNull();
+    expect(capturedBody.underlying).toBe(UNDERLYING);
+    expect([...capturedBody.accounts].sort()).toEqual([ACCOUNT, ACCOUNT_2].sort());
   });
 
   test('(3) a genuine loading state renders while the render is in flight', async ({ page }) => {
@@ -313,6 +353,13 @@ test.describe('Derivatives — Payoff clip download', () => {
       });
 
       await btn.click();
+      // Wait out the sticky "Rendering payoff clip…" info toast before
+      // reading `.last()` — otherwise this assertion can observe it
+      // (still mounted, dismiss pending in the handler's `finally`)
+      // instead of the error toast that replaces it, making this a
+      // flaky race rather than a deterministic check.
+      await expect(page.locator('.rbq-toast', { hasText: /Rendering payoff clip/i }))
+        .toHaveCount(0, { timeout: 10_000 });
       const toast = page.locator('.rbq-toast').last();
       await expect(toast).toBeVisible({ timeout: 10_000 });
       const text = (await toast.textContent()) || '';

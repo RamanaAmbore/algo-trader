@@ -1,5 +1,6 @@
 """Payoff "clip" — reconstructs a single underlying's real F&O book history
-for one account and renders it as a short, shareable MP4.
+for one OR MORE accounts (combined into one curve per frame) and renders it
+as a short, shareable MP4.
 
 Design (see `.claude/PLAN.md` for the full design history):
 
@@ -98,6 +99,34 @@ Design (see `.claude/PLAN.md` for the full design history):
   expiry has already passed as of that date is force-zeroed first, so
   real (non-stale) `daily_book` data for that date still wins if the
   broker ever genuinely reports a value for an already-expired symbol.
+
+- **Multi-account combining (2026-12).** `reconstruct_position_timeline()`
+  now takes `accounts: list[str]` and keys every leg by `(account, symbol)`
+  instead of bare `symbol`, so the SAME symbol held by two different
+  accounts is summed into one combined curve rather than one overwriting
+  the other. `render_frame_curve()` needed zero changes -- it already just
+  sums every leg dict in the frame's `legs` list regardless of any account
+  identity, and never reads a `"account"` key. Two known, deliberate,
+  documented simplifications from this change:
+    * The seed state (the carried-forward snapshot right before
+      `start_date`) is resolved PER ACCOUNT (its own latest pre-`start_date`
+      `daily_book` date), since two accounts' histories can genuinely
+      diverge in length. The seed frame's own `as_of` label is the LATEST
+      of those per-account dates, and expiry is checked against that same
+      label date for every account's legs -- consistent with "this frame
+      shows the combined book as of this one date."
+    * The trade-vs-settlement label for a change-day is a per-day OR
+      across every account's own tradebook rows (unchanged from the
+      pre-existing single-account behaviour, which already OR'd across
+      every SYMBOL on a given day, not just the one that actually
+      changed) -- not re-derived per account.
+  A known, NOT-fixed residual: `_today_tradebook_events()`'s timestamps
+  come from `datetime.fromisoformat()` on a naive string, while
+  `AlgoOrder.filled_at` can be timezone-aware on Postgres. Sorting a mixed
+  list of both (now more likely with more than one account's events in
+  play) can raise `TypeError` if a tz-aware and tz-naive datetime are ever
+  compared. Pre-existing risk, not introduced by this change, left as-is
+  per the module's own "known, documented simplifications" convention.
 """
 
 from __future__ import annotations
@@ -143,15 +172,20 @@ class FrameCapExceeded(Exception):
 class TimelineFrame:
     as_of: date
     event_type: str            # 'seed' | 'trade' | 'settlement' | 'today'
-    legs: list[dict]           # [{symbol, qty, avg_cost, exchange, ltp}, ...]
+    legs: list[dict]           # [{account, symbol, qty, avg_cost, exchange, ltp}, ...]
 
 
 def _row_to_leg(row) -> dict:
     """`DailyBook` ORM row -> the lightweight leg dict this module passes
     around. `qty` is already in CONTRACTS (confirmed: `daily_book.qty`
     is the broker-normalised contracts figure, not lots -- see
-    `_positions_qty_fields`/`_positions_rows` in `daily_snapshot.py`)."""
+    `_positions_qty_fields`/`_positions_rows` in `daily_snapshot.py`).
+
+    `account` is stamped on every leg so downstream multi-account state
+    (keyed by `(account, symbol)`, never bare `symbol`) can tell two
+    accounts' identically-named contracts apart."""
     return {
+        "account": row.account,
         "symbol": row.symbol,
         "qty": int(row.qty or 0),
         "avg_cost": float(row.avg_cost) if row.avg_cost is not None else 0.0,
@@ -161,9 +195,12 @@ def _row_to_leg(row) -> dict:
 
 
 def _legs_changed(prev: dict, curr: dict) -> bool:
-    """True iff the (qty, avg_cost) pair for any symbol differs between
-    two {symbol: leg_dict} snapshots. A symbol present in only one side
-    counts as changed."""
+    """True iff the (qty, avg_cost) pair for any key differs between two
+    `{key: leg_dict}` snapshots (`key` is a bare `symbol` in a
+    single-account caller or a `(account, symbol)` tuple in the
+    multi-account path -- this function only ever compares dict keys
+    generically, so it works unchanged either way). A key present in only
+    one side counts as changed."""
     keys = set(prev) | set(curr)
     for k in keys:
         a = prev.get(k)
@@ -182,6 +219,12 @@ def _legs_changed(prev: dict, curr: dict) -> bool:
 def _expire_past_dated_legs(running: dict, as_of: date) -> bool:
     """Zero out any leg in `running` whose OWN parsed F&O expiry is
     strictly before `as_of`.
+
+    Parses `leg["symbol"]`, never the dict KEY -- the multi-account path
+    keys `running` by `(account, symbol)` tuples, which `parse_tradingsymbol()`
+    cannot parse at all (silently falling through to the `except` branch
+    and never firing), so this must read the leg's own stamped `symbol`
+    field to keep working once `running`'s keys stop being bare symbols.
 
     Fixes a real defect found against live prod data during this
     module's own smoke test: a symbol's `daily_book` rows can simply
@@ -210,11 +253,11 @@ def _expire_past_dated_legs(running: dict, as_of: date) -> bool:
     from backend.api.algo.derivatives import parse_tradingsymbol
 
     changed = False
-    for symbol, leg in running.items():
+    for leg in running.values():
         if int(leg.get("qty") or 0) == 0:
             continue
         try:
-            parsed = parse_tradingsymbol(symbol)
+            parsed = parse_tradingsymbol(leg.get("symbol") or "")
         except Exception:
             parsed = None
         expiry = parsed.get("expiry") if parsed else None
@@ -224,19 +267,27 @@ def _expire_past_dated_legs(running: dict, as_of: date) -> bool:
     return changed
 
 
-async def _resolve_matching_symbols(session, account: str, underlying: str) -> list[str]:
-    """Every `daily_book` symbol ever held by `account` whose F&O root
-    equals `underlying` exactly (GOLD and GOLDM are different roots --
+async def _resolve_matching_symbols(session, accounts: list[str], underlying: str) -> list[str]:
+    """Every `daily_book` symbol ever held by ANY of `accounts` whose F&O
+    root equals `underlying` exactly (GOLD and GOLDM are different roots --
     never fuzzy/prefix matched). Equity symbols are excluded here (an
     equity holding has no payoff curve in this sense); `parse_tradingsymbol`
-    already returns None for those, so they fall out naturally."""
+    already returns None for those, so they fall out naturally.
+
+    Returns a flat, deduped UNION of symbols across every account --
+    deliberately not a per-account mapping. Every later query that uses
+    this list also filters on `DailyBook.account.in_(accounts)`, so a row
+    can only ever surface for an account that genuinely holds it; letting
+    the union set be slightly broader than any one account's own symbols
+    is harmless (no account's rows will ever match a symbol it never
+    actually held)."""
     from sqlalchemy import select
     from backend.api.models import DailyBook
     from backend.api.algo.derivatives import parse_tradingsymbol
 
     rows = (await session.execute(
         select(DailyBook.symbol)
-        .where(DailyBook.account == account, DailyBook.kind == "positions")
+        .where(DailyBook.account.in_(accounts), DailyBook.kind == "positions")
         .distinct()
     )).all()
     u = (underlying or "").strip().upper()
@@ -388,50 +439,95 @@ async def _today_algo_order_events(
     return events
 
 
-def _apply_events_to_state(running: dict, events: list[tuple[datetime, str, float, float]]) -> dict:
-    """Apply a chronologically-sorted list of (ts, symbol, delta_qty,
-    price) events on top of `running`, returning a NEW dict (never
-    mutates `running`)."""
+def _apply_events_to_state(
+    running: dict, events: list[tuple[datetime, str, str, float, float]],
+) -> dict:
+    """Apply a chronologically-sorted list of (ts, account, symbol,
+    delta_qty, price) events on top of `running` (keyed by `(account,
+    symbol)`), returning a NEW dict (never mutates `running`)."""
     new_state = {k: dict(v) for k, v in running.items()}
-    for _ts, symbol, delta, price in sorted(events, key=lambda e: e[0]):
-        leg = new_state.get(symbol) or {"symbol": symbol, "qty": 0, "avg_cost": 0.0, "exchange": "", "ltp": 0.0}
+    for _ts, account, symbol, delta, price in sorted(events, key=lambda e: e[0]):
+        key = (account, symbol)
+        leg = new_state.get(key) or {
+            "account": account, "symbol": symbol, "qty": 0,
+            "avg_cost": 0.0, "exchange": "", "ltp": 0.0,
+        }
         new_qty, new_avg = _apply_signed_delta(int(leg["qty"]), float(leg["avg_cost"]), delta, price)
         leg = dict(leg)
         leg["qty"] = new_qty
         leg["avg_cost"] = new_avg
         if not leg.get("ltp"):
             leg["ltp"] = price
-        new_state[symbol] = leg
+        new_state[key] = leg
     return new_state
 
 
 async def _apply_today_fills(
-    session, account: str, underlying: str, running: dict, masked_account: str, today: date,
+    session, accounts: list[str], underlying: str, running: dict, today: date,
 ) -> Optional[dict]:
     """Extend `running` (the last known EOD state) through the current
-    session using (a) any already-synced tradebook rows dated today and
-    (b) today's live, FILLED `AlgoOrder` rows not yet reflected in (a).
-    Returns a NEW dict (never mutates `running`), or None if nothing
-    applies today."""
-    u = underlying.strip().upper()
-    tb_events, synced_order_ids = await _today_tradebook_events(session, masked_account, u, today)
-    algo_events = await _today_algo_order_events(session, account, u, today, synced_order_ids)
+    session using, for EVERY account in `accounts`: (a) any already-synced
+    tradebook rows dated today and (b) today's live, FILLED `AlgoOrder`
+    rows not yet reflected in (a). Returns a NEW dict (never mutates
+    `running`), or None if nothing applies today for any account.
 
-    events = tb_events + algo_events
+    `BrokerPnlHistory.account` only ever stores the MASKED account form
+    (confirmed against prod). Two distinct raw accounts can mask to the
+    SAME string (the unregistered-fallback pattern, e.g. two codes both
+    collapsing to "ZG####"), which would make it impossible to tell
+    whose tradebook row is whose. Fail safe on that collision: skip
+    TRADEBOOK attribution entirely for the colliding mask (never guess,
+    never double-count by reading the same rows once per colliding
+    account) and log one WARNING per colliding mask. The AlgoOrder pass
+    below is unaffected, since `AlgoOrder.account` always stores the real
+    raw account, never the mask."""
+    from backend.shared.helpers.utils import mask_account
+
+    u = underlying.strip().upper()
+
+    masked_to_raws: dict[str, list[str]] = {}
+    for account in accounts:
+        masked_to_raws.setdefault(mask_account(account), []).append(account)
+    colliding_masks = {m for m, raws in masked_to_raws.items() if len(raws) > 1}
+    for m in sorted(colliding_masks):
+        logger.warning(
+            f"[PAYOFF-CLIP] masked account collision ({m} <- "
+            f"{sorted(masked_to_raws[m])}) -- skipping today's tradebook "
+            "attribution for this mask; today's AlgoOrder fills are still "
+            "applied per account."
+        )
+
+    events: list[tuple[datetime, str, str, float, float]] = []
+    for account in accounts:
+        masked = mask_account(account)
+        if masked in colliding_masks:
+            tb_events: list[tuple[datetime, str, float, float]] = []
+            synced_order_ids: set[str] = set()
+        else:
+            tb_events, synced_order_ids = await _today_tradebook_events(session, masked, u, today)
+        algo_events = await _today_algo_order_events(session, account, u, today, synced_order_ids)
+        for ts, symbol, delta, price in tb_events + algo_events:
+            events.append((ts, account, symbol, delta, price))
+
     if not events:
         return None
     return _apply_events_to_state(running, events)
 
 
-async def _resolve_effective_start_date(session, account: str, symbols: list[str], end_date: date) -> date:
-    """Earliest `daily_book` date for any matching symbol, used as the
-    default `start_date` when the caller didn't pass one."""
+async def _resolve_effective_start_date(
+    session, accounts: list[str], symbols: list[str], end_date: date,
+) -> date:
+    """Earliest `daily_book` date for any matching symbol across ANY of
+    `accounts`, used as the default `start_date` when the caller didn't
+    pass one. A single global MIN (rather than a per-account one) is
+    deliberate here -- this is just picking the earliest point there is
+    ANY history to show across whichever account started first."""
     from sqlalchemy import select, func
     from backend.api.models import DailyBook
 
     r = await session.execute(
         select(func.min(DailyBook.date)).where(
-            DailyBook.account == account,
+            DailyBook.account.in_(accounts),
             DailyBook.kind == "positions",
             DailyBook.symbol.in_(symbols),
         )
@@ -439,29 +535,47 @@ async def _resolve_effective_start_date(session, account: str, symbols: list[str
     return r.scalar() or end_date
 
 
-async def _find_seed_date(session, account: str, symbols: list[str], start_date: date) -> Optional[date]:
+async def _find_seed_dates(
+    session, accounts: list[str], symbols: list[str], start_date: date,
+) -> dict[str, date]:
     """Latest `daily_book` date strictly before `start_date` for any
-    matching symbol -- the carried-forward starting state, if any."""
-    from sqlalchemy import select
+    matching symbol, PER ACCOUNT -- the carried-forward starting state,
+    if any, for each account independently.
+
+    Deliberately per-account, not a single shared date: two accounts'
+    histories can genuinely diverge in length (one closed out long ago,
+    one is still active), so a single shared "latest date across either
+    account" would silently drop the account whose own last pre-`start_date`
+    row is earlier -- its legs would never be seeded and would then look
+    like a spurious NEW position on whatever later date it next appears.
+    The caller (`reconstruct_position_timeline`) uses
+    `min(this dict's values)` as the DB fetch lower bound (so every
+    account's own seed row is actually fetched) and
+    `max(this dict's values)` as the single seed FRAME's `as_of` label
+    (so the frame represents "the combined book as of this one date").
+    """
+    from sqlalchemy import select, func
     from backend.api.models import DailyBook
 
-    r = await session.execute(
-        select(DailyBook.date).where(
-            DailyBook.account == account,
+    rows = (await session.execute(
+        select(DailyBook.account, func.max(DailyBook.date)).where(
+            DailyBook.account.in_(accounts),
             DailyBook.kind == "positions",
             DailyBook.symbol.in_(symbols),
             DailyBook.date < start_date,
-        ).order_by(DailyBook.date.desc()).limit(1)
-    )
-    return r.scalar()
+        ).group_by(DailyBook.account)
+    )).all()
+    return {account: d for account, d in rows if d is not None}
 
 
 async def _fetch_daily_book_by_date(
-    session, account: str, symbols: list[str], lower_bound: date, upper_bound: date,
+    session, accounts: list[str], symbols: list[str], lower_bound: date, upper_bound: date,
 ) -> dict[date, list]:
-    """`daily_book` (kind='positions') rows for `symbols`, grouped by
-    date, over `[lower_bound, upper_bound]` inclusive. Empty when the
-    range is backwards (no EOD rows exist yet for `today`)."""
+    """`daily_book` (kind='positions') rows for `symbols` across ANY of
+    `accounts`, grouped by date, over `[lower_bound, upper_bound]`
+    inclusive. Empty when the range is backwards (no EOD rows exist yet
+    for `today`). Each returned ORM row still carries its own real
+    `row.account`, so a mixed-account date bucket is never ambiguous."""
     from sqlalchemy import select
     from backend.api.models import DailyBook
 
@@ -470,7 +584,7 @@ async def _fetch_daily_book_by_date(
         return by_date
     res = await session.execute(
         select(DailyBook).where(
-            DailyBook.account == account,
+            DailyBook.account.in_(accounts),
             DailyBook.kind == "positions",
             DailyBook.symbol.in_(symbols),
             DailyBook.date >= lower_bound,
@@ -483,16 +597,22 @@ async def _fetch_daily_book_by_date(
 
 
 async def _fetch_trade_dates(
-    session, masked_account: str, symbols: list[str], start_date: date, end_date: date,
+    session, masked_accounts: list[str], symbols: list[str], start_date: date, end_date: date,
 ) -> dict[date, set]:
-    """Which (date, symbol) pairs have a real tradebook row, for the
-    trade-vs-settlement labelling in `_build_history_frames()`."""
+    """Which (date, symbol) pairs have a real tradebook row for ANY of
+    `masked_accounts`, for the trade-vs-settlement labelling in
+    `_build_history_frames()`. Deliberately not account-scoped in the
+    returned shape (unchanged from the pre-existing single-account
+    behaviour, which already OR'd across every symbol on a given day,
+    not just the one that actually changed) -- a day is labelled 'trade'
+    if ANY in-scope account has a real tradebook row for a changed
+    symbol that day."""
     from sqlalchemy import select
     from backend.api.models import BrokerPnlHistory
 
     res = await session.execute(
         select(BrokerPnlHistory.trade_date, BrokerPnlHistory.symbol).where(
-            BrokerPnlHistory.account == masked_account,
+            BrokerPnlHistory.account.in_(masked_accounts),
             BrokerPnlHistory.report_type == "tradebook",
             BrokerPnlHistory.symbol.in_(symbols),
             BrokerPnlHistory.trade_date >= start_date,
@@ -507,23 +627,46 @@ async def _fetch_trade_dates(
 
 
 def _build_history_frames(
-    seed_date: Optional[date], by_date: dict[date, list],
-    start_date: date, trade_dates: dict[date, set],
-) -> tuple[list[TimelineFrame], dict[str, dict]]:
+    seed_dates_by_account: dict[str, date], seed_as_of: Optional[date],
+    by_date: dict[date, list], start_date: date, trade_dates: dict[date, set],
+) -> tuple[list[TimelineFrame], dict]:
     """The pure, no-I/O day-by-day replay: seed, then one frame per real
     change day, force-expiring any already-past-dated leg before each
     day's own `daily_book` rows are applied (see
     `_expire_past_dated_legs()`). Returns `(frames, running)` so the
-    caller can continue extending `running` through today."""
-    frames: list[TimelineFrame] = []
-    running: dict[str, dict] = {}
+    caller can continue extending `running` through today.
 
-    if seed_date is not None:
-        for row in by_date.get(seed_date, []):
-            running[row.symbol] = _row_to_leg(row)
-        _expire_past_dated_legs(running, seed_date)
+    `running` is keyed by `(account, symbol)` tuples -- a leg dict's own
+    stamped `account`/`symbol` fields are the only thing any reader
+    outside this dict ever needs, so the tuple key itself is purely an
+    internal bookkeeping detail.
+
+    Seeding is PER ACCOUNT: each account's legs are seeded from its OWN
+    latest pre-`start_date` date (`seed_dates_by_account[account]`), never
+    from a single shared date, so an account whose own history is
+    shorter than another's doesn't lose its carried-forward state (see
+    `_find_seed_dates()`'s docstring). The single seed FRAME emitted below
+    is labelled `seed_as_of` (the LATEST of those per-account dates), and
+    expiry is checked against that same label for every account's legs --
+    the frame represents the combined book as of that one date.
+
+    Every appended frame's `legs` list holds FRESH dict copies, never a
+    reference into `running` itself -- `_expire_past_dated_legs()` mutates
+    leg dicts in place, and a later call (on a later date, including the
+    "extend through today" step in `reconstruct_position_timeline`) could
+    otherwise retroactively rewrite a value inside an ALREADY-EMITTED
+    frame that happens to still share the same dict object."""
+    frames: list[TimelineFrame] = []
+    running: dict[tuple, dict] = {}
+
+    if seed_as_of is not None:
+        for account, seed_date in seed_dates_by_account.items():
+            for row in by_date.get(seed_date, []):
+                if row.account == account:
+                    running[(row.account, row.symbol)] = _row_to_leg(row)
+        _expire_past_dated_legs(running, seed_as_of)
         if any(int(l["qty"]) != 0 for l in running.values()):
-            frames.append(TimelineFrame(seed_date, "seed", list(running.values())))
+            frames.append(TimelineFrame(seed_as_of, "seed", [dict(v) for v in running.values()]))
 
     for d in sorted(d for d in by_date if d >= start_date):
         prev_snapshot = {k: dict(v) for k, v in running.items()}
@@ -535,10 +678,10 @@ def _build_history_frames(
         # a value for an already-expired symbol.
         _expire_past_dated_legs(running, d)
         for row in by_date[d]:
-            running[row.symbol] = _row_to_leg(row)
+            running[(row.account, row.symbol)] = _row_to_leg(row)
         if _legs_changed(prev_snapshot, running):
             event_type = "trade" if trade_dates.get(d) else "settlement"
-            frames.append(TimelineFrame(d, event_type, list(running.values())))
+            frames.append(TimelineFrame(d, event_type, [dict(v) for v in running.values()]))
         if len(frames) > MAX_FRAMES:
             raise FrameCapExceeded(len(frames))
 
@@ -546,25 +689,30 @@ def _build_history_frames(
 
 
 async def reconstruct_position_timeline(
-    account: str,
+    accounts: list[str],
     underlying: str,
     start_date: Optional[date],
     end_date: Optional[date],
 ) -> list[TimelineFrame]:
     """Build the chronological list of real position-state changes for
-    `account`'s `underlying` F&O book between `start_date` and
-    `end_date` (inclusive). `account` is the RAW account code (as stored
-    on `daily_book`/`algo_orders` -- the caller resolves/RBAC-checks this
-    before calling in). Raises `FrameCapExceeded` when the real frame
-    count would exceed `MAX_FRAMES`, and `ValueError` for a nonsensical
-    date range. Returns `[]` (never raises) when there is simply no
-    history for this underlying/account at all -- the caller maps that
-    to HTTP 404.
+    the COMBINED `underlying` F&O book across every account in `accounts`
+    between `start_date` and `end_date` (inclusive) -- the same symbol
+    held by two different accounts is summed into one leg list per
+    frame, never one overwriting the other (see module docstring's
+    "Multi-account combining" section). `accounts` is the list of RAW
+    account codes (as stored on `daily_book`/`algo_orders` -- the caller
+    resolves/RBAC-checks EVERY one of them before calling in; this
+    function trusts the list completely). Raises `FrameCapExceeded` when
+    the real frame count would exceed `MAX_FRAMES`, and `ValueError` for
+    a nonsensical date range. Returns `[]` (never raises) when there is
+    simply no history for this underlying across ANY of `accounts` --
+    the caller maps that to HTTP 404.
     """
     from backend.api.database import async_session
     from backend.shared.helpers.utils import mask_account
     from backend.shared.helpers.date_time_utils import timestamp_indian
 
+    accounts = sorted(set(accounts))
     today = timestamp_indian().date()
     if end_date is None:
         end_date = today
@@ -572,35 +720,39 @@ async def reconstruct_position_timeline(
         end_date = today
 
     async with async_session() as session:
-        symbols = await _resolve_matching_symbols(session, account, underlying)
+        symbols = await _resolve_matching_symbols(session, accounts, underlying)
         if not symbols:
             return []
 
         if start_date is None:
-            start_date = await _resolve_effective_start_date(session, account, symbols, end_date)
+            start_date = await _resolve_effective_start_date(session, accounts, symbols, end_date)
         if start_date > end_date:
             raise ValueError("start_date must not be after end_date")
 
-        seed_date = await _find_seed_date(session, account, symbols, start_date)
+        seed_dates_by_account = await _find_seed_dates(session, accounts, symbols, start_date)
+        seed_lower_bound = min(seed_dates_by_account.values()) if seed_dates_by_account else None
+        seed_as_of = max(seed_dates_by_account.values()) if seed_dates_by_account else None
 
         # daily_book EOD rows only exist for dates strictly before today
         # (the EOD snapshot runs after close) -- today is handled
         # separately via `_apply_today_fills`.
         last_eod_date = min(end_date, today - timedelta(days=1))
-        lower_bound = seed_date if seed_date is not None else start_date
-        by_date = await _fetch_daily_book_by_date(session, account, symbols, lower_bound, last_eod_date)
+        lower_bound = seed_lower_bound if seed_lower_bound is not None else start_date
+        by_date = await _fetch_daily_book_by_date(session, accounts, symbols, lower_bound, last_eod_date)
 
-        masked = mask_account(account)
-        trade_dates = await _fetch_trade_dates(session, masked, symbols, start_date, end_date)
+        masked_accounts = [mask_account(a) for a in accounts]
+        trade_dates = await _fetch_trade_dates(session, masked_accounts, symbols, start_date, end_date)
 
-        frames, running = _build_history_frames(seed_date, by_date, start_date, trade_dates)
+        frames, running = _build_history_frames(
+            seed_dates_by_account, seed_as_of, by_date, start_date, trade_dates,
+        )
 
-        if end_date >= today and (seed_date is not None or by_date):
+        if end_date >= today and (seed_as_of is not None or by_date):
             prev_snapshot = {k: dict(v) for k, v in running.items()}
             _expire_past_dated_legs(running, today)
-            today_state = await _apply_today_fills(session, account, underlying, running, masked, today)
+            today_state = await _apply_today_fills(session, accounts, underlying, running, today)
             if today_state is not None and _legs_changed(prev_snapshot, today_state):
-                frames.append(TimelineFrame(today, "today", list(today_state.values())))
+                frames.append(TimelineFrame(today, "today", [dict(v) for v in today_state.values()]))
 
     if len(frames) > MAX_FRAMES:
         raise FrameCapExceeded(len(frames))

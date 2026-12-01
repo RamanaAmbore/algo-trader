@@ -2164,27 +2164,31 @@
 
   // ── Payoff clip (Payoff card's "Download" action, POST
   // /api/derivatives/payoff-clip — server-rendered MP4 of this
-  // underlying/account's real position-change history) ──────────────
+  // underlying's real position-change history, across every account
+  // that holds a leg of it) ──────────────────────────────────────────
   //
-  // The backend requires exactly ONE account, but this page's own
-  // account filter (`selectedAccounts`) is multi-select, where "empty"
-  // deliberately means "show every account". Resolution, in order,
-  // never guessing across more than one real candidate:
-  //   1. Exactly one account picked in the page filter → use it.
-  //   2. Otherwise, if `candidatePositions` (already filtered to the
-  //      current underlying + the account filter) touches exactly one
-  //      account, use that — covers the common "filter left at All
-  //      accounts, but this underlying only lives in one of them" case.
-  //   3. Otherwise genuinely ambiguous (two+ accounts hold this
-  //      underlying and none is singled out) — the click handler shows
-  //      an error and sends no request rather than guessing.
-  const _payoffClipAccount = $derived.by(() => {
-    if (selectedAccounts.length === 1) return selectedAccounts[0];
+  // The SAME underlying's option positions can genuinely be held across
+  // two or more accounts at once — that is the normal case, not an
+  // error — so the backend now accepts a non-empty `accounts: string[]`
+  // and renders ONE clip combining every relevant account's legs.
+  // Resolution:
+  //   1. The page's own account filter (`selectedAccounts`) has one or
+  //      more accounts explicitly chosen → use exactly that list.
+  //   2. Otherwise (filter left at "All accounts") → derive the set of
+  //      accounts from `candidatePositions` (already filtered to the
+  //      current underlying + the account filter) — every distinct
+  //      account that holds a leg of this underlying.
+  // The only remaining "nothing to render" guard is an EMPTY result
+  // (nothing holds this underlying at all) — there is no longer a
+  // blocking "ambiguous" case, since 2+ accounts is exactly what this
+  // feature is for.
+  const _payoffClipAccounts = $derived.by(() => {
+    if (selectedAccounts.length > 0) return [...new Set(selectedAccounts.map(String))];
     const accts = new Set();
     for (const c of candidatePositions) {
       if (c.account) accts.add(String(c.account));
     }
-    return accts.size === 1 ? [...accts][0] : '';
+    return [...accts];
   });
 
   // Visible only for a real (non-anonymous) session with the
@@ -2204,9 +2208,9 @@
 
   async function _downloadPayoffClip() {
     if (_payoffClipBusy || !selectedUnderlying) return;
-    const acct = _payoffClipAccount;
-    if (!acct) {
-      toast.error('Select one account first.');
+    const accounts = _payoffClipAccounts;
+    if (!accounts.length) {
+      toast.error('No positions found for this underlying.');
       return;
     }
     _payoffClipBusy = true;
@@ -2214,7 +2218,7 @@
     try {
       const { blob, filename } = await fetchPayoffClip({
         underlying: selectedUnderlying.toUpperCase(),
-        account: acct,
+        accounts,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');

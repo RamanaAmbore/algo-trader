@@ -1,7 +1,7 @@
 """POST /api/derivatives/payoff-clip — server-side rendered MP4 showing
 the real history of a single underlying's F&O book, one frame per
-genuine position-state change (trade / settlement / devolvement), for
-one account.
+genuine position-state change (trade / settlement / devolvement),
+combined across one OR MORE accounts into one curve per frame.
 
 Auth: strict JWT (`jwt_guard` — no anonymous/demo session, unlike
 `OptionsController`'s `auth_or_demo_guard`), plus the same horizontal
@@ -34,7 +34,7 @@ logger = get_logger(__name__)
 
 class PayoffClipRequest(msgspec.Struct):
     underlying: str
-    account: str
+    accounts: list[str]
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     # Always true per the operator's own instruction (any real position
@@ -44,52 +44,73 @@ class PayoffClipRequest(msgspec.Struct):
     include_closed: bool = True
 
 
-async def _resolve_account_scope(request: Request, requested_account: str) -> str:
-    """Resolve `requested_account` (RAW *or* masked form — a non-admin
-    caller's own frontend only ever has the masked form, since every
-    other read surface masks account codes before they reach the
-    browser) to the real raw account code, then enforce RBAC.
+async def _resolve_accounts_scope(request: Request, requested_accounts: list[str]) -> list[str]:
+    """Resolve EVERY entry of `requested_accounts` (RAW *or* masked form
+    — a non-admin caller's own frontend only ever has the masked form,
+    since every other read surface masks account codes before they
+    reach the browser) to its real raw account code, then enforce RBAC
+    on EACH ONE.
 
-    Returns the raw account code. Raises `HTTPException(403)` for any
-    account the caller may not see, including an account string that
-    doesn't resolve to anything at all — deliberately the same status
-    for "unknown" and "not authorised" so this endpoint never confirms
-    or denies the existence of an account code to an unauthorised
-    caller.
+    Fails CLOSED on the WHOLE request: if even one requested account
+    doesn't resolve or isn't in the caller's scope, the entire call
+    raises `HTTPException(403)` — this never silently drops the
+    unauthorised/unrecognised entry and proceeds with the rest, which
+    could produce a misleadingly incomplete clip with no indication any
+    data is missing. "Unknown" and "not authorised" both map to the
+    same 403, exactly as the single-account version did, so this
+    endpoint never confirms or denies the existence of an account code
+    to an unauthorised caller.
+
+    Returns the deduped list of raw account codes (deduped AFTER
+    resolution, so a request that names the same account once in raw
+    form and once in masked form still collapses to one entry).
     """
     from sqlalchemy import select
     from backend.api.database import async_session
     from backend.api.models import BrokerAccount
 
-    wanted = (requested_account or "").strip().upper()
-    if not wanted:
-        raise HTTPException(status_code=422, detail="account is required")
+    raw_list = list(requested_accounts or [])
+    if not raw_list:
+        raise HTTPException(status_code=422, detail="accounts is required")
+
+    # Capability check runs ONCE, before any DB roster lookup — a role
+    # with no derivatives-view capability at all is rejected regardless
+    # of whether any of the requested accounts would otherwise resolve.
+    role = resolve_role_from_connection(request)
+    if role not in CAPS["view_derivatives"]:
+        raise HTTPException(status_code=403, detail="Not authorised to view derivatives analytics")
 
     async with async_session() as session:
         rows = (await session.execute(select(BrokerAccount.account))).all()
     roster = [r[0] for r in rows]
 
-    raw_account: Optional[str] = None
-    for a in roster:
-        # mask_account isn't idempotent (masking an already-masked code
-        # yields garbage) — only ever mask the RAW roster entry, never
-        # the caller-supplied string, when testing for a masked match.
-        if a.upper() == wanted or mask_account(a).upper() == wanted:
-            raw_account = a
-            break
-    if raw_account is None:
-        raise HTTPException(status_code=403, detail="Account not recognised or not authorised")
-
-    role = resolve_role_from_connection(request)
-    if role not in CAPS["view_derivatives"]:
-        raise HTTPException(status_code=403, detail="Not authorised to view derivatives analytics")
+    # Trader horizontal scope is resolved ONCE and reused for every
+    # requested account, never re-fetched per account.
+    allowed_set: Optional[set] = None
     if role == "trader":
         allowed, _ = await user_scope_for_connection(request)
         allowed_set = {str(a).upper() for a in (allowed or [])}
-        if raw_account.upper() not in allowed_set:
-            raise HTTPException(status_code=403, detail="Account not in your assigned scope")
 
-    return raw_account
+    raw_accounts: list[str] = []
+    for requested in raw_list:
+        wanted = (requested or "").strip().upper()
+        raw_account: Optional[str] = None
+        if wanted:
+            for a in roster:
+                # mask_account isn't idempotent (masking an already-masked
+                # code yields garbage) — only ever mask the RAW roster
+                # entry, never the caller-supplied string, when testing
+                # for a masked match.
+                if a.upper() == wanted or mask_account(a).upper() == wanted:
+                    raw_account = a
+                    break
+        if raw_account is None:
+            raise HTTPException(status_code=403, detail="Account not recognised or not authorised")
+        if allowed_set is not None and raw_account.upper() not in allowed_set:
+            raise HTTPException(status_code=403, detail="Account not in your assigned scope")
+        raw_accounts.append(raw_account)
+
+    return sorted(set(raw_accounts))
 
 
 class DerivativesController(Controller):
@@ -106,8 +127,9 @@ class DerivativesController(Controller):
 
     @post("/payoff-clip")
     async def payoff_clip(self, request: Request, data: PayoffClipRequest) -> Response:
-        """Build and return a short MP4 of this underlying/account's real
-        position-change history. See module + `payoff_clip.py` docstrings.
+        """Build and return a short MP4 of this underlying's real
+        position-change history, combined across every requested account.
+        See module + `payoff_clip.py` docstrings.
         """
         from backend.api.algo.payoff_clip import (
             FrameCapExceeded,
@@ -124,12 +146,16 @@ class DerivativesController(Controller):
         if data.start_date and data.end_date and data.start_date > data.end_date:
             raise HTTPException(status_code=422, detail="start_date must not be after end_date")
 
-        raw_account = await _resolve_account_scope(request, data.account)
-        masked_account = mask_account(raw_account)
+        raw_accounts = await _resolve_accounts_scope(request, data.accounts)
+        # Joined display label for the clip's title — one string, built
+        # here so `generate_clip_video()` / `_build_frame_figure()` never
+        # need to know there's more than one account (their signature
+        # stays `masked_account: str`, unchanged).
+        masked_account = ", ".join(sorted(mask_account(a) for a in raw_accounts))
 
         try:
             frames = await reconstruct_position_timeline(
-                raw_account, underlying, data.start_date, data.end_date,
+                raw_accounts, underlying, data.start_date, data.end_date,
             )
         except FrameCapExceeded as e:
             raise HTTPException(
