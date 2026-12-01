@@ -518,11 +518,14 @@ export const fetchStrategyMetrics = (id, { days = 90 } = {}) =>
 export const fetchNavHistory = ({ days = 90, signal = undefined } = {}) =>
   _get(`/nav/?days=${Number(days) || 90}`, { auth: _hasToken(), signal });
 /** GET /api/nav/by-account — LIVE per-account NAV breakdown (same
- *  compute_firm_nav() v4 formula as the firm total). SSOT for
- *  PerformancePage's NAV grid — replaces the removed client-side
- *  navRowForAccount/navByAccount formula in data/nav.js. Unauthenticated
- *  callers get masked account codes (same pattern as /funds, /positions,
- *  /holdings), so no explicit auth flag is required. */
+ *  per-account compute_firm_nav() computation as the firm total — each
+ *  row carries its own `nav_formula`, "v5" or "v4_fallback", since
+ *  2026-11-30; see backend/api/routes/nav.py's NavByAccountRow
+ *  docstring). SSOT for PerformancePage's NAV grid — replaces the
+ *  removed client-side navRowForAccount/navByAccount formula in
+ *  data/nav.js. Unauthenticated callers get masked account codes (same
+ *  pattern as /funds, /positions, /holdings), so no explicit auth flag
+ *  is required. */
 export const fetchNavByAccount = () =>
   _get('/nav/by-account', { auth: _hasToken() });
 /** Investor portal admin (slice 7L) — token mint/revoke per LP.

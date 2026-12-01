@@ -937,11 +937,15 @@
     { field: 'account',       headerName: 'Account',   width: 65, minWidth: 56, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
   ]);
 
-  // Order: Net (broker's account value, renamed avail_margin in
-  // the API payload) → Avail Margin → Util % → Used → Cash →
-  // Collateral. Field names match backend/api/schemas.py FundsRow
-  // AFTER funds.py _COL_MAP renames the raw 'avail cash' / 'util
-  // debits' broker columns to schema-friendly snake_case.
+  // Actual column order below (corrected 2026-11-30 — this comment
+  // previously described a stale order that didn't match the array):
+  // Net (avail_margin) → Util % → Used Margin → Cash → Avl.Margin
+  // (available_funds, the SAME value as Net under a friendlier label —
+  // see schemas.py: `available_funds = avail_margin`) → Avl.Cash
+  // (available_cash) → Collateral. Field names match
+  // backend/api/schemas.py FundsRow AFTER funds.py _COL_MAP renames the
+  // raw 'avail cash' / 'util debits' broker columns to schema-friendly
+  // snake_case.
   //   API field → broker source
   //   cash          ← avail opening_balance (start-of-day cash)
   //   live_cash     ← avail cash (direct funds only, NOT avail.live_balance — that field also includes collateral)
@@ -990,23 +994,37 @@
     'row-account-stale': (p) => p.data?.account_stale === true,
   };
 
-  // NAV grid — per-account wealth. Mirrors scripts/nav_breakdown.py
-  // and backend/api/algo/nav.py:compute_firm_nav (v4 formula):
+  // NAV grid — per-account wealth. Rows come from `_buildNavRows()`
+  // (below), fed by `GET /api/nav/by-account` → `compute_firm_nav()`
+  // (backend/api/algo/nav.py).
   //
-  //   NAV = (cash_sod + option_premium)     ← "Cash" column
-  //       + Σ position.unrealised           ← "Pos M2M" column
-  //       + Σ holdings.cur_val              ← "Holdings" column
+  // STALE-COMMENT CORRECTION (2026-11-30 audit): the comment that used
+  // to live here described a SINGLE firm-wide v4 formula
+  // ("NAV = cash + pos_m2m + holdings"). That stopped being true on
+  // 2026-11-30 — see nav.py's module docstring for the full redesign.
+  // EACH account now uses ONE of TWO different formulas, surfaced per
+  // row via the new "Formula" column below:
   //
-  // The Cash column adds long-option premium back to SOD cash —
-  // when the operator pays ₹X premium for a long option, the ₹X
-  // leaves cash but the option's unrealised only carries the
-  // P&L since open (not the full ₹X). Adding option_premium back
-  // recovers the cost so NAV doesn't undercount.
+  //   "v5"         (real `broker_pnl_history` coverage — today: Kite):
+  //                NAV = Pos M2M + Holdings Value + Realized P&L
+  //                The Cash column is PURELY INFORMATIONAL for this
+  //                row — it is NOT summed into that row's own NAV.
+  //   "v4_fallback" (no coverage — today: every Dhan/Groww account):
+  //                NAV = Cash + (unrealised + realised, ungated) + Holdings Value
+  //                Cash genuinely IS part of this row's NAV.
   //
-  // Used margin (futures SPAN/exposure) is NOT added back — the
-  // mark-to-market on futures positions already carries every
-  // rupee of P&L. Collateral is also excluded (pledged stock is
-  // already in holdings.cur_val at full LTP).
+  // So a v5 row's NAV will NOT equal Cash + Pos M2M + Holdings Value —
+  // that is expected, not a bug; check the Formula column before
+  // assuming a column should sum to NAV on any given row.
+  //
+  // `field: 'net'` below is NOT a field-name bug — `_buildNavRows()`
+  // (further down this file) deliberately renames the API's `cash` key
+  // to `net` on both the per-row and TOTAL-row objects it builds for
+  // this grid ("Renames cash → net to match the pre-existing ag-Grid
+  // column schema"). A future audit of this grid should trace through
+  // `_buildNavRows()` before assuming a bare `field:` mismatch against
+  // the raw API struct is a real bug — it was checked explicitly
+  // during the 2026-11-30 audit and confirmed to render correctly.
   //
   // Surfaced live on the client so the operator can see today's
   // NAV without waiting for the 16:00 IST cron.
@@ -1015,8 +1033,24 @@
     // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix) —
     // matches every other Account column on this page. Was 76.
     { field: 'account',      headerName: 'Account',  width: 65, minWidth: 56, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
-    { field: 'net',          headerName: 'Cash',         flex: 1, valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr },
+    { field: 'net',          headerName: 'Cash',         flex: 1, valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr,
+      headerTooltip: 'Start-of-day cash + long-option premium. Informational only for a "v5" row (see Formula column) — the real NAV ingredient only for a "v4_fallback" row.' },
     ...mkNavBreakdownCols({ RA, numericHdr, aggFmtGrid }),
+    // Realized P&L (2026-11-30 — previously computed by the backend
+    // and silently dropped by this route/grid, see CLAUDE.md's NAV v5
+    // entry). Feeds NAV directly for a "v5" row; informational-only
+    // (gated to fully-exited legs) for a "v4_fallback" row.
+    { field: 'cumulative_realized_pnl', headerName: 'Realized P&L', flex: 1, minWidth: 68,
+      valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr,
+      headerTooltip: 'Firm-wide historical realized P&L for this account (broker_pnl_history). Feeds NAV for a "v5" row; informational for a "v4_fallback" row.' },
+    // Formula (2026-11-30) — tells the operator which of the two
+    // different per-account NAV formulas produced that row's number,
+    // since "v5" rows exclude Cash from NAV while "v4_fallback" rows
+    // include it. Short text, not a full column, so it stays legible
+    // at mobile widths.
+    { field: 'nav_formula', headerName: 'Formula', width: 58, minWidth: 50,
+      headerTooltip: '"v5" = Pos M2M + Holdings Value + Realized P&L (Cash excluded). "v4_fallback" = Cash + Pos M2M + Holdings Value (old formula, used when there is no broker_pnl_history coverage — today: Dhan/Groww). "mixed" on TOTAL means the accounts summed use different formulas.',
+      valueFormatter: (p) => p.value === 'v4_fallback' ? 'v4' : (p.value || '—') },
   ], 'account');
 
   function makeGrid(el, colDefs, rowData = [], onRowClick = null, extraOpts = {}) {
@@ -1273,12 +1307,23 @@
   /**
    * Compute NAV grid rows and TOTAL pinned row.
    * Rows come straight from the server (`rawNavByAccount`, fetched via
-   * `GET /api/nav/by-account` — the SAME `compute_firm_nav()` v4 formula
-   * NavCard's FIRM NAV panel and the dashboard NAV chip read). This
+   * `GET /api/nav/by-account` — the SAME per-account `compute_firm_nav()`
+   * computation NavCard's FIRM NAV panel and the dashboard NAV chip
+   * read; see nav.py's module docstring — each account uses its own
+   * "v5" or "v4_fallback" formula, not one firm-wide formula). This
    * function does NO NAV arithmetic itself — it only filters the
    * already-correct server rows by the account picker and re-sums them
    * into a TOTAL row via the pure `navTotalRow` helper. Renames
    * cash → net to match the pre-existing ag-Grid column schema.
+   *
+   * `cumulative_realized_pnl` passes straight through (it's a plain
+   * sum, same shape as the other money columns — `navTotalRow` is
+   * NOT extended for it to avoid touching its widely-reused fixed
+   * return shape; see the many Vitest suites keyed on its exact keys).
+   * `nav_formula` does NOT pass through `navTotalRow` at all — a
+   * formula tag isn't summable. The TOTAL row's own formula mirrors
+   * the backend route's "mixed" logic (`backend/api/routes/nav.py`):
+   * the single formula when every filtered row agrees, else "mixed".
    */
   function _buildNavRows() {
     const navAcctSet = new Set(
@@ -1288,11 +1333,17 @@
     const rows = _navRaw.map(r => ({
       account: r.account, net: r.cash,
       pos_m2m: r.pos_m2m, holdings_mtm: r.holdings_mtm, nav: r.nav,
+      cumulative_realized_pnl: r.cumulative_realized_pnl ?? 0,
+      nav_formula: r.nav_formula ?? '',
     }));
     const _totRaw = navTotalRow(_navRaw);
+    const _realizedTotal = _navRaw.reduce((s, r) => s + (Number(r.cumulative_realized_pnl) || 0), 0);
+    const _formulas = new Set(_navRaw.map(r => r.nav_formula).filter(Boolean));
+    const _totalFormula = _formulas.size === 1 ? [..._formulas][0] : (_formulas.size > 1 ? 'mixed' : '');
     const total = _totRaw ? {
       account: 'TOTAL', net: _totRaw.cash,
       pos_m2m: _totRaw.pos_m2m, holdings_mtm: _totRaw.holdings_mtm, nav: _totRaw.nav,
+      cumulative_realized_pnl: _realizedTotal, nav_formula: _totalFormula,
     } : null;
     return { rows, total };
   }
@@ -2126,7 +2177,7 @@
 {/if}
 
 <!-- Funds & NAV — account-level card. NAV (default) shows per-account
-     wealth (Net + Position M2M + Holdings MTM); Balances shows the
+     wealth (Net + Position M2M + Holdings Value); Balances shows the
      existing Funds grid (Net, Avail, Util %, Used, Cash, Collateral). -->
 <!-- Section heading retired — the AlgoTabs strip itself
      ('NAV' / 'Funds') is the heading. Operator: 'remove NAV and

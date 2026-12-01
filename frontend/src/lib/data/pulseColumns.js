@@ -1041,10 +1041,29 @@ export function mkThetaCol({ RA, numericHdr, aggFmtGrid }) {
 /**
  * NAV breakdown column array — [pos_m2m, holdings_mtm, nav].
  * The account and "Cash" (net) columns are caller-managed so this
- * factory only covers the three numeric breakdown fields.
+ * factory only covers the three numeric breakdown fields. ONLY
+ * consumer today: PerformancePage.svelte's NAV grid (navCols).
  *
- * NAV v4 formula (see backend/api/algo/nav.py):
- *   NAV = (cash_sod + option_premium) + Σ pos.unrealised + Σ hold.cur_val
+ * Per-account NAV formula (2026-11-30 redesign — see
+ * backend/api/algo/nav.py's module docstring): each account uses ONE
+ * of two different formulas, surfaced per row via the grid's own
+ * "Formula" column (not built by this factory) —
+ *   "v5":          NAV = pos_m2m + holdings_mtm + cumulative_realized_pnl
+ *   "v4_fallback": NAV = cash + (unrealised + realised, ungated) + holdings_mtm
+ * `pos_m2m` is unrealised-only, ALWAYS, regardless of which formula
+ * drives that row's NAV (the `realised` leg it used to include moved
+ * to the `cumulative_realized_pnl` column).
+ *
+ * headerName fix (2026-11-30): was "Holdings MTM" — renamed to
+ * "Holdings Value" because this field is `Σ holdings.cur_val` (full
+ * mark-to-market VALUE at current price), not a day-change figure.
+ * NavBreakdown.svelte's own H slot already uses "MTM" for the
+ * DIFFERENT quantity "today's day P&L on holdings" (`todayMtm`) and
+ * calls this SAME cur_val quantity "Value" — this rename removes the
+ * cross-surface conflict where "MTM" meant two different things on two
+ * grids that both describe the same NAV v1/v4/v5 lineage. The field
+ * name `holdings_mtm` is UNCHANGED (shared backend/frontend key used
+ * far beyond this one column) — only the display label moved.
  *
  * @param {{
  *   RA: string | ((p: any) => string | string[]),
@@ -1057,10 +1076,12 @@ export function mkNavBreakdownCols({ RA, numericHdr, aggFmtGrid }) {
   return [
     { field: 'pos_m2m',      headerName: 'Pos M2M',      flex: 1,
       type: 'numericColumn', headerClass: numericHdr,
-      cellClass: RA, valueFormatter: aggFmtGrid },
-    { field: 'holdings_mtm', headerName: 'Holdings MTM', flex: 1,
+      cellClass: RA, valueFormatter: aggFmtGrid,
+      headerTooltip: 'Open-positions unrealised P&L only (qty != 0). Realized P&L from closed legs is the separate "Realized P&L" column.' },
+    { field: 'holdings_mtm', headerName: 'Holdings Value', flex: 1,
       type: 'numericColumn', headerClass: numericHdr,
-      cellClass: RA, valueFormatter: aggFmtGrid },
+      cellClass: RA, valueFormatter: aggFmtGrid,
+      headerTooltip: 'Holdings market value at current LTP (qty × LTP) — not a day-change figure.' },
     { field: 'nav',          headerName: 'NAV',          flex: 1,
       type: 'numericColumn', headerClass: numericHdr,
       cellClass: RA, valueFormatter: aggFmtGrid },
