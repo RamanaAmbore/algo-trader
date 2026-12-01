@@ -146,7 +146,9 @@ logger = get_logger(__name__)
 # Kite-Console-scraper-authored and are still imported from that script.
 from backend.api.algo.pnl_history import (  # noqa: E402
     build_sync_row,
+    derive_dhan_realized_pnl_from_tradebook,
     ingest_rows,
+    write_dhan_derived_pnl_rows,
 )
 from scripts.kite_console_pnl_sync import (  # noqa: E402
     alert_critical,
@@ -783,13 +785,14 @@ async def _dhan_run_reconciliation() -> None:
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--mode", choices=("backfill",), default="backfill",
-        help="Only 'backfill' exists today — an ongoing incremental-sync "
-             "mode (mirroring the Kite script's own --mode sync) is a "
-             "deliberate follow-up, not built here. Kept as a flag "
-             "(rather than omitted) for CLI parity with "
-             "scripts/kite_console_pnl_sync.py and so a future 'sync' "
-             "mode slots in without a breaking CLI change.",
+        "--mode", choices=("backfill", "derive-pnl"), default="backfill",
+        help="'backfill' (default) pulls tradebook/ledger rows from Dhan's "
+             "REST API — unchanged. 'derive-pnl' (2026-11-30) runs the FIFO "
+             "realized-P&L derivation over ALREADY-INGESTED tradebook rows "
+             "— no broker call, no Connections() bootstrap. See "
+             "`backend.api.algo.pnl_history`'s 'Dhan-only: realized P&L "
+             "derived via FIFO' section for the full design, including the "
+             "4 correctness gaps it addresses.",
     )
     p.add_argument(
         "--account", action="append", default=None,
@@ -821,7 +824,83 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Resolve accounts and the date range, print the plan, and "
              "exit without calling any broker or touching the database.",
     )
+    p.add_argument(
+        "--write", action="store_true",
+        help="--mode derive-pnl only. Without this flag (the default), "
+             "derive-pnl COMPUTES and PRINTS the result (including every "
+             "gap it hit) but writes nothing — a brand-new, correctness-"
+             "sensitive derivation is meant to be reviewed before its "
+             "numbers land in `broker_pnl_history`. With --write, the "
+             "result is persisted as `report_type='pnl_derived'` rows "
+             "(never `'pnl'` — see `write_dhan_derived_pnl_rows()`'s own "
+             "docstring).",
+    )
     return p
+
+
+async def _run_derive_pnl_mode(args) -> int:
+    """`--mode derive-pnl` — runs the FIFO realized-P&L derivation over
+    already-ingested tradebook rows and prints the result, including
+    every gap it hit (see `backend.api.algo.pnl_history`'s "Dhan-only:
+    realized P&L derived via FIFO" section for the full design). Writes
+    `report_type='pnl_derived'` rows ONLY when `--write` is passed —
+    see `_build_arg_parser()`'s own `--write` help text for why the
+    default is print-only. Makes NO broker call (no `Connections()`
+    bootstrap) — pure DB + OHLCV `db_only=True` reads."""
+    import json
+    from backend.api.database import async_session
+
+    wanted = set(args.account) if args.account else None
+
+    if args.dry_run:
+        # Honour --dry-run's documented contract ("... without calling
+        # any broker or touching the database") even though derive-pnl
+        # never calls a broker and is already read-only by default.
+        print(json.dumps({
+            "mode": "derive-pnl", "accounts": sorted(wanted) if wanted else "all active Dhan accounts",
+            "write": args.write,
+        }, indent=2))
+        return 0
+
+    results = {}
+    if wanted:
+        for acct in wanted:
+            one = await derive_dhan_realized_pnl_from_tradebook(account=acct)
+            results.setdefault("by_account", {}).update(one["by_account"])
+            results.setdefault("groups", []).extend(one["groups"])
+            results.setdefault("gaps", []).extend(one["gaps"])
+            results["as_of"] = one["as_of"]
+    else:
+        results = await derive_dhan_realized_pnl_from_tradebook()
+
+    print(json.dumps({
+        "as_of": results.get("as_of").isoformat() if results.get("as_of") else None,
+        "by_account": results.get("by_account", {}),
+        "group_count": len(results.get("groups", [])),
+        "gap_count": len(results.get("gaps", [])),
+        "gaps": results.get("gaps", []),
+    }, indent=2, default=str))
+
+    if results.get("gaps"):
+        logger.warning(
+            "dhan_pnl_sync derive-pnl: %d gap(s) encountered — never silently "
+            "excluded without being reported: %s",
+            len(results["gaps"]), results["gaps"],
+        )
+
+    if args.write:
+        accounts_written = sorted(set(g["account"] for g in results.get("groups", [])))
+        for masked_account in accounts_written:
+            async with async_session() as session:
+                n = await write_dhan_derived_pnl_rows(session, masked_account, results["groups"])
+            logger.info(
+                "dhan_pnl_sync derive-pnl: wrote %d pnl_derived row(s) for %s",
+                n, masked_account,
+            )
+    else:
+        logger.info("dhan_pnl_sync derive-pnl: --write not passed — nothing written")
+
+    return 0
 
 
 async def main(argv: "list[str] | None" = None) -> int:
@@ -833,6 +912,9 @@ async def main(argv: "list[str] | None" = None) -> int:
     if args.ledger_only and args.trades_only:
         logger.error("dhan_pnl_sync: --ledger-only and --trades-only are mutually exclusive")
         return 1
+
+    if args.mode == "derive-pnl":
+        return await _run_derive_pnl_mode(args)
 
     all_rows = await load_active_dhan_accounts()
     _register_all_active_dhan_masks(all_rows)

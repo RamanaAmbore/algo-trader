@@ -47,6 +47,8 @@ special-cased today.
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -197,6 +199,21 @@ def build_dedup_key(report_type: str, *, row: dict,
         # account's Equity and Derivatives summary rows for the same
         # pull range would collide on this key and overwrite each other.
         return f"{row.get('segment')}:{pull_start}:{pull_end}"
+    if report_type == "pnl_derived":
+        # One row per (account, CONTRACT) — see the "Dhan-only: realized
+        # P&L derived via FIFO" section below for why the contract
+        # identity is `row["group_key"]` (NEVER `row["symbol"]`/`expiry`,
+        # both unusable for Dhan's own tradebook rows — see that
+        # section's own deviation note). Key stability across runs does
+        # not matter: `write_dhan_derived_pnl_rows()` always deletes
+        # every existing `pnl_derived` row for the account BEFORE
+        # inserting the freshly recomputed set (same delete-then-insert
+        # precedent as `report_type='ledger'`), since a full recompute
+        # from the WHOLE tradebook history makes a per-run key unstable
+        # by construction (a later trade can change an earlier contract's
+        # already-settled realized figure, e.g. a corrected/late-posted
+        # fill).
+        return str(row.get("group_key"))
     raise ValueError(f"unknown report_type: {report_type!r}")
 
 
@@ -1216,3 +1233,802 @@ async def _pam_charges_and_net(
         net_cells, net_month_totals, net_account_totals,
         grand_charges_total, grand_net_total,
     )
+
+
+# ---------------------------------------------------------------------------
+# Dhan-only: realized P&L derived via FIFO over `report_type='tradebook'`
+# rows (2026-11-30). NOT part of the broker-agnostic Kite+Dhan precedent
+# above — this section is Dhan-specific by construction, invoked by
+# `scripts/dhan_pnl_sync.py`'s new `--mode derive-pnl`.
+#
+# WHY THIS EXISTS: Dhan has no P&L-statement endpoint (see
+# `scripts/dhan_pnl_sync.py`'s own module docstring), so Dhan accounts
+# never carry `report_type='pnl'` rows and `nav.py`'s `_fetch_pnl_coverage()`
+# always resolves them to `covered=False` (the v4_fallback NAV formula).
+# This derives an APPROXIMATE realized-P&L figure from Dhan's own
+# already-ingested tradebook rows via real FIFO lot matching (not the
+# `get_dhan_tradebook_realized_pnl()` reconciliation helper's simpler
+# Σsell−Σbuy-on-flat-symbols approximation), as a candidate input for a
+# FUTURE, SEPARATE, explicit operator decision to extend `covered` to
+# also recognise `report_type='pnl_derived'` rows. THIS CHANGE DOES NOT
+# MAKE THAT DECISION: every row this section writes carries
+# `report_type='pnl_derived'`, NEVER `'pnl'` — `nav.py`'s
+# `_fetch_pnl_coverage()` / `get_accumulated_pnl()` hardcode
+# `T.report_type == "pnl"` (see both functions above), so a
+# `pnl_derived` row is structurally invisible to them; `nav.py` itself
+# is not touched by this change at all.
+#
+# DEVIATION FROM THE ORIGINAL BRIEF, CONFIRMED VIA A LIVE PROD READ
+# (2026-11-30): the brief's own plan was to group by the stored `symbol`
+# column and source expiry/strike/type from the stored `expiry`/
+# `instrument_type`/`symbol_root` columns. A live read of every Dhan
+# tradebook row in prod showed ALL FOUR of those columns are empty/null
+# for every row — `DhanBroker.trade_history()`'s underlying
+# `_normalise_trades()` returns an empty `tradingsymbol` for these
+# historical fills (the security_id isn't in the CURRENT live
+# instruments master for an old/expired contract), so
+# `dhan_trade_to_kite_shape()` passes that empty string straight through
+# and `build_sync_row()`'s own `classify_instrument()`/
+# `_derive_expiry_from_symbol()` can derive nothing from it. Grouping by
+# `symbol` would therefore have collapsed EVERY Dhan contract for one
+# account into a single bucket (all sharing the empty string) — a
+# severe correctness bug, not a cosmetic one. This section instead:
+#   - groups by a contract identity derived from `raw_row["_dhan_raw"]`
+#     (`securityId`, falling back to `isin`, then `customSymbol` — see
+#     `_dhan_security_key()`);
+#   - sources expiry/strike/option-type from `raw_row["_dhan_raw"]`'s
+#     own `drvExpiryDate`/`drvStrikePrice`/`drvOptionType`/`instrument`
+#     fields (confirmed populated on every live row), treating Dhan's
+#     own `"1970-01-01"` placeholder as "no expiry" (`_dhan_contract_
+#     expiry()`), exactly as its `narration` ledger sentinel is already
+#     handled elsewhere in `scripts/dhan_pnl_sync.py`.
+# This is flagged here, not silently worked around, because it means
+# the EXISTING `get_dhan_tradebook_realized_pnl()` reconciliation
+# function (which groups by the stored `symbol` column) is ALSO
+# affected: every one of its groups collapses onto `symbol=""`, so
+# nothing is ever genuinely "flat" per its own epsilon check and every
+# real trade is silently excluded from that reconciliation today. That
+# is a broker-layer defect (`DhanBroker.trade_history()`'s tradingsymbol
+# resolution for old/expired contracts) — flagged, NOT fixed here; out
+# of this task's scope (`backend/api/algo/` is the backend-API domain,
+# `backend/brokers/` is the broker-layer domain).
+#
+# THE FOUR CORRECTNESS GAPS THE OPERATOR BRIEF CALLED OUT, AND HOW EACH
+# IS HANDLED:
+#
+#   1. OPTIONS/FUTURES EXPIRING WITH NO CLOSING TRADE — `_dhan_settle_
+#      group_at_expiry()`. A net-open F&O lot surviving past its own
+#      `expiry` is implicitly settled: OTM options at 0 (full premium is
+#      the short's profit / the long's loss), ITM options at per-unit
+#      intrinsic value (`_dhan_option_intrinsic_value()`), and a future
+#      at the underlying's own spot/settlement price. The underlying's
+#      settlement price comes from an injected `spot_lookup` callable
+#      (real wiring: `_dhan_default_spot_lookup()`, the contract's own
+#      expiry-date OHLCV close, via `get_or_fetch_daily(db_only=True)` —
+#      Tier 1/2 ONLY, NEVER a live broker call from a batch derivation
+#      run). An unresolved spot is logged as a gap and EXCLUDED — never
+#      defaulted to an OTM-shaped zero, which would fabricate a
+#      full-premium profit/loss for a contract whose real outcome is
+#      unknown. An MCX option is ALSO excluded-and-logged rather than
+#      intrinsic-value-settled: it devolves into a future at expiry, not
+#      a cash/intrinsic settlement — see CLAUDE.md's "MCX option-to-
+#      future resolution" entry.
+#
+#   2. PRE-WINDOW OPENING INVENTORY WITH NO ENTRY TRADE — handled in two
+#      parts. (a) An injected `opening_lot_lookup` callable (real
+#      wiring: `_dhan_default_opening_lot_lookup()`) resolves the
+#      EARLIEST `daily_book` (`kind IN ('holdings','positions')`) row
+#      for (raw account, the group's own RESOLVED `symbol` DB column
+#      value — never a reconstructed Kite-style tradingsymbol; see the
+#      deviation note above for why that reconstruction is refused) and
+#      seeds it as an opening FIFO lot BEFORE any trade event is
+#      replayed — this is real, already-persisted `avg_cost` data, never
+#      a guess. (b) When no seed is available (the common case today,
+#      since `symbol` is empty for every live Dhan row — see the
+#      deviation note) AND a later EQUITY close would need to go
+#      net-short (an equity cannot be legitimately short via a real cash
+#      trade), the uncovered quantity's contribution is EXCLUDED and
+#      logged as a gap — never fabricated as a 100%-profit/loss close.
+#      F&O is exempt from this specific check: a SELL with no prior lot
+#      there is a legitimate sell-to-open (short), not a missing-
+#      inventory signal.
+#
+#   3. MUST NOT SILENTLY FLIP NAV LIVE — every row this section writes
+#      carries `report_type='pnl_derived'`; see the "WHY THIS EXISTS"
+#      paragraph above for why that is structurally invisible to
+#      `nav.py`. `nav.py` is not imported, read, or modified anywhere in
+#      this section.
+#
+#   4. GROSS, NOT NET OF CHARGES — `realized_pnl` here is
+#      `Σ(sell_value) − Σ(buy_value)` per matched FIFO close (and the
+#      implicit expiry settlement's intrinsic/spot value), with no
+#      brokerage/STT/other-charges deduction — matching `report_type=
+#      'pnl'`'s own existing documented gross convention (see
+#      `BrokerPnlHistory`'s model docstring and `get_pnl_by_account_
+#      month()`'s own Gross/Charges/Net section) for consistency. A
+#      Dhan `report_type='pnl_summary'` (charges) source does not exist
+#      — out of scope for this change, same as the brief's own scope.
+# ---------------------------------------------------------------------------
+
+_DHAN_NO_EXPIRY_SENTINEL = "1970-01-01"
+
+# Deliberately duplicated, not imported, from `scripts/dhan_pnl_sync.py`'s
+# own `_SEGMENT_FOR_DHAN_EXCHANGE` / `_segment_for_exchange()` — same
+# precedent that module's own comment already accepts for its own
+# divergence from `scripts/kite_console_pnl_sync.py:_SEGMENT_FOR_EXCHANGE`
+# (two existing, independently-duplicated copies of this exact map
+# already coexist in this codebase for the same reason: import-direction
+# constraints — `scripts/dhan_pnl_sync.py` imports FROM this module, so
+# this module must never import back from it).
+_DHAN_DERIVED_SEGMENT_FOR_EXCHANGE: "dict[str, str]" = {
+    "NSE": "equity", "BSE": "equity",
+    "NFO": "derivatives", "BFO": "derivatives",
+    "CDS": "derivatives", "BCD": "derivatives",
+    "MCX": "commodities",
+}
+
+
+def _dhan_segment_for_exchange(exchange: "str | None") -> str:
+    return _DHAN_DERIVED_SEGMENT_FOR_EXCHANGE.get((exchange or "").strip().upper(), "equity")
+
+
+def _dhan_security_key(dhan_raw: dict) -> str:
+    """Stable per-contract FIFO grouping key for one Dhan tradebook row's
+    OWN raw fields (`raw_row["_dhan_raw"]`) — see this section's own
+    deviation note for why this is never the stored `symbol` column.
+
+    Preference order: `securityId` (Dhan's own numeric instrument
+    identifier — stable per exact contract, confirmed live), EXCLUDING
+    the literal `"0"` sentinel (confirmed live on a non-tradebook
+    inventory-credit row — a bare `securityId` check alone would
+    collide every such row from every symbol onto one group); then
+    `isin` (populated for equity); then `customSymbol` (Dhan's own
+    free-text description, e.g. `"INDIGO 30 JUN 4100 PUT"` — always
+    present on a real trade row)."""
+    sec_id = str(dhan_raw.get("securityId") or "").strip()
+    if sec_id and sec_id != "0":
+        return f"sec:{sec_id}"
+    isin = str(dhan_raw.get("isin") or "").strip()
+    if isin:
+        return f"isin:{isin}"
+    custom = str(dhan_raw.get("customSymbol") or "").strip().upper()
+    if custom:
+        return f"csym:{custom}"
+    return "unknown"
+
+
+def _dhan_exchange_time(dhan_raw: dict, fallback_date: "date | None") -> datetime:
+    """Real intraday trade timestamp, for FIFO ordering WITHIN one
+    calendar day — see this section's own module note: a same-day
+    sell-to-open then buy-to-cover (confirmed live, DH6847's INDIGO
+    4100 PUT leg) is ordered WRONG by `trade_date` alone (both rows
+    share one date). Falls back to midnight of `fallback_date` (never
+    raises) when `exchangeTime` is absent or unparseable."""
+    ts = dhan_raw.get("exchangeTime")
+    if ts:
+        try:
+            return datetime.fromisoformat(str(ts).strip())
+        except ValueError:
+            pass
+    if fallback_date:
+        return datetime.combine(fallback_date, datetime.min.time())
+    return datetime.min
+
+
+def _dhan_contract_expiry(dhan_raw: dict) -> "date | None":
+    """Real per-contract expiry from Dhan's own `drvExpiryDate` field —
+    confirmed populated on every live row (options AND equity). Treats
+    Dhan's own `"1970-01-01"` placeholder (confirmed live on every
+    non-F&O row) as "no expiry", never a real date — the same sentinel-
+    handling convention `_dhan_ledger_particulars()` in
+    `scripts/dhan_pnl_sync.py` already applies to a DIFFERENT Dhan
+    placeholder field."""
+    raw_expiry = str(dhan_raw.get("drvExpiryDate") or "").strip()
+    if not raw_expiry or raw_expiry == _DHAN_NO_EXPIRY_SENTINEL:
+        return None
+    try:
+        return datetime.strptime(raw_expiry, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _dhan_instrument_classify(dhan_raw: dict) -> str:
+    """`'option'` | `'future'` | `'equity'`, from Dhan's own `instrument`
+    field (e.g. `"OPTSTK"`, `"FUTIDX"`, `"EQUITY"` — confirmed live)."""
+    instrument = str(dhan_raw.get("instrument") or "").strip().upper()
+    if instrument.startswith("OPT"):
+        return "option"
+    if instrument.startswith("FUT"):
+        return "future"
+    return "equity"
+
+
+# Matches Dhan's own `customSymbol` free-text shape for an option or
+# future, e.g. "INDIGO 30 JUN 4100 PUT" / "CRUDEOIL 19 JAN FUT" — used
+# ONLY to resolve the underlying's OWN exchange symbol for an OHLCV spot
+# lookup at implicit expiry settlement (gap #1). NEVER used to
+# reconstruct a Kite-style F&O tradingsymbol for `daily_book` matching
+# (gap #2) — see this section's own deviation note for why that
+# reconstruction is refused outright.
+_DHAN_DERIVATIVE_CUSTOM_SYMBOL_RE = re.compile(
+    r"^(?P<root>.+?)\s+\d{1,2}\s+[A-Z]{3}(?:\s+[\d.]+)?\s+(CALL|PUT|FUT)$"
+)
+
+
+def _dhan_underlying_root(custom_symbol: "str | None", is_derivative: bool) -> "str | None":
+    """Best-effort underlying root for an OHLCV spot lookup only — see
+    the regex's own comment. Returns `None` (never a guess) when the
+    free-text shape doesn't match what's expected."""
+    cs = (custom_symbol or "").strip()
+    if not cs:
+        return None
+    if not is_derivative:
+        return cs.upper()
+    m = _DHAN_DERIVATIVE_CUSTOM_SYMBOL_RE.match(cs.upper())
+    return m.group("root").strip() if m else None
+
+
+def _dhan_build_contract_meta(dhan_raw: dict, exchange: "str | None") -> dict:
+    """Pure — builds one group's contract metadata from its FIRST
+    tradebook row's own `_dhan_raw` fields (every row in one group
+    describes the identical contract by construction of
+    `_dhan_security_key()`, so there is nothing to reconcile across
+    rows)."""
+    instrument_type = _dhan_instrument_classify(dhan_raw)
+    expiry = _dhan_contract_expiry(dhan_raw)
+    opt_type = str(dhan_raw.get("drvOptionType") or "").strip().upper()
+    strike = _parse_float_cell(dhan_raw.get("drvStrikePrice"))
+    custom_symbol = str(dhan_raw.get("customSymbol") or "").strip()
+    is_derivative = instrument_type in ("option", "future")
+    exch = (exchange or "").strip().upper()
+    return {
+        "instrument_type": instrument_type,
+        "expiry": expiry,
+        "opt_type": opt_type if opt_type in ("CALL", "PUT") else None,
+        "strike": strike,
+        "custom_symbol": custom_symbol,
+        "underlying_root": _dhan_underlying_root(custom_symbol, is_derivative),
+        "exchange": exch,
+        "is_mcx": exch == "MCX",
+    }
+
+
+def _dhan_option_intrinsic_value(group_meta: dict, spot: float) -> float:
+    """Per-unit intrinsic value at expiry. NEVER called with an unknown
+    `spot` — callers (`_dhan_settle_group_at_expiry()`) must gate on
+    that FIRST; defaulting to 0.0 on an unknown spot here would silently
+    fabricate an OTM-shaped full-premium profit/loss, the exact failure
+    mode gap #1 of the operator brief calls out."""
+    strike = group_meta.get("strike")
+    if strike is None:
+        return 0.0
+    if group_meta.get("opt_type") == "CALL":
+        return max(0.0, spot - strike)
+    if group_meta.get("opt_type") == "PUT":
+        return max(0.0, strike - spot)
+    return 0.0
+
+
+def _opposite_sign(a: float, b: float) -> bool:
+    return (a > 0 and b < 0) or (a < 0 and b > 0)
+
+
+def _dhan_fifo_replay_trades(
+    events: "list[dict]", lots: "list[list[float]]", is_equity: bool,
+) -> "tuple[float, list[dict], list[dict]]":
+    """Replays one group's BUY/SELL trade events (already sorted
+    ascending by `_dhan_exchange_time()`) against the FIFO lot queue
+    `lots` (`[signed_qty, price]` pairs — positive=long, negative=short;
+    MUTATED in place, possibly pre-seeded by the caller with a gap-#2
+    opening lot). A lot's magnitude shrinks toward 0 as opposing trades
+    match against it (oldest lot first = FIFO); fully-matched lots are
+    popped. Returns `(realized_total, realized_events, gaps)` for the
+    trade-replay phase only — implicit expiry settlement is a SEPARATE
+    function (`_dhan_settle_group_at_expiry()`), kept apart purely to
+    keep each function's own cyclomatic complexity under this project's
+    radon gate.
+
+    Gap #2 (insufficient opening inventory): triggered the instant a
+    NON-INTRADAY EQUITY trade would push the net position negative (a
+    real CNC/delivery cash trade can never go short) and the pre-seeded
+    lot (if any) still doesn't cover it. The uncovered quantity is
+    EXCLUDED (dropped, never pushed as a fabricated short lot) and
+    logged — never defaulted to a 100%-profit/loss close. F&O is
+    exempt: a SELL with no prior lot there is a legitimate sell-to-open
+    (short). An INTRADAY (MIS) equity trade is ALSO exempt — Dhan's own
+    `productType` field (confirmed populated on every live row)
+    distinguishes a genuine same-day equity short (legal, common) from
+    a real missing-opening-inventory gap; without this exemption an
+    intraday short's SELL would be wrongly excluded as a gap AND its
+    covering BUY would be wrongly pushed as a phantom long lot that
+    could later silently match against an UNRELATED real sale."""
+    realized_total = 0.0
+    realized_events: "list[dict]" = []
+    gaps: "list[dict]" = []
+    for ev in events:
+        delta = ev["qty"] if ev["side"] == "BUY" else -ev["qty"]
+        price = ev["price"]
+        while delta != 0 and lots and _opposite_sign(lots[0][0], delta):
+            lot = lots[0]
+            match_qty = min(abs(lot[0]), abs(delta))
+            pnl = (
+                match_qty * (price - lot[1]) if lot[0] > 0
+                else match_qty * (lot[1] - price)
+            )
+            realized_total += pnl
+            realized_events.append({
+                "event_type": "trade_close", "qty": match_qty,
+                "realized_pnl": pnl, "trade_date": ev["trade_date"],
+            })
+            lot[0] += -match_qty if lot[0] > 0 else match_qty
+            delta += -match_qty if delta > 0 else match_qty
+            if lot[0] == 0:
+                lots.pop(0)
+        if delta == 0:
+            continue
+        net_before = sum(l[0] for l in lots)
+        equity_short_check_applies = is_equity and ev.get("product_type") != "INTRADAY"
+        if equity_short_check_applies and (net_before + delta) < 0:
+            gaps.append({
+                "reason": "insufficient opening inventory for a SELL "
+                          "(equity cannot go short on a real cash trade)",
+                "qty_uncovered": abs(delta), "trade_date": ev["trade_date"],
+            })
+            continue
+        lots.append([delta, price])
+    return realized_total, realized_events, gaps
+
+
+def _dhan_settle_group_at_expiry(
+    group_meta: dict, as_of: date, lots: "list[list[float]]",
+    spot_lookup_value: "float | None",
+) -> "tuple[float, list[dict], list[dict], float, float | None]":
+    """Implicit expiry settlement (gap #1) for whatever net-open F&O lot
+    survives `_dhan_fifo_replay_trades()`. Read-only over `lots` (never
+    mutates it — the caller decides whether the group's open position is
+    now flat from the returned `open_qty`). Returns `(extra_realized,
+    extra_events, extra_gaps, open_qty, open_avg_cost)`.
+
+    Settles ONLY when the contract's own `expiry` is STRICTLY before
+    `as_of` and a net position actually remains. An MCX option is
+    excluded-and-logged rather than intrinsic-value-settled (it devolves
+    into a future, not a cash settlement). An unresolved `spot_lookup_
+    value` is excluded-and-logged — NEVER defaulted to an OTM-shaped
+    zero, which would fabricate a full-premium profit/loss for a
+    contract whose real settlement outcome this function cannot
+    confirm."""
+    expiry = group_meta.get("expiry")
+    open_qty = sum(l[0] for l in lots)
+    open_avg_cost = (
+        sum(abs(l[0]) * l[1] for l in lots) / sum(abs(l[0]) for l in lots)
+        if open_qty != 0 else None
+    )
+    if not expiry or expiry >= as_of or open_qty == 0:
+        return 0.0, [], [], open_qty, open_avg_cost
+
+    if group_meta.get("is_mcx") and group_meta["instrument_type"] == "option":
+        gap = {
+            "reason": "MCX option devolves into a future at expiry; "
+                      "intrinsic-value settlement not applicable",
+            "qty": open_qty, "expiry": expiry,
+        }
+        return 0.0, [], [gap], open_qty, open_avg_cost
+
+    if spot_lookup_value is None:
+        gap = {
+            "reason": "expiry settlement unresolved: no underlying "
+                      "settlement/close price available",
+            "qty": open_qty, "expiry": expiry,
+        }
+        return 0.0, [], [gap], open_qty, open_avg_cost
+
+    if group_meta["instrument_type"] == "option":
+        settle_price = _dhan_option_intrinsic_value(group_meta, spot_lookup_value)
+        event_type = "expiry_itm" if settle_price > 0 else "expiry_otm"
+    else:
+        settle_price = spot_lookup_value
+        event_type = "expiry_settlement"
+    pnl = open_qty * (settle_price - open_avg_cost)
+    event = {
+        "event_type": event_type, "qty": open_qty,
+        "realized_pnl": pnl, "trade_date": expiry,
+    }
+    return pnl, [event], [], 0.0, None
+
+
+@dataclass
+class DhanFifoGroupResult:
+    realized_pnl: float
+    realized_events: "list[dict]"
+    gaps: "list[dict]"
+    open_qty: float
+    open_avg_cost: "float | None"
+
+
+def _fifo_process_dhan_group(
+    events: "list[dict]", *, group_meta: dict, as_of: date,
+    seed: "dict | None", spot_lookup_value: "float | None",
+) -> DhanFifoGroupResult:
+    """Pure FIFO engine for ONE (account, contract) group — trade replay
+    (`_dhan_fifo_replay_trades()`) followed by implicit expiry
+    settlement (`_dhan_settle_group_at_expiry()`). No DB/I-O access; see
+    those two functions' own docstrings for gap #1/#2 handling."""
+    lots: "list[list[float]]" = []
+    if seed and seed.get("qty"):
+        lots.append([float(seed["qty"]), float(seed["price"])])
+    is_equity = group_meta["instrument_type"] == "equity"
+    realized_total, realized_events, gaps = _dhan_fifo_replay_trades(events, lots, is_equity)
+    extra_pnl, extra_events, extra_gaps, open_qty, open_avg_cost = _dhan_settle_group_at_expiry(
+        group_meta, as_of, lots, spot_lookup_value,
+    )
+    return DhanFifoGroupResult(
+        realized_pnl=realized_total + extra_pnl,
+        realized_events=realized_events + extra_events,
+        gaps=gaps + extra_gaps,
+        open_qty=open_qty, open_avg_cost=open_avg_cost,
+    )
+
+
+# ---------------------------------------------------------------------------
+# I/O — row fetch, grouping, default lookup callables, orchestration, write.
+# ---------------------------------------------------------------------------
+
+async def _fetch_dhan_tradebook_rows_raw(masked_account: "str | None" = None) -> "list[dict]":
+    """Raw `broker_pnl_history` tradebook rows for Dhan, as plain dicts —
+    pure I/O, no FIFO logic. Uses THIS process's own local database
+    directly (`backend.api.database.async_session`), matching the
+    existing Dhan-specific precedent `get_dhan_tradebook_realized_pnl()`
+    already established (NOT `get_accumulated_pnl()`'s broker-agnostic
+    dev→prod cross-DB gate — there is no equivalent need here, since
+    this derivation always runs against the one database it reads
+    `daily_book`/OHLCV from in the SAME process)."""
+    from sqlalchemy import select
+    from backend.api.models import BrokerPnlHistory
+    from backend.api.database import async_session
+
+    T = BrokerPnlHistory
+    filters = [T.broker == "dhan", T.report_type == "tradebook"]
+    if masked_account:
+        filters.append(T.account == masked_account)
+
+    async with async_session() as session:
+        result = await session.execute(
+            select(
+                T.account, T.exchange, T.symbol, T.trade_date,
+                T.buy_qty, T.sell_qty, T.buy_value, T.sell_value, T.raw_row,
+            ).where(*filters)
+        )
+        rows = result.all()
+
+    return [
+        {
+            "account": r.account, "exchange": r.exchange, "symbol": r.symbol,
+            "trade_date": r.trade_date, "buy_qty": r.buy_qty, "sell_qty": r.sell_qty,
+            "buy_value": r.buy_value, "sell_value": r.sell_value, "raw_row": r.raw_row,
+        }
+        for r in rows
+    ]
+
+
+def _dhan_group_tradebook_rows(rows: "list[dict]") -> "dict[tuple[str, str], dict]":
+    """Groups raw tradebook rows into one bucket per (masked_account,
+    group_key) — see `_dhan_security_key()`. Pure, no DB access. Returns
+    `{(account, group_key): {"events": [...], "meta": {...},
+    "resolved_symbol": str | None}}`, `events` sorted ascending by real
+    trade timestamp."""
+    groups: "dict[tuple[str, str], dict]" = {}
+    for row in rows:
+        raw = row.get("raw_row") or {}
+        dhan_raw = raw.get("_dhan_raw") or {}
+        key = _dhan_security_key(dhan_raw)
+        gkey = (row["account"], key)
+        bucket = groups.setdefault(gkey, {"events": [], "meta": None, "resolved_symbol": None})
+        is_buy = bool(row.get("buy_qty"))
+        qty = row.get("buy_qty") if is_buy else row.get("sell_qty")
+        value = row.get("buy_value") if is_buy else row.get("sell_value")
+        qty_f = float(qty) if qty is not None else 0.0
+        if qty_f <= 0:
+            continue
+        price = float(value) / qty_f if value is not None else 0.0
+        ts = _dhan_exchange_time(dhan_raw, row.get("trade_date"))
+        bucket["events"].append({
+            "side": "BUY" if is_buy else "SELL", "qty": qty_f, "price": price,
+            "trade_date": row.get("trade_date"), "ts": ts,
+            # `productType` (confirmed populated on every live row) —
+            # distinguishes a genuine same-day equity short (MIS/
+            # INTRADAY, legal) from a real missing-opening-inventory
+            # gap (CNC/delivery). See `_dhan_fifo_replay_trades()`'s
+            # own docstring.
+            "product_type": str(dhan_raw.get("productType") or "").strip().upper(),
+        })
+        if bucket["meta"] is None:
+            bucket["meta"] = _dhan_build_contract_meta(dhan_raw, row.get("exchange"))
+        if not bucket["resolved_symbol"] and row.get("symbol"):
+            bucket["resolved_symbol"] = row["symbol"]
+    for bucket in groups.values():
+        bucket["events"].sort(key=lambda e: e["ts"])
+    return groups
+
+
+async def _dhan_default_opening_lot_lookup(
+    raw_account: str, group_meta: dict, before_date: "date | None" = None,
+) -> "dict | None":
+    """Default `opening_lot_lookup` (gap #2) — resolves a pre-window
+    opening lot from `daily_book`'s EARLIEST row for (raw_account,
+    `group_meta["resolved_symbol"]`) that is STRICTLY BEFORE
+    `before_date` (the group's own first tradebook event's `trade_date`).
+    `resolved_symbol` is the group's own stored `symbol` DB column value
+    (populated only when Dhan's tradingsymbol resolution succeeded for
+    at least one trade in the group) — NEVER a Kite-style tradingsymbol
+    reconstructed from Dhan's raw `customSymbol`/strike/expiry fields
+    (see this section's own deviation note for why that reconstruction
+    is refused). `daily_book` stores the account UNMASKED (confirmed
+    live, 2026-11-30), hence the `raw_account` parameter.
+
+    The `before_date` bound matters: a `daily_book` row DATED ON day D
+    already reflects every trade THROUGH day D (it's an end-of-day
+    snapshot), so seeding from the earliest row with NO date bound would
+    double-count any trade that happened on or before that same row's
+    own date — confirmed on real live data (HFCL's first `daily_book`
+    positions row and its first tradebook BUY share the exact same
+    date, 2026-06-18). Without this bound, seeding ~30 shares and then
+    replaying those same 3 BUYs on top of the seed would silently
+    overstate the opening inventory by one full day's worth of trades.
+    `before_date=None` (no bound) is accepted for callers with no event
+    to anchor against — never used by the real orchestration path.
+
+    Returns `None` — never a guess — when `resolved_symbol` is absent or
+    no matching `daily_book` row exists strictly before `before_date`."""
+    resolved_symbol = group_meta.get("resolved_symbol")
+    if not resolved_symbol:
+        return None
+    from sqlalchemy import select
+    from backend.api.models import DailyBook
+    from backend.api.database import async_session
+
+    filters = [
+        DailyBook.account == raw_account,
+        DailyBook.symbol == resolved_symbol,
+        DailyBook.kind.in_(("holdings", "positions")),
+        DailyBook.avg_cost.isnot(None),
+    ]
+    if before_date is not None:
+        filters.append(DailyBook.date < before_date)
+
+    async with async_session() as session:
+        row = (await session.execute(
+            select(DailyBook.qty, DailyBook.avg_cost)
+            .where(*filters)
+            .order_by(DailyBook.date.asc())
+            .limit(1)
+        )).first()
+    if row is None or not row[0] or row[1] is None:
+        return None
+    return {"qty": float(row[0]), "price": float(row[1])}
+
+
+async def _dhan_default_spot_lookup(group_meta: dict) -> "float | None":
+    """Default `spot_lookup` (gap #1) — the underlying's own OHLCV close
+    price on the contract's `expiry` date, via `get_or_fetch_daily(
+    db_only=True)` (Tier 1/2 ONLY — NEVER a live broker call from a
+    batch derivation run; see CLAUDE.md's "no T+0 broker downloads"
+    guard). Resolves the underlying's exchange symbol from `group_meta[
+    "underlying_root"]` (best-effort, parsed from Dhan's own
+    `customSymbol` — see `_dhan_underlying_root()`) against the group's
+    OWN cash exchange (NFO/BFO -> NSE/BSE; anything else unchanged).
+    Returns `None` — never a guess — on any miss, parse failure, or
+    exception."""
+    root = group_meta.get("underlying_root")
+    expiry = group_meta.get("expiry")
+    if not root or not expiry:
+        return None
+    cash_exchange = {"NFO": "NSE", "BFO": "BSE"}.get(
+        group_meta.get("exchange") or "", group_meta.get("exchange") or "NSE",
+    )
+    try:
+        from backend.api.persistence.ohlcv_store import get_or_fetch_daily
+        bars = await get_or_fetch_daily(root, cash_exchange, expiry, expiry, db_only=True)
+    except Exception:
+        return None
+    for bar in bars:
+        if bar.get("date") == expiry.isoformat():
+            close = bar.get("close")
+            return float(close) if close is not None else None
+    return None
+
+
+async def _dhan_account_mask_map() -> "dict[str, str]":
+    """Masked -> raw-account map for every ACTIVE Dhan `BrokerAccount`
+    row, registering the FULL roster first (mirrors `scripts/
+    dhan_pnl_sync.py:_register_all_active_dhan_masks()` — see that
+    function's own docstring for why a filtered registration mints the
+    WRONG ordinal-disambiguated mask). Needed because `daily_book`
+    stores the UNMASKED account form (confirmed live, 2026-11-30),
+    while `broker_pnl_history.account` stores only the masked form."""
+    from sqlalchemy import select
+    from backend.api.models import BrokerAccount
+    from backend.api.database import async_session
+    from backend.shared.helpers.utils import mask_account, register_accounts
+
+    async with async_session() as session:
+        rows = (await session.execute(
+            select(BrokerAccount).where(
+                BrokerAccount.is_active.is_(True),
+                BrokerAccount.broker_id == "dhan",
+            )
+        )).scalars().all()
+    client_ids = {r.account: r.client_id for r in rows if r.client_id}
+    register_accounts([r.account for r in rows], client_ids=client_ids)
+    return {mask_account(r.account): r.account for r in rows}
+
+
+async def derive_dhan_realized_pnl_from_tradebook(
+    account: "str | None" = None, *, as_of: "date | None" = None,
+    opening_lot_lookup=None, spot_lookup=None,
+) -> dict:
+    """Derives realized P&L for Dhan account(s) from THIS SCRIPT'S OWN
+    already-ingested `broker_pnl_history` tradebook rows
+    (`broker='dhan'`, `report_type='tradebook'`), via real per-contract
+    FIFO lot matching — see this section's own module-level docstring
+    for the full design (including both the 4 correctness gaps and the
+    live-data-driven deviation from the brief's original (account,
+    symbol) grouping plan).
+
+    `account`, when given, is the RAW account code (matching every
+    other function in this module's own convention) — masked internally
+    for the `broker_pnl_history` filter. `None` (the default) processes
+    every account with ANY `broker='dhan'` tradebook row.
+
+    `opening_lot_lookup`/`spot_lookup` are injectable async callables
+    (default: `_dhan_default_opening_lot_lookup`/`_dhan_default_spot_
+    lookup`) — purely so the pure FIFO engine's test suite can supply
+    deterministic fixtures instead of touching `daily_book`/OHLCV for
+    every synthetic scenario.
+
+    Returns:
+        {
+          "as_of": date,
+          "by_account": {masked_account: total_realized_pnl, ...},
+          "groups": [{"account", "group_key", "display_symbol",
+                      "instrument_type", "exchange", "underlying_root",
+                      "expiry", "segment", "realized_pnl",
+                      "event_count", "open_qty", "gaps"}, ...],
+          "gaps": [the SAME per-group gap dicts, flattened, each with an
+                    added "account"/"group_key"/"display_symbol"],
+        }
+
+    Writes NOTHING — see `write_dhan_derived_pnl_rows()` for the
+    separate, explicit write step (never auto-invoked from here)."""
+    from backend.shared.helpers.date_time_utils import timestamp_indian
+    from backend.shared.helpers.utils import mask_account
+
+    resolved_as_of = as_of or timestamp_indian().date()
+    lookup_opening = opening_lot_lookup or _dhan_default_opening_lot_lookup
+    lookup_spot = spot_lookup or _dhan_default_spot_lookup
+
+    # ALWAYS register the full active Dhan roster FIRST (via
+    # `_dhan_account_mask_map()`) — a bare `mask_account(account)` call
+    # in a fresh process (e.g. a CLI invocation with no prior
+    # registration) mints the WRONG ordinal-disambiguated mask (e.g.
+    # "DH####" instead of the real "D2####"), matches zero rows, and
+    # silently reports 0.0 for a real account. See
+    # `_dhan_account_mask_map()`'s own docstring / `scripts/
+    # dhan_pnl_sync.py:_register_all_active_dhan_masks()`'s own
+    # docstring for the exact failure this guards against — confirmed
+    # live: `mask_account("DH6847")` with nothing registered returns
+    # "DH####", not "D2####".
+    raw_by_masked = await _dhan_account_mask_map()
+    masked_account = None
+    if account:
+        masked_account = mask_account(account)
+        raw_by_masked = {masked_account: account}
+
+    rows = await _fetch_dhan_tradebook_rows_raw(masked_account)
+    groups = _dhan_group_tradebook_rows(rows)
+
+    by_account: "dict[str, float]" = {}
+    group_results: "list[dict]" = []
+    all_gaps: "list[dict]" = []
+    for (acct, group_key), bucket in groups.items():
+        meta = dict(bucket["meta"] or {"instrument_type": "equity", "expiry": None, "is_mcx": False})
+        meta["resolved_symbol"] = bucket["resolved_symbol"]
+        raw_account = raw_by_masked.get(acct)
+        first_trade_date = bucket["events"][0]["trade_date"] if bucket["events"] else None
+
+        seed = await lookup_opening(raw_account, meta, first_trade_date) if raw_account else None
+        spot_value = None
+        if meta.get("expiry") and meta["expiry"] < resolved_as_of and meta["instrument_type"] in ("option", "future"):
+            spot_value = await lookup_spot(meta)
+
+        result = _fifo_process_dhan_group(
+            bucket["events"], group_meta=meta, as_of=resolved_as_of,
+            seed=seed, spot_lookup_value=spot_value,
+        )
+        by_account[acct] = by_account.get(acct, 0.0) + result.realized_pnl
+        display_symbol = meta.get("custom_symbol") or group_key
+        for g in result.gaps:
+            all_gaps.append({**g, "account": acct, "group_key": group_key, "display_symbol": display_symbol})
+        group_results.append({
+            "account": acct, "group_key": group_key, "display_symbol": display_symbol,
+            "instrument_type": meta.get("instrument_type"), "exchange": meta.get("exchange"),
+            "underlying_root": meta.get("underlying_root"), "expiry": meta.get("expiry"),
+            "segment": _dhan_segment_for_exchange(meta.get("exchange")),
+            "realized_pnl": result.realized_pnl, "event_count": len(bucket["events"]),
+            "open_qty": result.open_qty, "gaps": result.gaps,
+        })
+
+    return {"as_of": resolved_as_of, "by_account": by_account, "groups": group_results, "gaps": all_gaps}
+
+
+def build_pnl_derived_sync_row(masked_account: str, group: dict, *, broker: str = "dhan") -> dict:
+    """Builds one `broker_pnl_history` row payload for one derived-FIFO
+    contract group — see `build_pnl_summary_sync_row()`'s own precedent
+    for why this is a SEPARATE function from `build_sync_row()`, not a
+    third branch inside it (a derived-pnl row shares almost none of the
+    tradebook/pnl row's shape: no real `trade_id`/`order_id`/buy-sell-
+    qty-value, and its `dedup_key` is the contract's OWN group identity,
+    never a symbol/expiry/pull-range composite — see `build_dedup_key()`'s
+    own `'pnl_derived'` branch)."""
+    return {
+        "broker": broker,
+        "account": masked_account,
+        "segment": group.get("segment") or "equity",
+        "report_type": "pnl_derived",
+        "dedup_key": build_dedup_key("pnl_derived", row={"group_key": group["group_key"]}),
+        "symbol": group.get("display_symbol"),
+        "exchange": group.get("exchange"),
+        "instrument_type": group.get("instrument_type"),
+        "symbol_root": group.get("underlying_root"),
+        "expiry": group.get("expiry"),
+        "trade_date": None,
+        "trade_id": None,
+        "order_id": None,
+        "pull_range_start": None,
+        "pull_range_end": None,
+        "buy_qty": None, "sell_qty": None,
+        "buy_value": None, "sell_value": None,
+        "realized_pnl": group.get("realized_pnl"),
+        "raw_row": {
+            "method": "fifo_derived_v1",
+            "group_key": group.get("group_key"),
+            "event_count": group.get("event_count"),
+            "open_qty": group.get("open_qty"),
+            "gaps": group.get("gaps") or [],
+        },
+        "updated_at": datetime.now(timezone.utc),
+    }
+
+
+async def write_dhan_derived_pnl_rows(session, masked_account: str, groups: "list[dict]") -> int:
+    """REPLACES (delete-then-insert, one transaction) every existing
+    `report_type='pnl_derived'` row for this (account, broker='dhan'),
+    then inserts the freshly recomputed set — same delete-then-insert
+    precedent `ingest_ledger_rows()` already uses for `report_type=
+    'ledger'`, and for the same reason: a full recompute from the WHOLE
+    tradebook history makes a per-run `dedup_key` unstable (a later,
+    corrected/late-posted trade can change an earlier contract's
+    already-settled realized figure), so a per-row upsert-by-dedup_key
+    (the `tradebook`/`pnl` convention) would accumulate stale rows
+    rather than replacing them.
+
+    `groups` is `derive_dhan_realized_pnl_from_tradebook()`'s own
+    `groups` list, filtered here to just this ONE account's entries —
+    callers writing several accounts call this once per account.
+
+    Writes `report_type='pnl_derived'` ONLY — see this section's own
+    module docstring (gap #3) for why that is deliberate and why this
+    function never touches `report_type='pnl'`."""
+    from sqlalchemy import delete as sa_delete
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from backend.api.models import BrokerPnlHistory
+
+    T = BrokerPnlHistory
+    await session.execute(sa_delete(T).where(
+        T.account == masked_account, T.report_type == "pnl_derived", T.broker == "dhan",
+    ))
+    own_groups = [g for g in groups if g["account"] == masked_account]
+    if own_groups:
+        payloads = [build_pnl_derived_sync_row(masked_account, g) for g in own_groups]
+        await session.execute(pg_insert(T).values(payloads))
+    await session.commit()
+    return len(own_groups)
