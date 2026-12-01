@@ -983,6 +983,92 @@ def _update_portfolio_theo_total_history(alert_state: dict, now, position_rows,
         del bucket[:len(bucket) - _PNL_HISTORY_CAP]
 
 
+# ── Live-read publish of leaf 3 (`theoretical_daily_loss`) for the HTTP
+#    layer — NavStrip's "Adjusted Market Change" node (2026-11-28/29) ──────
+#
+# `_portfolio_theoretical_loss_daily(ctx)` (grammar.py) needs `ctx.position_
+# rows`/`ctx.spot_prices`/`ctx.alert_state`/`ctx.now` — all four live only
+# inside the background performance task's own long-lived `alert_state`
+# closure (background.py:_task_performance), which a route handler can
+# never reach directly. Rather than rebuild those four inputs from scratch
+# at request time (which would duplicate `_perf_run_agent_engine`'s own
+# position/spot-price assembly in `background.py`, a file out of scope for
+# this change) or re-run/re-freeze the baseline from a route (explicitly
+# forbidden — see `_update_underlying_theo_baseline`'s own docstring on why
+# the baseline is captured exactly once per session), this publishes the
+# value `run_cycle` already computes it from, once per LIVE tick, into a
+# small in-process cache a route can read synchronously. No new math — this
+# is a cache of `_portfolio_theoretical_loss_daily`'s own existing output.
+_LIVE_THEO_DAILY_LOSS_CACHE: dict = {"value": None, "computed_at": None}
+
+
+def _publish_live_theo_daily_loss(
+    *, alert_state: dict, now, position_rows, spot_prices: dict,
+    sum_positions=None, sim_mode: bool = False, replay_mode: bool = False,
+) -> None:
+    """Refresh `_LIVE_THEO_DAILY_LOSS_CACHE` from THIS tick's own inputs.
+
+    Never runs for a sim/replay tick — `sim_mode`/`replay_mode` must be
+    derived by the caller the SAME way `_cycle_process_agent` already does
+    at its own `sim_mode`/`replay_mode` lines (never re-derived
+    independently here), or `_sim_alert_state`'s fabricated baseline could
+    leak onto the live NavStrip. Also skips — leaving the last good cached
+    value in place — on a closed-market tick with no `position_rows` at
+    all (full outage/never-fetched) or a partial-outage-flagged `sum_
+    positions`, same outage guards `_update_portfolio_theo_total_history`
+    uses immediately above this one at the same call site: a degraded
+    tick must never overwrite a good cached value with an understated one.
+
+    A genuine `None` from `_portfolio_theoretical_loss_daily` (the book
+    holds no F&O underlying right now) DOES publish — that is a real
+    answer, not a failure, and must not be confused with "no tick yet"."""
+    if sim_mode or replay_mode:
+        return
+    if not position_rows or _ae_sum_positions_partial_outage(sum_positions):
+        return
+    from types import SimpleNamespace
+    from backend.api.algo.grammar import _portfolio_theoretical_loss_daily
+    ctx_like = SimpleNamespace(
+        position_rows=position_rows, spot_prices=spot_prices or {},
+        alert_state=alert_state, now=now,
+    )
+    try:
+        value = _portfolio_theoretical_loss_daily(ctx_like)
+    except Exception:
+        return  # never let a reprice failure clobber the last good cache
+    _LIVE_THEO_DAILY_LOSS_CACHE["value"] = value
+    _LIVE_THEO_DAILY_LOSS_CACHE["computed_at"] = now
+
+
+def get_live_theoretical_daily_loss(now) -> "float | None":
+    """Read-only accessor for the HTTP layer (`routes/positions.py`) —
+    today's theoretical Day P&L move across the whole F&O book (frozen-vol
+    Black-Scholes/Black-76 reprice since this morning's per-session
+    baseline), as published by the last LIVE (non-sim, non-replay) tick.
+
+    Returns `None` — never a coerced 0.0, per this codebase's missing-vs-
+    zero convention — when:
+      - no live tick has published yet this process (cold start, or the
+        engine idle-gated on dev with no sim/replay driver running), or
+      - the cached tick's own session has rolled over — same 08:00 IST
+        session boundary `expiry_freeze.session_date_of` applies elsewhere
+        (Exp P&L, Day P&L baseline) — so a stale pre-rollover value is
+        never shown next to today's live Day P&L, or
+      - the last live tick's own `_portfolio_theoretical_loss_daily()`
+        genuinely found no F&O underlying held (an honest answer, not an
+        outage)."""
+    computed_at = _LIVE_THEO_DAILY_LOSS_CACHE.get("computed_at")
+    if computed_at is None:
+        return None
+    from backend.api.algo.expiry_freeze import session_date_of
+    try:
+        if session_date_of(computed_at) != session_date_of(now):
+            return None
+    except Exception:
+        return None
+    return _LIVE_THEO_DAILY_LOSS_CACHE.get("value")
+
+
 # ---------------------------------------------------------------------------
 # v2 condition-tree helpers
 # ---------------------------------------------------------------------------
@@ -7140,6 +7226,27 @@ async def run_cycle(context: dict, broadcast_fn=None,
             logger.warning(
                 f"[AGENT-ENGINE] portfolio theo-total history writer failed "
                 f"(non-fatal, skipping this tick's sample): {_theo_hist_exc}"
+            )
+
+        # NavStrip "Adjusted Market Change" live-read cache — same call
+        # site, same tick, same inputs already assembled above. `sim_mode`/
+        # `replay_mode` derived the SAME way `_cycle_process_agent` does at
+        # its own corresponding lines, never independently re-derived, so a
+        # sim/replay run can never leak a fabricated value onto the live
+        # NavStrip. Wrapped defensively for the same reason the call above
+        # is: this sits upstream of every agent's evaluation this tick.
+        try:
+            _sim_mode_tick = bool(_alert_state.get("sim_mode") or context.get("sim_mode"))
+            _replay_mode_tick = bool(_alert_state.get("replay_mode") or context.get("replay_mode"))
+            _publish_live_theo_daily_loss(
+                alert_state=_alert_state, now=now, position_rows=_position_rows,
+                spot_prices=context.get("spot_prices") or {}, sum_positions=_sum_positions,
+                sim_mode=_sim_mode_tick, replay_mode=_replay_mode_tick,
+            )
+        except Exception as _theo_daily_pub_exc:
+            logger.warning(
+                f"[AGENT-ENGINE] live theo-daily-loss publish failed "
+                f"(non-fatal, keeping last cached value): {_theo_daily_pub_exc}"
             )
 
     # Hoist _v2_cfg() outside the per-agent loop — it reads global Settings

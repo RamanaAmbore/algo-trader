@@ -308,6 +308,19 @@ class PositionsResponse(msgspec.Struct):
     # Symbol-level (across accounts) rollup — parallel to `summary`.
     # See PositionsSymbolSummaryRow docstring.
     symbol_summary: list[PositionsSymbolSummaryRow] = []
+    # Portfolio-wide THEORETICAL Day P&L move across the whole F&O book —
+    # a frozen-vol Black-Scholes/Black-76 reprice since this morning's
+    # per-session baseline (the SAME computation `loss-positions-total`'s
+    # leaf 3, `theoretical_daily_loss`, already uses — see `agent_engine.
+    # get_live_theoretical_daily_loss()` / `grammar._portfolio_theoretical_
+    # loss_daily()`). Distinct from `summary`'s raw/actual Day P&L: this is
+    # what today's P&L WOULD be if only spot/time had moved since the
+    # baseline, with implied vol held frozen. SIGNED like any P&L value —
+    # positive is a theoretical GAIN despite the "loss" name upstream.
+    # `None` (never 0.0, missing-vs-zero convention) whenever no live tick
+    # has published a value yet, the published tick belongs to a prior
+    # trading session, or the book holds no F&O underlying at all.
+    theoretical_daily_loss: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------

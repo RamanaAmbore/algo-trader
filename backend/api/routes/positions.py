@@ -38,6 +38,29 @@ from backend.shared.helpers.ramboq_logger import get_logger
 logger = get_logger(__name__)
 
 
+def _live_theoretical_daily_loss(now) -> "float | None":
+    """Read-only wrapper around `agent_engine.get_live_theoretical_daily_
+    loss()` — the portfolio-wide THEORETICAL Day P&L move (frozen-vol
+    Black-Scholes/Black-76 reprice since this morning's baseline) the
+    `loss-positions-total` guard's own leaf 3 already computes every live
+    tick. Reuses that existing computation verbatim; makes NO broker call
+    and NO new Black-Scholes/Black-76 math of its own — a synchronous
+    in-process cache read, safe on both the live and closed-hours (DB
+    snapshot) response paths, matching the `closed_hours_or_broker()`
+    invariant that no data route may call the live broker while every
+    segment is closed.
+
+    `None` on any import/attribute failure — this field is additive, and
+    must never 500 (or blank) the whole positions response over a problem
+    with this one optional field."""
+    try:
+        from backend.api.algo.agent_engine import get_live_theoretical_daily_loss
+        return get_live_theoretical_daily_loss(now)
+    except Exception as exc:
+        logger.warning(f"[POSITIONS] theoretical_daily_loss read failed: {exc}")
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Lot-waterfall auto-pairing
 # ---------------------------------------------------------------------------
@@ -819,6 +842,7 @@ async def _positions_snapshot() -> Optional[PositionsResponse]:
         refreshed_at=timestamp_display(),
         as_of=snap_captured_at,
         symbol_summary=symbol_summary,
+        theoretical_daily_loss=_live_theoretical_daily_loss(_now_ist),
     )
 
 _ROW_COLS = [
@@ -1600,9 +1624,11 @@ async def _fetch(force_refresh: bool = False) -> PositionsResponse:
     # e.g. one account failed with no LKG to substitute while a sibling
     # succeeded with a genuinely empty book.
     if raw.empty:
+        from backend.shared.helpers.date_time_utils import timestamp_indian as _ts_indian_empty
         return PositionsResponse(
             rows=[], summary=[], refreshed_at=timestamp_display(),
             stale_accounts=sorted(_stale_flagged_accounts),
+            theoretical_daily_loss=_live_theoretical_daily_loss(_ts_indian_empty()),
         )
 
     # Filter out contracts past their own expiry freeze window (2026-09-29
@@ -1619,6 +1645,7 @@ async def _fetch(force_refresh: bool = False) -> PositionsResponse:
         return PositionsResponse(
             rows=[], summary=[], refreshed_at=timestamp_display(),
             stale_accounts=sorted(_stale_flagged_accounts),
+            theoretical_daily_loss=_live_theoretical_daily_loss(_ts_indian_live()),
         )
 
     # Backfill missing market data (close_price + last_price) for
@@ -1731,6 +1758,7 @@ async def _fetch(force_refresh: bool = False) -> PositionsResponse:
         refreshed_at=timestamp_display(),
         stale_accounts=stale_accts,
         symbol_summary=symbol_summary,
+        theoretical_daily_loss=_live_theoretical_daily_loss(_ts_indian_live()),
     )
 
 
