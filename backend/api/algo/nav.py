@@ -179,8 +179,17 @@ logger = logging.getLogger(__name__)
 def _funds_from_df(df) -> tuple[float, list[str]]:
     """Vectorized extraction of (cash_total, accounts) from a margins DataFrame.
 
-    NAV cash term (v4): SOD cash (avail opening_balance) + long-option
-    premium paid (util option_premium). See module docstring for why.
+    NAV cash term (v4): SOD cash (avail opening_balance) + `util
+    option_premium`. Despite its name, that field is NOT long-only —
+    confirmed live 2026-11-30 it goes NEGATIVE on a net-short-options
+    book (e.g. -15.1L / -12.5L on two accounts holding mostly short
+    NFO/MCX options), so it behaves as a NET premium figure (long
+    debits positive, short credits negative), not a pure "cash spent
+    on long options" debit as this docstring previously described.
+    Mirrors the corrected comment on `routes/funds.py`'s `_COL_MAP`
+    (same empirical finding, one data point, not confirmed against
+    Zerodha's own field-level docs). See module docstring for why the
+    term is used at all.
 
     Returns (cash_sum, list_of_account_strings).
     """
