@@ -240,7 +240,11 @@ test('sub-line + Realized/Unrealized share one row when the panel is wide, stack
     && cumBoxWide.y < subBoxWide.y + subBoxWide.height;
   expect(_onSameRow).toBe(true);
   const rowTextWide = (await subWide.textContent()) + (await cumWide.textContent());
-  expect(rowTextWide).toContain('today');
+  // 2026-12-01 (operator follow-up) — the bare trailing "today" word was
+  // reworded to a leading "Day P&L:" label, making explicit that this
+  // figure already combines positions + holdings Day P&L (confirmed
+  // correct, deliberate behavior, not something this rename changes).
+  expect(rowTextWide).toContain('Day P&L:');
   expect(rowTextWide).toContain('Realized:');
   expect(rowTextWide).toContain('37.27L');
   expect(rowTextWide).toContain('Unrealized:');

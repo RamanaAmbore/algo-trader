@@ -283,7 +283,19 @@
   let _perfRefreshing = $state(false);
   async function _refreshPerf() {
     _perfRefreshing = true;
-    try { await loadAll({ fresh: true }); } finally { _perfRefreshing = false; }
+    try {
+      // 2026-12-01 (operator: "only historical with the last refresh") —
+      // an explicit manual refresh must also re-snapshot Realized/Unrealized
+      // together, not just `rawPositions`/`rawHoldings`, or "last refresh"
+      // would silently mean "page load" instead of what the operator just
+      // clicked. SEQUENCED, not parallel: `_loadRealizedSinceInception`
+      // ends by snapshotting Unrealized from `rawPositions`/`rawHoldings`
+      // (see its own comment) -- it must run AFTER `loadAll` has finished
+      // writing those, never racing it, or Unrealized could snapshot the
+      // stale pre-refresh values instead of what this refresh just fetched.
+      await loadAll({ fresh: true });
+      await _loadRealizedSinceInception();
+    } finally { _perfRefreshing = false; }
   }
 
   /**
@@ -1583,6 +1595,12 @@
     }
 
     await loadAll();
+    // Sequenced, not a racing independent effect (2026-12-01 fix) — must
+    // run AFTER `rawPositions`/`rawHoldings` are populated by the line
+    // above, or the Unrealized snapshot it takes (see
+    // `_snapshotUnrealizedTotal`'s own comment) would freeze at 0/empty
+    // instead of the real just-loaded data.
+    _loadRealizedSinceInception();
 
     unsub = createPerformanceSocket((msg) => {
       lastRefresh = msg.refreshed_at ?? lastRefresh;
@@ -1823,6 +1841,27 @@
   // missing-vs-zero convention this codebase uses everywhere else).
   let _realizedSinceInception = $state(/** @type {number|null} */ (null));
 
+  // 2026-12-01 (operator: "realized can include today's closed positions
+  // too") — `grand_net_total` above is synced from the broker P&L ledger
+  // once daily (05:30 IST); a position closed earlier TODAY has not
+  // synced yet, so its own `realised` leg is currently invisible in BOTH
+  // figures: not here (hasn't synced), and deliberately excluded from
+  // Unrealized by `positionUnrealizedOnly()` (see that function's own
+  // docstring on avoiding eventual double-counting once a trade DOES
+  // sync). Bridges that gap: sum today's already-closed (qty === 0)
+  // positions' own realised P&L straight from the live book, add it on
+  // top of the historical total. Operator-accepted tradeoff, explicitly
+  // confirmed: this can briefly double-count against tomorrow's sync for
+  // the same trade (one day's overlap window, not avoided on purpose —
+  // simplicity over a perfect non-overlap guarantee).
+  //
+  // Snapshotted (NOT a live `$derived`) in `_snapshotUnrealizedTotal`
+  // below, same moment and same reason as Unrealized itself — Realized
+  // and Unrealized must refresh together, at the same cadence, or one
+  // ticking live next to the other frozen would just move the
+  // inconsistency this whole fix is about rather than remove it.
+  let _realizedTotal = $state(/** @type {number|null} */ (null));
+
   async function _loadRealizedSinceInception() {
     try {
       const resp = await fetchHistoryPnlByAccountMonth({});
@@ -1832,14 +1871,16 @@
       // Keep the last good value — a transient failure must not blank
       // an already-shown figure (Staleness indicator freeze rule).
     }
+    // Snapshot Unrealized at this SAME moment — see `_snapshotUnrealizedTotal`'s
+    // own comment for why this must not be a continuously-live `$derived`.
+    // Runs regardless of whether the fetch above succeeded or failed, so a
+    // transient historical-fetch error never also stalls Unrealized's own
+    // refresh.
+    _snapshotUnrealizedTotal();
   }
 
-  $effect(() => {
-    _loadRealizedSinceInception();
-  });
-
-  // Unrealized side of the same split — today's mark-to-market on
-  // everything still open, firm-wide (deliberately NOT filtered by
+  // Unrealized side of the same split — mark-to-market on everything
+  // still open, firm-wide (deliberately NOT filtered by
   // `selectedAccounts`, same reasoning as `_realizedSinceInception`
   // above). Holdings carry no separate realised/unrealised fields at
   // all (a CNC holding's whole `pnl` is unrealised by definition until
@@ -1848,10 +1889,34 @@
   // CLAUDE.md), so every holdings row's full `pnl` counts. Positions
   // use the shared `positionUnrealizedOnly()` (nav.js) — see its own
   // docstring for why `unrealised` alone, never `pnl`.
-  const _unrealizedTotal = $derived(
-    rawPositions.reduce((s, r) => s + positionUnrealizedOnly(r), 0)
-    + rawHoldings.reduce((s, r) => s + (Number(r.pnl) || 0), 0)
-  );
+  //
+  // 2026-12-01 (operator: "make sure realized and unrealized only
+  // historical with the last refresh") — this used to be a plain
+  // `$derived`, continuously recomputing from live `rawPositions`/
+  // `rawHoldings` on every fill/poll/websocket update `loadAll()`
+  // triggers, while `_realizedSinceInception` beside it only updates
+  // once per `_loadRealizedSinceInception()` call. That mismatch meant
+  // Unrealized silently ticked live next to a genuinely historical
+  // Realized figure. Now a frozen `$state` snapshot, recomputed in the
+  // SAME function/moment as `_realizedSinceInception` (below), so both
+  // halves of the Realized/Unrealized split update together, at the
+  // same "last refresh" cadence, and neither ticks live in between.
+  let _unrealizedTotal = $state(0);
+
+  function _snapshotUnrealizedTotal() {
+    _unrealizedTotal =
+      rawPositions.reduce((s, r) => s + positionUnrealizedOnly(r), 0)
+      + rawHoldings.reduce((s, r) => s + (Number(r.pnl) || 0), 0);
+    // Today's already-closed (qty === 0) positions' own realised P&L —
+    // see `_realizedTotal`'s own comment above for why this bridges the
+    // historical-sync lag. Folded into the SAME snapshot as Unrealized,
+    // not a separate live `$derived`, so both halves of the split stay
+    // on one cadence.
+    const _todaysClosedRealized = rawPositions
+      .filter((r) => Number(r.quantity ?? 0) === 0)
+      .reduce((s, r) => s + (Number(r.realised) || Number(r.pnl) || 0), 0);
+    _realizedTotal = _realizedSinceInception == null ? null : _realizedSinceInception + _todaysClosedRealized;
+  }
 
   async function _loadHistoricalPnl() {
     const gen = ++_histReqGen;
@@ -2142,7 +2207,7 @@
        the visitor is authenticated as partner, designated, or admin. Hidden
        silently for anonymous / demo sessions (fetchMyNav → 401 → swallowed).
        Not rendered on the algo dashboard (compactHeader=true). -->
-  <NavCard realizedSinceInception={_realizedSinceInception} unrealizedTotal={_unrealizedTotal} />
+  <NavCard realizedSinceInception={_realizedTotal} unrealizedTotal={_unrealizedTotal} />
 {/if}
 
 {#if !compactHeader}
@@ -2553,8 +2618,8 @@
      float relative to the surrounding text the way an inline '·'
      literal does (the unicode middle-dot's metrics put it noticeably
      above the cap-line of the headline font). margin gives the dot
-     consistent breathing room on both sides. Hidden on mobile where
-     the meta clauses each break to their own line. */
+     consistent breathing room on both sides. Kept visible on mobile
+     too (2026-12-01) — see the mobile rule below for why. */
   .perf-strategy-sep {
     display: inline-block;
     color: var(--card-strategy-sep, #c8a84b);
@@ -2565,8 +2630,32 @@
     top: -0.05em;
   }
   @media (max-width: 600px) {
-    .perf-strategy-meta { display: block; margin-top: 0.15rem; font-size: var(--fs-md); }
-    .perf-strategy-sep  { display: none; }
+    /* Mobile layout history, three operator rounds on the same real
+       screenshot (a meta clause wrapping mid-sentence: "...spreads,
+       and" / "more" on its own line):
+       1. "no split on mobile" — tried nowrap + horizontal scroll.
+       2. "no scroll bar" — ruled that out; the sentence must actually
+          FIT, not just stop wrapping into an overflowing scrollable line.
+       3. "remove the blank space after 'more', let the text use that
+          space... dot with spaces between them" — the PRIOR fix here
+          forced each clause (`display: block`) onto its OWN line and
+          hid the separator, so a short clause like "...and more"
+          left the rest of its line genuinely blank instead of letting
+          the next clause continue into that space. Fixed by going back
+          to plain inline flow (no forced per-clause block, separator
+          visible) at a small enough font that the natural word-wrap
+          reflows to fill blank space instead of breaking at an
+          artificial clause boundary — "more" and "positions update..."
+          now sit on the same line whenever there's room, exactly the
+          space the operator wanted reclaimed.
+       Font size: verified empirically (not guessed), via real Playwright
+       `scrollWidth` measurements of this exact sentence at several
+       sizes, that `--fs-2xs` (8px — the smallest existing token in this
+       app's scale, smaller than `--fs-xs`) is the largest size at which
+       the single longest clause's own natural width fits within the
+       card's available content width at realistic mobile widths
+       (375px+). See `perf_strategy_meta_no_wrap_mobile.spec.js`. */
+    .perf-strategy-meta { font-size: var(--fs-2xs); }
   }
 
   .hidden { display: none; }

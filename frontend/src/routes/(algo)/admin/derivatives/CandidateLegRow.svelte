@@ -975,10 +975,28 @@
   /* ── Closed positions ──────────────────────────────────────────────── */
   /* Closed positions (qty=0) — sorted to end of list, kept
      visible for context. Dim them so live rows pop, and disable
-     the click-to-close affordance (no exposure to close). */
+     the click-to-close affordance (no exposure to close).
+     2026-12-01 fix (operator: "even for closed positions, I should be
+     able to deselect them to understand the impact on payoff... the
+     selection checkbox [looks] disabled for closed positions") — the
+     checkbox was never actually `disabled` (no such attribute exists on
+     it), but `opacity` on a parent composites with every descendant, so
+     a child's own `opacity: 1` can never undo it. Dimming the WHOLE row
+     made its checkbox look exactly like this codebase's own "disabled
+     affordance" convention (reduced opacity + default cursor, see
+     +page.svelte's `.cand-hdr-disabled`) even while fully checked and
+     functional — unlike an unchecked OPEN leg, a closed leg never got to look
+     "undimmed" in the first place. The dim now targets every direct-
+     child cell EXCEPT the checkbox column, so the checkbox always reads
+     as a live, toggleable control — unchecking a closed leg already
+     drops its realised P&L from the payoff-curve offset
+     (`_expiryPnlOffset`) and every TOTAL-row aggregate gated on
+     `_isLegEnabled` (+page.svelte), this fix only corrects the visual. */
   .cand-row.cand-closed {
-    opacity: 0.45;
     cursor: default;
+  }
+  .cand-row.cand-closed > :not(.cand-pin-cb) {
+    opacity: 0.45;
   }
   /* 2026-11-29 audit finding #5 — this state's own real background
      (`transparent`, same as the unhovered default) must still set

@@ -204,7 +204,14 @@
           <span class="nav-currency">₹</span>{aggCompact(shareNav)}
         </div>
         <div class="nav-sub {pnlClass(shareDayPnl)} tabular-nums {flash.classOf('shareDayPnl')}">
-          {signLabel(shareDayPnl)}₹{aggCompact(Math.abs(shareDayPnl))} today
+          <!-- 2026-12-01 (operator) — "today" (a bare trailing word) gave
+               no hint this figure already COMBINES positions + holdings
+               Day P&L (`combineFirmDayPnlLegs`/backend `firm_day_pnl`,
+               both sum both legs) -- confirmed deliberately correct,
+               not a bug, in the same exchange that produced this label.
+               "Day P&L" (short, leading) states the real scope clearly,
+               distinct from the historical Realized/Unrealized row below. -->
+          Day P&L: {signLabel(shareDayPnl)}₹{aggCompact(Math.abs(shareDayPnl))}
           ({signLabel(shareDayPct)}{pctFmt(Math.abs(shareDayPct))}%)
         </div>
         <div class="nav-meta tabular-nums">
@@ -249,10 +256,15 @@
              adjacent flex children. -->
         <div class="nav-subcum-row">
           <div class="nav-sub {pnlClass(firmDayPnl)} tabular-nums {flash.classOf('firmDayPnl')}">
+            <!-- 2026-12-01 (operator) — see YOUR SHARE panel's identical
+                 comment above: "Day P&L" (leading, short) replaces the
+                 bare trailing "today", making explicit that this figure
+                 already combines positions + holdings Day P&L -- correct,
+                 confirmed behavior, not something this rename changes. -->
             {#if firmDayPnl == null}
-              — today
+              Day P&L: —
             {:else}
-              {signLabel(firmDayPnl)}₹{aggCompact(Math.abs(firmDayPnl))} today
+              Day P&L: {signLabel(firmDayPnl)}₹{aggCompact(Math.abs(firmDayPnl))}
               ({signLabel(firmDayPct)}{pctFmt(Math.abs(firmDayPct ?? 0))}%)
             {/if}
           </div>
