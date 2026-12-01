@@ -1314,9 +1314,14 @@
   /* 2026-11-30 — status-select's own labels (Active/Inactive/All) never
      need the kind-select's wider floor (tuned for "Action agent (NN)");
      all styling below this still targets `.aw-kind-select` and applies
-     here too, since this span carries both classes. */
+     here too, since this span carries both classes.
+     Widened 3.6rem -> 4.6rem same day (operator: "mobile active,
+     inactive filter width wise small") — 3.6rem truncated "Inactive"
+     too aggressively on mobile; the header row's own `.ch-left`
+     scroll-x already absorbs any overflow this causes, so widening
+     here costs nothing on narrow viewports. */
   .aw-status-select {
-    min-width: 3.6rem;
+    min-width: 4.6rem;
   }
   .aw-kind-select :global(.rbq-select-trigger) {
     /* `height` (not `min-height`) — hard-caps the trigger at the same

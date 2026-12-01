@@ -400,7 +400,10 @@ frontend does not recompute NAV.
 
 **Known limitations (as of 2026-11-30)**:
 - Realised P&L is gross of brokerage and charges, not net.
-- Kite history is covered only from 2026-04-01 onward. Earlier trading is not in `nav`.
+- 2026-04-01 is the intentional baseline for all realized-P&L tracking (operator instruction,
+  reaffirmed 2026-11-30 — matches `_BACKFILL_START` in `scripts/kite_console_pnl_sync.py` and
+  `_DEFAULT_BACKFILL_START` in `scripts/dhan_pnl_sync.py`). Trading before that date is not, and
+  is not intended to be, reconstructed into `nav` — this is a deliberate baseline, not an open gap.
 - Real deposits and withdrawals do not move NAV. `cash_flows_net` is hard-wired to 0.0 until a
   ledger source exists.
 

@@ -41,6 +41,29 @@ _SNAP = {
     },
 }
 
+# 2026-11-30 — `compute_firm_nav()["by_account"]` always carries
+# `nav_formula`/`cumulative_realized_pnl` per account (per
+# `_nav_account_row()` in backend/api/algo/nav.py); this fixture mirrors
+# one "v5" (covered, Kite-shaped) account and one "v4_fallback"
+# (uncovered, Dhan/Groww-shaped) account so the route's pass-through and
+# its TOTAL-row "mixed" logic are both exercised.
+_SNAP_WITH_FORMULA = {
+    "nav": 26750.0,
+    "errors": [],
+    "by_account": {
+        "ZG0790": {
+            "cash": 10500.0, "pos_m2m": 750.0, "holdings_mtm": 15000.0,
+            "cumulative_realized_pnl": 500.0, "nav": 16250.0,
+            "nav_formula": "v5",
+        },
+        "DH6847": {
+            "cash": 500.0, "pos_m2m": 0.0, "holdings_mtm": 0.0,
+            "cumulative_realized_pnl": 0.0, "nav": 500.0,
+            "nav_formula": "v4_fallback",
+        },
+    },
+}
+
 
 @pytest.mark.asyncio
 async def test_anonymous_request_gets_masked_account_codes():
@@ -163,3 +186,80 @@ async def test_errors_stay_raw_for_admin():
         resp = await NavController.nav_by_account.fn(self=None, request=req)
 
     assert resp.errors == ["margins: DH6847 fetch failed, no last-known-good available"]
+
+
+class TestNavFormulaPassThrough:
+    """2026-11-30 — `nav_formula`/`cumulative_realized_pnl` were computed
+    by `_nav_account_row()` but silently dropped by this route's
+    per-row builder and its TOTAL builder (the response struct had no
+    field for either). Regression coverage for that fix."""
+
+    @pytest.mark.asyncio
+    async def test_per_row_nav_formula_and_realized_pnl_pass_through(self):
+        req = _fake_request(
+            token_payload={"role": "admin"}, auth_header="Bearer faketoken",
+        )
+        with patch(
+            "backend.api.algo.nav.compute_firm_nav",
+            new=AsyncMock(return_value=_SNAP_WITH_FORMULA),
+        ), patch(
+            "backend.api.routes.auth.verify_token", return_value={"role": "admin"},
+        ):
+            resp = await NavController.nav_by_account.fn(self=None, request=req)
+
+        by_acct = {r.account: r for r in resp.rows}
+        assert by_acct["ZG0790"].nav_formula == "v5"
+        assert by_acct["ZG0790"].cumulative_realized_pnl == pytest.approx(500.0)
+        assert by_acct["DH6847"].nav_formula == "v4_fallback"
+        assert by_acct["DH6847"].cumulative_realized_pnl == pytest.approx(0.0)
+
+    @pytest.mark.asyncio
+    async def test_total_row_formula_is_mixed_when_rows_disagree(self):
+        req = _fake_request(
+            token_payload={"role": "admin"}, auth_header="Bearer faketoken",
+        )
+        with patch(
+            "backend.api.algo.nav.compute_firm_nav",
+            new=AsyncMock(return_value=_SNAP_WITH_FORMULA),
+        ), patch(
+            "backend.api.routes.auth.verify_token", return_value={"role": "admin"},
+        ):
+            resp = await NavController.nav_by_account.fn(self=None, request=req)
+
+        assert resp.total.nav_formula == "mixed"
+        assert resp.total.cumulative_realized_pnl == pytest.approx(500.0)
+
+    @pytest.mark.asyncio
+    async def test_total_row_formula_is_the_single_value_when_rows_agree(self):
+        req = _fake_request(token_payload={"role": "demo"})
+        snap = {
+            "nav": 16250.0,
+            "errors": [],
+            "by_account": {
+                "ZG0790": {
+                    "cash": 10500.0, "pos_m2m": 750.0, "holdings_mtm": 15000.0,
+                    "cumulative_realized_pnl": 500.0, "nav": 16250.0,
+                    "nav_formula": "v5",
+                },
+            },
+        }
+        with patch(
+            "backend.api.algo.nav.compute_firm_nav", new=AsyncMock(return_value=snap),
+        ):
+            resp = await NavController.nav_by_account.fn(self=None, request=req)
+
+        assert resp.total.nav_formula == "v5"
+
+    @pytest.mark.asyncio
+    async def test_missing_nav_formula_defaults_to_empty_string_not_crash(self):
+        """Backward-compatible default — a `by_account` entry built by
+        an older/mocked `compute_firm_nav()` with no `nav_formula` key
+        at all must not raise a KeyError."""
+        req = _fake_request(token_payload={"role": "demo"})
+        with patch(
+            "backend.api.algo.nav.compute_firm_nav", new=AsyncMock(return_value=_SNAP),
+        ):
+            resp = await NavController.nav_by_account.fn(self=None, request=req)
+
+        assert all(r.nav_formula == "" for r in resp.rows)
+        assert resp.total.nav_formula == ""

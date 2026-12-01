@@ -368,21 +368,47 @@
     padding: 0.2rem 0.4rem;
     background: transparent;
     border: 0;
+    /* Reserve the hover/active left-edge marker's width up front (2px,
+       transparent at rest) so toggling it never shifts layout — same
+       convention as Select.svelte's `.rbq-select-option`. box-sizing
+       keeps the 100%-width row from growing past its container once
+       the border is non-zero. */
+    border-left: 2px solid transparent;
+    box-sizing: border-box;
     color: var(--algo-slate);
     font-size: var(--fs-md);
     font-family: var(--font-numeric);
     cursor: pointer;
     text-align: left;
     width: 100%;
+    transition: background 0.06s, color 0.06s, border-color 0.06s;
   }
+  /* Dropdown-consistency fix (2026-11-30) — byte-matched to
+     Select.svelte's `.rbq-select-option:hover` (amber tint 0.15 alpha
+     + amber left-edge marker), replacing the slightly-dimmer 0.12 this
+     search combobox used before. Text colour on hover is left at the
+     stronger amber too, matching the reference exactly. */
   .ssi-row:hover {
-    background: rgba(251, 191, 36, 0.12);
+    background: rgba(251, 191, 36, 0.15);
     color: var(--c-action);
+    border-left-color: var(--c-action);
   }
+  /* "Currently selected pin" marker — this combobox has a real
+     persistent-selection concept (the last-picked pin stays active
+     until a new pick), so it earns the same ✓ treatment
+     Select.svelte's `.rbq-select-option-selected::before` uses for its
+     persistent selection, on top of the softer always-on background
+     this row already had. Ordinary search-result rows never carry
+     this class — they have no persistent "selected" state, only the
+     transient hover above. */
   .ssi-row-active {
     background: rgba(251, 191, 36, 0.12);
-    border-left: 2px solid rgba(251, 191, 36, 0.65);
-    padding-left: calc(0.4rem - 2px);
+    border-left-color: rgba(251, 191, 36, 0.65);
+  }
+  .ssi-row-active::before {
+    content: '✓';
+    color: var(--c-long);
+    margin-right: 0.3rem;
   }
 
   .ssi-row-sym {

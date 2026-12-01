@@ -1205,10 +1205,21 @@
   .pnl-tbl td {
     padding: 0.22rem 0.45rem;
     color: var(--algo-slate);
-    border-bottom: 1px solid rgba(255,255,255,0.04);
+    border-bottom: 1px solid var(--sep-color);
     white-space: nowrap;
   }
-  .pnl-tbl tr:hover td { background: rgba(255,255,255,0.03); }
+  /* Row striping (2026-11-30 consistency fix) — every sibling data table
+     in the app (.algo-table, .pnl-table in PnlPanel.svelte) alternates
+     row background on the canonical --row-tint-odd-bg token; .pnl-tbl
+     (this file's 5 breakdown tables, mounted on /dashboard's P&L
+     Analysis tab) had none. Matches .algo-table's own
+     `tbody tr:nth-child(odd) td` selector shape. */
+  .pnl-tbl tbody tr:nth-child(odd) td { background: var(--row-tint-odd-bg); }
+  /* `tbody` kept in the hover selector too, matching the stripe rule's
+     specificity (0,2,3 vs 0,2,3) — without it this rule drops to (0,2,2)
+     and the stripe rule above wins on an odd row regardless of source
+     order, silently killing hover feedback on every other row. */
+  .pnl-tbl tbody tr:hover td { background: rgba(255,255,255,0.03); }
   .pnl-tbl .num  { text-align: right; font-variant-numeric: tabular-nums; }
   .pnl-tbl .mono { font-family: var(--font-numeric); }
   .pnl-tbl .sym  { font-weight: 600; letter-spacing: 0.02em; }

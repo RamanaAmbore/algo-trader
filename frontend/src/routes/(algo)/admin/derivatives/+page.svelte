@@ -7255,6 +7255,25 @@
   .opt-und-row :global(.rbq-select-option-label[data-hint='popular']) {
     opacity: 0.72;
   }
+  /* Dropdown-consistency fix (2026-11-30) — the tier-colour rules above
+     set `color` directly on the label SPAN, which always beats the
+     inherited `color: var(--c-action)` that Select.svelte's own
+     `.rbq-select-option:hover` / `.rbq-select-option-hl` rules put on
+     the parent `<li>` (a direct rule on an element always wins over an
+     inherited one, regardless of selector specificity). Net effect:
+     hovering/keyboard-highlighting a cyan "options"-tier row never
+     turned its text amber like every other dropdown in the app, even
+     though the amber background + left-edge marker (set on the `<li>`
+     itself, untouched by the span override) worked fine. Restore the
+     universal hover/highlight text colour here, in BOTH transient
+     states, without touching the PERSISTENT selected-state colour —
+     the tier colour staying visible on the selected (non-hovered) row
+     is the deliberate "label colour alone communicates the tier"
+     design from the comment above and is kept as-is. */
+  .opt-und-row :global(.rbq-select-option:hover .rbq-select-option-label[data-hint]),
+  .opt-und-row :global(.rbq-select-option-hl .rbq-select-option-label[data-hint]) {
+    color: inherit;
+  }
   /* Hint shown below the underlying picker when book is empty.
      Taken OUT of normal flow (2026-09-29 fix): `.opt-picker` aligns
      its `.opt-field` columns by `align-items: flex-end`, so when this

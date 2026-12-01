@@ -73,14 +73,52 @@ class NavComputeResponse(msgspec.Struct):
 
 
 class NavByAccountRow(msgspec.Struct):
-    """One account's live v4 NAV breakdown — SSOT row shape shared by
-    PerformancePage's NAV grid, NavCard's FIRM NAV panel, and the
-    dashboard NAV chip (all ultimately sum/read these same rows)."""
+    """One account's live per-account NAV breakdown — SSOT row shape
+    shared by PerformancePage's NAV grid, NavCard's FIRM NAV panel, and
+    the dashboard NAV chip (all ultimately sum/read these same rows).
+
+    2026-11-30 NAV v5 per-account correction (see
+    backend/api/algo/nav.py's module docstring for the full formula and
+    the GOLD26NOV125000PE defect it fixes): `nav` is driven by ONE of
+    two DIFFERENT formulas per account, selected by `nav_formula`:
+      - `"v5"` (real `broker_pnl_history` coverage — today: Kite):
+        `nav = pos_m2m + holdings_mtm + cumulative_realized_pnl`
+        (`cash_flows_net`, always 0.0 today, is the fourth v5 term —
+        omitted from this row shape since it never moves the number).
+        `cash` is PURELY INFORMATIONAL for this row — it does NOT feed
+        `nav`.
+      - `"v4_fallback"` (no coverage at all — today: every Dhan/Groww
+        account): the OLD v4 formula, verbatim —
+        `nav = cash + (unrealised[qty!=0] + realised, UNGATED) + holdings_mtm`.
+        Here `cash` genuinely IS a `nav` ingredient. NOTE: for this
+        branch, the UNGATED realised leg that actually feeds `nav` can
+        differ from this row's own `cumulative_realized_pnl` (which is
+        gated to qty==0 fully-exited legs only) whenever a position was
+        PARTIALLY closed — `cash + pos_m2m + cumulative_realized_pnl +
+        holdings_mtm` is therefore an exact reconciliation of `nav` only
+        in the common case (no partial exits this session), not a
+        universal identity. Flagged here, not fixed — see CLAUDE.md's
+        NAV v5 entry.
+    """
     account:      str
-    cash:         float   # cash_sod + option_premium
-    pos_m2m:      float   # Σ position.unrealised(qty!=0) + Σ position.realised
+    cash:         float   # cash_sod + option_premium — informational for a "v5"
+                           # row (does not feed nav); the real nav ingredient
+                           # for a "v4_fallback" row — see nav_formula below.
+    pos_m2m:      float   # Σ position.unrealised(qty!=0) ONLY — the `realised`
+                           # leg that used to live here moved to
+                           # cumulative_realized_pnl (v5 redesign, 2026-11-30).
     holdings_mtm: float   # Σ holdings.cur_val
-    nav:          float   # cash + pos_m2m + holdings_mtm
+    nav:          float   # THIS account's own formula — see nav_formula below.
+    # Additive (2026-11-30, NAV v5 per-account correction) — always
+    # populated for every real account row; informational-only in the
+    # sense that it never feeds `nav` a second time, but IS one of the
+    # three terms that feed `nav` for a "v5" row (see the formula above).
+    cumulative_realized_pnl: float = 0.0
+    # "v5" or "v4_fallback" — which formula produced THIS row's `nav`.
+    # See `_nav_account_row()` in backend/api/algo/nav.py. Empty string
+    # only for a row this route built with no matching `by_account`
+    # entry (should not occur in practice).
+    nav_formula:  str = ""
 
 
 class NavByAccountResponse(msgspec.Struct):
@@ -293,9 +331,12 @@ class NavController(Controller):
 
     @get("/by-account")
     async def nav_by_account(self, request: Request) -> NavByAccountResponse:
-        """Per-account LIVE NAV breakdown — the SAME v4 computation
+        """Per-account LIVE NAV breakdown — the SAME per-account computation
         `compute_firm_nav()` uses for the firm total
-        (`backend/api/algo/nav.py`), broken out per account. This is the
+        (`backend/api/algo/nav.py`), broken out per account. Each row
+        carries its own `nav_formula` ("v5" or "v4_fallback") since
+        2026-11-30 — NOT one formula firm-wide; see
+        `NavByAccountRow`'s own docstring. This is the
         SSOT for PerformancePage's NAV grid; it replaces the parallel
         client-side formula that used to live in
         `frontend/src/lib/data/nav.js` (`navRowForAccount`/`navByAccount`,
@@ -356,16 +397,36 @@ class NavController(Controller):
                 pos_m2m=float(v.get("pos_m2m", 0.0)),
                 holdings_mtm=float(v.get("holdings_mtm", 0.0)),
                 nav=float(v.get("nav", 0.0)),
+                # 2026-11-30 — previously dropped on the floor here even
+                # though `compute_firm_nav()` always populates both (see
+                # `_nav_account_row()`): a row's own `nav_formula` is the
+                # operator's ONLY way to tell which of the two different
+                # formulas produced that row's `nav`.
+                cumulative_realized_pnl=float(v.get("cumulative_realized_pnl", 0.0)),
+                nav_formula=str(v.get("nav_formula", "")),
             ))
 
         total: Optional[NavByAccountRow] = None
         if rows:
+            # TOTAL has no single formula of its own — it sums rows that
+            # may individually be "v5" or "v4_fallback". Surface the
+            # single formula verbatim when every row agrees (the common
+            # case today: a firm with only Kite accounts, or only
+            # Dhan/Groww accounts); otherwise "mixed" so the operator
+            # never reads a TOTAL row as if one formula drove the whole
+            # number.
+            _formulas = {r.nav_formula for r in rows if r.nav_formula}
+            _total_formula = _formulas.pop() if len(_formulas) == 1 else (
+                "mixed" if _formulas else ""
+            )
             total = NavByAccountRow(
                 account="TOTAL",
                 cash=round(sum(r.cash for r in rows), 2),
                 pos_m2m=round(sum(r.pos_m2m for r in rows), 2),
                 holdings_mtm=round(sum(r.holdings_mtm for r in rows), 2),
                 nav=round(sum(r.nav for r in rows), 2),
+                cumulative_realized_pnl=round(sum(r.cumulative_realized_pnl for r in rows), 2),
+                nav_formula=_total_formula,
             )
 
         # 2026-09-27 council audit follow-up: `errors` now routinely
