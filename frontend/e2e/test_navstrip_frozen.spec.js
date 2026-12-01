@@ -257,4 +257,42 @@ test.describe('NavStrip data completeness', () => {
       }
     }
   });
+
+  test('P/M/H pill groups have clear spacing between them on wide viewports', async ({ page }) => {
+    await injectSession(page, _session);
+    // 2026-12-01 (operator: "separate navstrip 3 element groups with a
+    // little more space... M should have more space before it,
+    // similarly H") — .ps-strip-scroll's gap went 0.6rem → 1rem for any
+    // viewport above the ≤640px mobile breakpoint (PositionStrip.svelte);
+    // mobile's own tuned-for-overflow gap is untouched on purpose, so
+    // this assertion only runs above that breakpoint.
+    if ((page.viewportSize()?.width ?? 0) <= 640) {
+      test.skip();
+      return;
+    }
+    await page.goto('/pulse');
+
+    const strip = page.locator('.ps-strip');
+    await expect(strip).toBeVisible({ timeout: 20_000 });
+
+    const pills = page.locator('.ps-agg');
+    await expect(pills).toHaveCount(3, { timeout: 10_000 });
+
+    const boxes = [];
+    for (let i = 0; i < 3; i++) {
+      const box = await pills.nth(i).boundingBox();
+      expect(box, `Pill ${i} has no bounding box`).not.toBeNull();
+      boxes.push(box);
+    }
+
+    // Gap before M (box[1].x - end of box[0]) and gap before H (box[2].x -
+    // end of box[1]) must both clear 14px — well above the pre-fix 0.6rem
+    // (~9.6px at the default 16px root), proving the gap actually grew,
+    // while staying loose enough to tolerate sub-pixel/font rendering
+    // variance across CI runners.
+    const gapBeforeM = boxes[1].x - (boxes[0].x + boxes[0].width);
+    const gapBeforeH = boxes[2].x - (boxes[1].x + boxes[1].width);
+    expect(gapBeforeM, 'gap before M pill is too tight').toBeGreaterThanOrEqual(14);
+    expect(gapBeforeH, 'gap before H pill is too tight').toBeGreaterThanOrEqual(14);
+  });
 });

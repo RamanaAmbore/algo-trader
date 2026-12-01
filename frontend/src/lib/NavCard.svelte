@@ -204,13 +204,33 @@
   // (see NavCardBreakdown.svelte's own header for the exact precedent).
   // Lazy-loaded on first click so ag-Grid never lands in the public
   // page's initial bundle.
+  //
+  // Gated to authenticated users (operator, 2026-12-01): the FIRM NAV
+  // panel itself is intentionally visible to anonymous visitors too (see
+  // `showFirm`'s own comment above), but the per-account breakdown is an
+  // operator-traceability tool, not a public disclosure surface — per-
+  // account figures should never be one click away for an anonymous
+  // visitor. `isLoggedIn` is this file's own existing auth signal.
+  // `_openBreakdown` itself refuses when logged out (defense in depth);
+  // the template's own split-branch guard (see `isLoggedIn` checks below)
+  // is what actually keeps the values from being marked up as clickable
+  // in the first place.
   /** @type {any} */
   let BreakdownComponent = $state(null);
   let _bdOpen = $state(false);
   /** @type {'daypnl'|'realized'|'unrealized'|null} */
   let _bdKind = $state(null);
+  /** Root DOM node of the rendered `.nav-card` — read (never written to
+   *  reactively) only to resolve which theme wrapper (`.card-theme-cream`
+   *  on /performance vs `.card-theme-dark` on /dashboard) this instance
+   *  is actually mounted under, so the lazy-loaded popup can match it. */
+  let _cardEl = $state(/** @type {HTMLElement|null} */ (null));
+  /** @type {'cream'|'dark'} */
+  let _bdTheme = $state('cream');
 
   async function _openBreakdown(/** @type {'daypnl'|'realized'|'unrealized'} */ kind) {
+    if (!isLoggedIn) return;
+    _bdTheme = _cardEl?.closest('.card-theme-dark') ? 'dark' : 'cream';
     _bdKind = kind;
     _bdOpen = true;
     if (!BreakdownComponent) {
@@ -352,7 +372,7 @@
     <div class="nav-skel-bar nav-skel-sub"></div>
   </div>
 {:else if status === 'ready' && cardVisible}
-  <div class="nav-card" class:nav-two-panels={showMyShare && showFirm}>
+  <div class="nav-card" class:nav-two-panels={showMyShare && showFirm} bind:this={_cardEl}>
 
     {#if showMyShare}
       <div class="nav-panel">
@@ -417,16 +437,19 @@
                with accounts and formula components") — Day P&L opens a
                per-account breakdown popup (NavCardBreakdown.svelte),
                matching NavStrip's own pill-click popup format. Only
-               clickable once a real value is showing (firmDayPnl != null);
-               the "—" placeholder render has no breakdown to show — split
-               into two branches (rather than a conditional role/tabindex
-               on one element) so a non-clickable "—" render is never
-               marked up as an interactive control with no real target. -->
+               clickable once a real value is showing (firmDayPnl != null)
+               AND the visitor is authenticated (operator, same day: the
+               breakdown is an operator-traceability tool, not a public
+               disclosure surface — anonymous visitors still see the
+               FIRM NAV figures, just not the per-account drill-down).
+               Three branches (never a conditional role/tabindex on one
+               element) so a non-clickable render is never marked up as
+               an interactive control with no real target. -->
           {#if firmDayPnl == null}
             <div class="nav-sub {pnlClass(firmDayPnl)} tabular-nums {flash.classOf('firmDayPnl')}">
               Day P&L: —
             </div>
-          {:else}
+          {:else if isLoggedIn}
             <div class="nav-sub nav-clickable {pnlClass(firmDayPnl)} tabular-nums {flash.classOf('firmDayPnl')}"
                  role="button" tabindex="0"
                  onclick={() => _openBreakdown('daypnl')}
@@ -437,6 +460,11 @@
                    that this figure already combines positions +
                    holdings Day P&L -- correct, confirmed behavior, not
                    something this rename changes. -->
+              Day P&L: {signLabel(firmDayPnl)}₹{aggCompact(Math.abs(firmDayPnl))}
+              ({signLabel(firmDayPct)}{pctFmt(Math.abs(firmDayPct ?? 0))}%)
+            </div>
+          {:else}
+            <div class="nav-sub {pnlClass(firmDayPnl)} tabular-nums {flash.classOf('firmDayPnl')}">
               Day P&L: {signLabel(firmDayPnl)}₹{aggCompact(Math.abs(firmDayPnl))}
               ({signLabel(firmDayPct)}{pctFmt(Math.abs(firmDayPct ?? 0))}%)
             </div>
@@ -458,19 +486,33 @@
                  not one blended color).
                  2026-12-01 — both spans are independently clickable; the
                  `_hasRealizedSplit` guard above already guarantees both
-                 values are non-null whenever this branch renders. -->
+                 values are non-null whenever this branch renders.
+                 2026-12-01 (operator, same fix as Day P&L above) — the
+                 breakdown click is gated to `isLoggedIn`; an anonymous
+                 visitor still sees both figures, in plain (non-
+                 interactive) text. -->
             <div class="nav-cum tabular-nums">
-              <span class="nav-clickable {pnlClass(realizedSinceInception)}"
-                    role="button" tabindex="0"
-                    onclick={() => _openBreakdown('realized')}
-                    onkeydown={(e) => _bdKeyHandler(e, 'realized')}
-              >Realized: {signLabel(realizedSinceInception)}₹{aggCompact(Math.abs(realizedSinceInception))}</span>
+              {#if isLoggedIn}
+                <span class="nav-clickable {pnlClass(realizedSinceInception)}"
+                      role="button" tabindex="0"
+                      onclick={() => _openBreakdown('realized')}
+                      onkeydown={(e) => _bdKeyHandler(e, 'realized')}
+                >Realized: {signLabel(realizedSinceInception)}₹{aggCompact(Math.abs(realizedSinceInception))}</span>
+              {:else}
+                <span class="{pnlClass(realizedSinceInception)}"
+                >Realized: {signLabel(realizedSinceInception)}₹{aggCompact(Math.abs(realizedSinceInception))}</span>
+              {/if}
               <span class="nav-cum-sep">&nbsp;&middot;&nbsp;</span>
-              <span class="nav-clickable {pnlClass(unrealizedTotal)}"
-                    role="button" tabindex="0"
-                    onclick={() => _openBreakdown('unrealized')}
-                    onkeydown={(e) => _bdKeyHandler(e, 'unrealized')}
-              >Unrealized: {signLabel(unrealizedTotal)}₹{aggCompact(Math.abs(unrealizedTotal))}</span>
+              {#if isLoggedIn}
+                <span class="nav-clickable {pnlClass(unrealizedTotal)}"
+                      role="button" tabindex="0"
+                      onclick={() => _openBreakdown('unrealized')}
+                      onkeydown={(e) => _bdKeyHandler(e, 'unrealized')}
+                >Unrealized: {signLabel(unrealizedTotal)}₹{aggCompact(Math.abs(unrealizedTotal))}</span>
+              {:else}
+                <span class="{pnlClass(unrealizedTotal)}"
+                >Unrealized: {signLabel(unrealizedTotal)}₹{aggCompact(Math.abs(unrealizedTotal))}</span>
+              {/if}
             </div>
           {:else if firmCumPnl !== 0}
             <!-- Fallback while the Realized/Unrealized split hasn't loaded
@@ -500,6 +542,7 @@
   <BreakdownComponent
     open={_bdOpen}
     onClose={_closeBreakdown}
+    theme={_bdTheme}
     title={_bdView?.title ?? ''}
     caption={_bdView?.caption ?? ''}
     columns={_bdView?.columns ?? []}

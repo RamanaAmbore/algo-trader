@@ -8,6 +8,14 @@
  * with accounts and formula components. You can use navstrip popup
  * window format for this."
  *
+ * Operator (2026-12-01, same day, follow-up): "the performance page
+ * popup windows should use public page color palette. the popup
+ * feature should be gated for authenticated users." Two further
+ * behaviours covered below: an anonymous visitor sees the FIRM NAV
+ * figures but cannot open any popup, and the popup itself renders in
+ * the cream public-page palette (not the dark /dashboard-embed theme)
+ * whenever `NavCard.svelte` is mounted under `.card-theme-cream`.
+ *
  * Design (see NavCard.svelte's own comments for the full reasoning):
  *   - Day P&L    = Σ positions Day P&L (positionsDayPnlStore.byAccount) +
  *                  Σ holdings Day P&L (holdingsDayPnlStore.byAccount),
@@ -129,6 +137,31 @@ async function mockAll(page) {
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(FIRM_NAV_FIXTURE) }));
   await page.route('**/api/admin/history/pnl-by-account-month**', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(HIST_FIXTURE) }));
+  // `fetchMyNav()` (`/auth/me/nav`) — a real authenticated session calls
+  // this FIRST (see `injectAuth` below); 200 with the SAME fixture shape
+  // `fetchFirmNavPublic()` returns, so `nav` ends up identical to the
+  // anonymous path either way. (A 401 here was tried first and rejected:
+  // `api.js`'s global `_handle401()` clears the token and redirects the
+  // whole page to /signin on ANY `auth: true` 401, which would make this
+  // mock fight the very auth state `injectAuth` just set up.)
+  await page.route('**/api/auth/me/nav**', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(FIRM_NAV_FIXTURE) }));
+}
+
+/**
+ * Simulates an authenticated session (2026-12-01: the breakdown-click
+ * feature is gated to `isLoggedIn` — see NavCard.svelte's own comment).
+ * Sets the same sessionStorage keys `authStore` reads on boot
+ * (stores.js), same technique `test_navstrip_frozen.spec.js` uses — no
+ * real login round-trip needed since every API call this spec cares
+ * about is already mocked via `mockAll`.
+ * @param {import('@playwright/test').Page} page
+ */
+async function injectAuth(page) {
+  await page.addInitScript(() => {
+    sessionStorage.setItem('ramboq_token', 'test-token');
+    sessionStorage.setItem('ramboq_user', JSON.stringify({ username: 'partner1', role: 'partner' }));
+  });
 }
 
 /** @param {string} n */
@@ -146,6 +179,7 @@ const unrealizedValue = (page) => page.locator('.nav-panel-firm .nav-cum .nav-cl
 const breakdownPanel = (page) => page.locator('.ncb-panel');
 
 test('Day P&L value is clickable and opens a breakdown popup whose total matches the card figure', async ({ page }) => {
+  await injectAuth(page);
   await mockAll(page);
   await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
 
@@ -173,6 +207,7 @@ test('Day P&L value is clickable and opens a breakdown popup whose total matches
 });
 
 test('Realized value opens a breakdown popup whose total matches the card figure, built from net_account_totals', async ({ page }) => {
+  await injectAuth(page);
   await mockAll(page);
   await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
 
@@ -198,6 +233,7 @@ test('Realized value opens a breakdown popup whose total matches the card figure
 });
 
 test('Unrealized value opens a breakdown popup whose total matches the card figure', async ({ page }) => {
+  await injectAuth(page);
   await mockAll(page);
   await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
 
@@ -219,6 +255,7 @@ test('Unrealized value opens a breakdown popup whose total matches the card figu
 });
 
 test('Escape closes the popup via the shared layerStack coordinator', async ({ page }) => {
+  await injectAuth(page);
   await mockAll(page);
   await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
 
@@ -231,6 +268,7 @@ test('Escape closes the popup via the shared layerStack coordinator', async ({ p
 });
 
 test('clicking a different value while one popup is open swaps to the new kind', async ({ page }) => {
+  await injectAuth(page);
   await mockAll(page);
   await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
 
@@ -247,6 +285,7 @@ test('clicking a different value while one popup is open swaps to the new kind',
 });
 
 test('backdrop click closes the popup', async ({ page }) => {
+  await injectAuth(page);
   await mockAll(page);
   await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
 
@@ -260,6 +299,7 @@ test('backdrop click closes the popup', async ({ page }) => {
 });
 
 test('a confirmed-flat (zero) book is still clickable and shows a real, empty-row breakdown — never confused with the genuinely-unknown "—" state', async ({ page }) => {
+  await injectAuth(page);
   await mockAll(page);
   // Empty positions/holdings ROWS (not a missing/failed fetch) — a
   // confirmed-flat book. combineFirmDayPnlLegs(0, 0) is a real 0, not
@@ -291,6 +331,7 @@ test('a confirmed-flat (zero) book is still clickable and shows a real, empty-ro
 });
 
 test('the popup grid survives a live data reload in place — never destroyed/recreated (advisor-reviewed fix)', async ({ page }) => {
+  await injectAuth(page);
   await mockAll(page);
   await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
 
@@ -334,6 +375,7 @@ test('the popup grid survives a live data reload in place — never destroyed/re
 });
 
 test('Unrealized popup never shows a spurious "Unattributed" row after a live LTP tick lands mid-session (advisor-reviewed fix)', async ({ page }) => {
+  await injectAuth(page);
   await mockAll(page);
   // average_price is required for the live-LTP branch of
   // _liveHoldingsTotal/_liveHoldingsTotalByAccount to engage at all —
@@ -375,4 +417,66 @@ test('Unrealized popup never shows a spurious "Unattributed" row after a live LT
   const panelText = await panel.textContent();
   expect(panelText).not.toContain('Unattributed');
   expect(panelText).toContain(expectedStr);
+});
+
+test('anonymous visitor sees the FIRM NAV figures but cannot open any breakdown popup', async ({ page }) => {
+  // No injectAuth() — anonymous session, same as the public /performance
+  // page's real default. Operator (2026-12-01): "the popup feature
+  // should be gated for authenticated users" — the breakdown is an
+  // operator-traceability tool, not a public disclosure surface.
+  await mockAll(page);
+  await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
+
+  // The figures themselves are still shown — FIRM NAV is intentionally
+  // public (NavCard.svelte's `showFirm` comment).
+  const dayPnl = dayPnlValue(page);
+  await expect(dayPnl).toBeVisible({ timeout: 15_000 });
+  const expectedDayPnl = await _aggCompactStr(page, FIRM_DAY_PNL);
+  await expect(dayPnl).toContainText(expectedDayPnl);
+
+  // But none of the three values are marked up as clickable.
+  await expect(dayPnl).not.toHaveAttribute('role', 'button');
+  await expect(dayPnl).not.toHaveClass(/nav-clickable/);
+  await expect(page.locator('.nav-panel-firm .nav-cum .nav-clickable')).toHaveCount(0);
+
+  // Realized/Unrealized text is still present, just not inside a
+  // `.nav-clickable` locator (the real-DOM equivalent of "rendered
+  // plain, not interactive").
+  const expectedRealized = await _aggCompactStr(page, REALIZED_TOTAL);
+  const expectedUnrealized = await _aggCompactStr(page, UNREALIZED_TOTAL);
+  const cumRow = page.locator('.nav-panel-firm .nav-cum');
+  await expect(cumRow).toContainText(expectedRealized);
+  await expect(cumRow).toContainText(expectedUnrealized);
+
+  // Clicking where the value sits must not open a popup.
+  await dayPnl.click();
+  await expect(breakdownPanel(page)).not.toBeVisible();
+});
+
+test('popup on the public /performance page uses the cream palette, not the dark algo theme', async ({ page }) => {
+  // Operator (2026-12-01): "the performance page popup windows should
+  // use public page color palette" — NavCardBreakdown.svelte resolves
+  // its own theme from the caller's DOM ancestor (NavCard.svelte's
+  // `_openBreakdown`); on /performance that ancestor is `.card-theme-cream`,
+  // never `.card-theme-dark`.
+  await injectAuth(page);
+  await mockAll(page);
+  await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
+
+  await dayPnlValue(page).click();
+  const panel = breakdownPanel(page);
+  await expect(panel).toBeVisible();
+
+  // The cream override class is applied...
+  await expect(panel).toHaveClass(/ncb-cream/);
+  // ...and actually resolves to the cream surface color (#fffdf8), not
+  // the dark navy gradient (--card-bg-gradient, #1d2a44/#152033) the
+  // component renders by default for a /dashboard embed.
+  const bg = await panel.evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(bg).toBe('rgb(255, 253, 248)');
+
+  // The grid itself uses the cream ag-Grid theme, not the dark one.
+  const grid = panel.locator('.ncb-ag');
+  await expect(grid).toHaveClass(/ag-theme-ramboq/);
+  await expect(grid).not.toHaveClass(/ag-theme-algo/);
 });

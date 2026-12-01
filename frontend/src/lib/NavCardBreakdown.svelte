@@ -23,6 +23,19 @@
   Props:
     open         — whether the popup renders
     onClose      — () => void, called on Esc / backdrop click / × click
+    theme        — 'cream' (public /performance, the .card-theme-cream
+                   wrapper) or 'dark' (algo /dashboard embed). Chosen by
+                   the caller (NavCard.svelte) from its own DOM ancestor
+                   at click time — see that file's `_openBreakdown` for
+                   why: this component is `use:portal`-ed to
+                   `document.body`, which breaks CSS custom-property
+                   inheritance from `.card-theme-cream`/`.card-theme-dark`
+                   (those classes sit on an ancestor div that is no
+                   longer an ancestor of the portaled node), so the
+                   palette can't just be read via var() at render time —
+                   it has to be resolved by the caller and passed in.
+                   Defaults to 'dark' (the pre-2026-12-01 appearance) so
+                   no other caller's look changes.
     title        — header title text
     caption      — formula footnote shown under the grid
     columns      — ag-Grid column defs (account + leg columns + combined)
@@ -43,6 +56,7 @@
   /** @type {{
    *   open?: boolean,
    *   onClose?: (() => void) | null,
+   *   theme?: 'cream'|'dark',
    *   title?: string,
    *   caption?: string,
    *   columns?: any[],
@@ -54,6 +68,7 @@
   let {
     open        = false,
     onClose     = null,
+    theme       = 'dark',
     title       = '',
     caption     = '',
     columns     = [],
@@ -141,7 +156,7 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div class="ncb-overlay" role="presentation" use:portal
        onclick={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
-    <div class="ncb-panel" role="dialog" aria-modal="true" aria-label={title}
+    <div class="ncb-panel" class:ncb-cream={theme === 'cream'} role="dialog" aria-modal="true" aria-label={title}
          tabindex="-1" onclick={(e) => e.stopPropagation()}>
       <div class="ncb-header canonical-modal-header">
         <span class="ncb-title">{title}</span>
@@ -160,7 +175,7 @@
         </span>
       </div>
       <div class="ncb-body">
-        <div class="ag-theme-quartz ag-theme-algo ncb-ag" bind:this={_el}></div>
+        <div class="ag-theme-quartz {theme === 'cream' ? 'ag-theme-ramboq' : 'ag-theme-algo'} ncb-ag" bind:this={_el}></div>
         {#if caption}
           <div class="ncb-caption"><span>{caption}</span></div>
         {/if}
@@ -289,4 +304,49 @@
     flex-shrink: 0;
   }
   .ncb-caption span { flex: 1; }
+
+  /* ── Cream variant (theme='cream', public /performance) ──────────────
+     Operator (2026-12-01): "the performance page popup windows should
+     use public page color palette" — the default rules above (navy
+     gradient panel, amber halo, cyan title) are the NavStrip/.algo-card
+     dark palette, correct for the /dashboard embed but visually jarring
+     against the cream public page. These overrides reuse the EXACT
+     tokens app.css's own `.card-theme-cream` block defines (same values
+     NavCard.svelte itself already renders with) — not a new palette.
+     They are literal values, not var() lookups: this component is
+     `use:portal`-ed to document.body, which is not a descendant of the
+     `.card-theme-cream` wrapper div, so those custom properties are not
+     in scope here (see the `theme` prop's own doc-comment above for why
+     the choice has to be resolved by the caller instead). */
+  .ncb-panel.ncb-cream {
+    background: #fffdf8;              /* --card-surface-bg */
+    border: 1px solid #ddd8ce;         /* --card-surface-border */
+    box-shadow: 0 8px 32px rgba(12, 24, 48, 0.18);
+    outline: none;
+  }
+  /* .ncb-header also carries the shared `canonical-modal-header` class
+     (app.css), which paints a cyan gradient + cyan border-bottom meant
+     for the dark/algo modal family — override both for the cream
+     variant, scoped to this component only. */
+  .ncb-cream .ncb-header {
+    background: linear-gradient(180deg, rgba(143, 96, 0, 0.12) 0%, rgba(143, 96, 0, 0.04) 100%);
+    border-bottom: 1px solid rgba(143, 96, 0, 0.18);
+  }
+  .ncb-cream .ncb-title {
+    color: #7a5e1e;                    /* --card-label-text */
+  }
+  .ncb-cream .ncb-icon-btn {
+    background: rgba(143, 96, 0, 0.08);
+    border: 1px solid rgba(143, 96, 0, 0.30);
+    color: #8f6000;                    /* --card-accent-text */
+  }
+  .ncb-cream .ncb-icon-btn:hover {
+    background: rgba(143, 96, 0, 0.14);
+    border-color: rgba(143, 96, 0, 0.55);
+  }
+  .ncb-cream .ncb-caption {
+    color: #736448;                    /* --card-muted-text */
+    background: #fffdf8;               /* --card-surface-bg */
+    border-top: 1px solid #e0d9cc;      /* --card-divider */
+  }
 </style>

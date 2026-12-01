@@ -978,7 +978,14 @@
     display: flex;
     align-items: center;
     justify-content: flex-start;
-    gap: 0.6rem;
+    /* Operator (2026-12-01): "separate navstrip 3 element groups with a
+       little more space" — this flex row has exactly 3 children (the P/
+       M/H .ps-agg pills, see the template above), so bumping its own gap
+       directly adds breathing room before M and before H without
+       touching any value's own internal spacing (.ps-agg/.ps-agg-sep
+       keep their own zero/tight gaps). Mobile's own tuned-for-overflow
+       gap (≤640px / ≤380px below) is left untouched on purpose. */
+    gap: 1rem;
     height: 100%;
     box-sizing: border-box;
     padding: 0 0.75rem 0 0.5rem;
