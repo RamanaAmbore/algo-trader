@@ -262,6 +262,98 @@ def _nav_caller_role_from_header(request: Request) -> Optional[str]:
         return None
 
 
+async def _nav_scoped_accounts(request: Request, by_acct: dict) -> dict:
+    """Narrow `by_acct` to the caller's own accounts when they're a
+    `trader` (horizontally scoped to `user_scope_for_connection`'s
+    `assigned_accounts`); every other role passes `by_acct` through
+    unchanged. Extracted from `nav_by_account()` — see that route's own
+    docstring for the trader-scoping rationale shared with
+    /api/positions, /api/holdings, /api/funds."""
+    from backend.api.rbac import (
+        normalise_role, resolve_role_from_connection, user_scope_for_connection,
+    )
+    role = normalise_role(resolve_role_from_connection(request))
+    if role != "trader":
+        return by_acct
+    allowed, _ = await user_scope_for_connection(request)
+    allowed_set = {str(a).upper() for a in (allowed or [])}
+    return {a: v for a, v in by_acct.items() if str(a).upper() in allowed_set}
+
+
+def _nav_build_account_rows(by_acct: dict, admin: bool) -> list["NavByAccountRow"]:
+    """Build one `NavByAccountRow` per account (sorted by account code),
+    masking the account code for non-admin callers.
+
+    2026-11-30 — a row's own `nav_formula`/`cumulative_realized_pnl` are
+    always populated here even though `compute_firm_nav()` always
+    carries both (see `_nav_account_row()` in backend/api/algo/nav.py):
+    a row's own `nav_formula` is the operator's ONLY way to tell which
+    of the two different formulas produced that row's `nav`.
+    """
+    from backend.shared.helpers.utils import mask_account
+    rows: list[NavByAccountRow] = []
+    for acct in sorted(by_acct.keys()):
+        v = by_acct[acct]
+        code = acct if admin else mask_account(acct)
+        rows.append(NavByAccountRow(
+            account=code,
+            cash=float(v.get("cash", 0.0)),
+            pos_m2m=float(v.get("pos_m2m", 0.0)),
+            holdings_mtm=float(v.get("holdings_mtm", 0.0)),
+            nav=float(v.get("nav", 0.0)),
+            cumulative_realized_pnl=float(v.get("cumulative_realized_pnl", 0.0)),
+            nav_formula=str(v.get("nav_formula", "")),
+        ))
+    return rows
+
+
+def _nav_total_formula(rows: list["NavByAccountRow"]) -> str:
+    """Resolve the TOTAL row's `nav_formula` label.
+
+    TOTAL has no single formula of its own — it sums rows that may
+    individually be "v5" or "v4_fallback". Surface the single formula
+    verbatim when every row agrees (the common case today: a firm with
+    only Kite accounts, or only Dhan/Groww accounts); otherwise "mixed"
+    so the operator never reads a TOTAL row as if one formula drove the
+    whole number.
+    """
+    formulas = {r.nav_formula for r in rows if r.nav_formula}
+    if len(formulas) == 1:
+        return formulas.pop()
+    return "mixed" if formulas else ""
+
+
+def _nav_build_total_row(rows: list["NavByAccountRow"]) -> Optional["NavByAccountRow"]:
+    """Sum per-account rows into the TOTAL row, or None when there are
+    no rows at all."""
+    if not rows:
+        return None
+    return NavByAccountRow(
+        account="TOTAL",
+        cash=round(sum(r.cash for r in rows), 2),
+        pos_m2m=round(sum(r.pos_m2m for r in rows), 2),
+        holdings_mtm=round(sum(r.holdings_mtm for r in rows), 2),
+        nav=round(sum(r.nav for r in rows), 2),
+        cumulative_realized_pnl=round(sum(r.cumulative_realized_pnl for r in rows), 2),
+        nav_formula=_nav_total_formula(rows),
+    )
+
+
+def _nav_mask_errors(raw_errors: list[str], admin: bool) -> list[str]:
+    """Mask account codes in error strings for non-admin callers.
+
+    2026-09-27 council audit follow-up: `errors` now routinely carries
+    raw account codes (e.g. "margins: DH6847 fetch failed ...") since
+    the degraded-fetch freeze fix populates it — mask them for
+    non-admin callers exactly like every account code in `rows`, on
+    this SAME unauthenticated/unguarded route.
+    """
+    if admin:
+        return raw_errors
+    from backend.shared.helpers.utils import mask_account_in_text
+    return [mask_account_in_text(e) for e in raw_errors]
+
+
 async def _load_user_history_data(username: str, cutoff) -> tuple:
     """Fetch user row, investor events, and NavDaily rows for the history endpoint.
 
@@ -361,15 +453,11 @@ class NavController(Controller):
         this route's missing guard means the latter misclassifies every
         caller as partner). An empty breakdown (no rows, no total) is
         returned rather than a 403, mirroring the existing `trader`-with-
-        no-assigned-accounts convention just below and avoiding a 403
-        toast on a route the frontend polls.
+        no-assigned-accounts convention in `_nav_scoped_accounts()` and
+        avoiding a 403 toast on a route the frontend polls.
         """
         from backend.api.algo.nav import compute_firm_nav as _algo_compute_firm_nav
         from backend.api.auth_guard import is_admin_request
-        from backend.api.rbac import (
-            normalise_role, resolve_role_from_connection, user_scope_for_connection,
-        )
-        from backend.shared.helpers.utils import mask_account, mask_account_in_text
 
         if _nav_caller_role_from_header(request) == "partner":
             return NavByAccountResponse(
@@ -379,65 +467,14 @@ class NavController(Controller):
 
         snap = await _algo_compute_firm_nav()
         by_acct: dict = dict(snap.get("by_account") or {})
-
-        role = normalise_role(resolve_role_from_connection(request))
-        if role == "trader":
-            allowed, _ = await user_scope_for_connection(request)
-            allowed_set = {str(a).upper() for a in (allowed or [])}
-            by_acct = {a: v for a, v in by_acct.items() if str(a).upper() in allowed_set}
+        by_acct = await _nav_scoped_accounts(request, by_acct)
 
         admin = is_admin_request(request)
-        rows: list[NavByAccountRow] = []
-        for acct in sorted(by_acct.keys()):
-            v = by_acct[acct]
-            code = acct if admin else mask_account(acct)
-            rows.append(NavByAccountRow(
-                account=code,
-                cash=float(v.get("cash", 0.0)),
-                pos_m2m=float(v.get("pos_m2m", 0.0)),
-                holdings_mtm=float(v.get("holdings_mtm", 0.0)),
-                nav=float(v.get("nav", 0.0)),
-                # 2026-11-30 — previously dropped on the floor here even
-                # though `compute_firm_nav()` always populates both (see
-                # `_nav_account_row()`): a row's own `nav_formula` is the
-                # operator's ONLY way to tell which of the two different
-                # formulas produced that row's `nav`.
-                cumulative_realized_pnl=float(v.get("cumulative_realized_pnl", 0.0)),
-                nav_formula=str(v.get("nav_formula", "")),
-            ))
+        rows = _nav_build_account_rows(by_acct, admin)
+        total = _nav_build_total_row(rows)
 
-        total: Optional[NavByAccountRow] = None
-        if rows:
-            # TOTAL has no single formula of its own — it sums rows that
-            # may individually be "v5" or "v4_fallback". Surface the
-            # single formula verbatim when every row agrees (the common
-            # case today: a firm with only Kite accounts, or only
-            # Dhan/Groww accounts); otherwise "mixed" so the operator
-            # never reads a TOTAL row as if one formula drove the whole
-            # number.
-            _formulas = {r.nav_formula for r in rows if r.nav_formula}
-            _total_formula = _formulas.pop() if len(_formulas) == 1 else (
-                "mixed" if _formulas else ""
-            )
-            total = NavByAccountRow(
-                account="TOTAL",
-                cash=round(sum(r.cash for r in rows), 2),
-                pos_m2m=round(sum(r.pos_m2m for r in rows), 2),
-                holdings_mtm=round(sum(r.holdings_mtm for r in rows), 2),
-                nav=round(sum(r.nav for r in rows), 2),
-                cumulative_realized_pnl=round(sum(r.cumulative_realized_pnl for r in rows), 2),
-                nav_formula=_total_formula,
-            )
-
-        # 2026-09-27 council audit follow-up: `errors` now routinely
-        # carries raw account codes (e.g. "margins: DH6847 fetch failed
-        # ...") since the degraded-fetch freeze fix populates it — mask
-        # them for non-admin callers exactly like every account code in
-        # `rows` above, on this SAME unauthenticated/unguarded route.
         raw_errors = list(snap.get("errors") or [])
-        errors = raw_errors if admin else [
-            mask_account_in_text(e) for e in raw_errors
-        ]
+        errors = _nav_mask_errors(raw_errors, admin)
 
         return NavByAccountResponse(
             rows=rows,
