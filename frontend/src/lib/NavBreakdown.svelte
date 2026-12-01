@@ -6,8 +6,12 @@
   operator just clicked:
 
     P — Day P&L (positionsDayPnlStore.total — matches NavStrip P:1) + Lifetime P&L (Σ pnl) + Expiry P&L (lognormal projection)
-    M — Available Margin + Total Margin (used + avail)
-    C — Live Cash (live_cash ?? cash) + Total Cash (+ long-option premium)
+    M — Available Margin + Total Margin (used + avail) + Available Cash (live_cash ?? cash —
+        2026-12: folded into the M pill from the now-removed standalone NavStrip C pill, so
+        this popup's M view shows the same "limits for buying options" figure)
+    C — Live Cash (live_cash ?? cash) + Total Cash (+ long-option premium). Still used by
+        dashboard's Capital tab, which mounts its own standalone C panel independent of
+        NavStrip — unchanged by the 2026-12 NavStrip M/C fold above.
     H — Today MTM (holdingsDayPnlStore.byAccount) + Value (live ltp×qty) + Lifetime (Σ pnl)
 
   TOTAL row sums the same scoped accounts and matches the NavStrip pill
@@ -238,7 +242,11 @@
     expiryPnl:   _pByAcct.reduce((s, r) => s + (r.expiryPnl ?? 0), 0),
   }));
 
-  // ── M slot — per-account Avail Margin + Used Margin + Total Margin ──
+  // ── M slot — per-account Avail Margin + Used Margin + Total Margin +
+  //    Available Cash (2026-12: folded in from the now-removed standalone
+  //    NavStrip C pill — "limits for buying options"). `liveCash` here
+  //    reuses the EXACT same live_cash-with-cash-fallback rule as the C
+  //    slot's own `_cByAcct` below, so the two can never silently diverge. ──
   const _mByAcct = $derived.by(() => {
     return _scopedAccounts.map(acct => {
       const f = _funds.find(x => String(x.account) === acct);
@@ -246,7 +254,9 @@
       const usedMargin  = Number(f?.used_margin  ?? 0);
       const totalMargin = availMargin + usedMargin;
       const utilPct     = totalMargin > 0 ? usedMargin / totalMargin : 0;
-      return { account: acct, availMargin, usedMargin, totalMargin, utilPct };
+      const _lc = Number(f?.live_cash ?? 0);
+      const liveCash    = _lc !== 0 ? _lc : Number(f?.cash ?? 0);
+      return { account: acct, availMargin, usedMargin, totalMargin, utilPct, liveCash };
     });
   });
 
@@ -255,7 +265,8 @@
     const usedMargin  = _mByAcct.reduce((s, r) => s + r.usedMargin, 0);
     const totalMargin = availMargin + usedMargin;
     const utilPct     = totalMargin > 0 ? usedMargin / totalMargin : 0;
-    return { availMargin, usedMargin, totalMargin, utilPct };
+    const liveCash    = _mByAcct.reduce((s, r) => s + r.liveCash, 0);
+    return { availMargin, usedMargin, totalMargin, utilPct, liveCash };
   });
 
   // ── C slot — per-account Live Cash + Collateral + Total Cash ─────────
@@ -421,6 +432,15 @@
     { field: 'utilPct',     headerName: 'Util %',      minWidth: 52, flex: 0.8,
       type: 'numericColumn', headerClass: NUMERIC_HDR,
       cellClass: agDirCellText, valueFormatter: agPctFmt },
+    // Available Cash — 2026-12, folded in from the now-removed standalone
+    // NavStrip C pill. Short header + tighter minWidth (vs. the 64 used by
+    // the other money columns) so a 6th column fits mobile-portrait
+    // (~344px popup) with the least horizontal scroll possible; the grid
+    // still scrolls on the narrowest phones, same as other dense ag-Grid
+    // tables in this app.
+    { field: 'liveCash',    headerName: 'Cash',        minWidth: 56, flex: 0.9,
+      type: 'numericColumn', headerClass: NUMERIC_HDR,
+      cellClass: agDirCellText, valueFormatter: agAggFmt },
   ];
 
   const _cCols = [
@@ -494,11 +514,11 @@
     if (!_mGrid) return;
     _mGrid.setGridOption('rowData', _mByAcct.map(r => ({
       account: r.account, usedMargin: r.usedMargin, availMargin: r.availMargin,
-      totalMargin: r.totalMargin, utilPct: r.utilPct,
+      totalMargin: r.totalMargin, utilPct: r.utilPct, liveCash: r.liveCash,
     })));
     _mGrid.setGridOption('pinnedBottomRowData', [{
       account: 'TOTAL', usedMargin: _mTotal.usedMargin, availMargin: _mTotal.availMargin,
-      totalMargin: _mTotal.totalMargin, utilPct: _mTotal.utilPct,
+      totalMargin: _mTotal.totalMargin, utilPct: _mTotal.utilPct, liveCash: _mTotal.liveCash,
     }]);
   });
   $effect(() => {
@@ -525,7 +545,7 @@
   /** Caption text per slot. */
   const _caption = $derived.by(() => {
     if (activeSlot === 'P') return 'Day P&L | P&L (Σ pnl) | Expiry P&L (lognormal projection)';
-    if (activeSlot === 'M') return 'Available = Total − used margin | Total = used + available';
+    if (activeSlot === 'M') return 'Available = Total − used margin | Total = used + available | Cash = live deployable cash (buying power)';
     if (activeSlot === 'C') return 'Cash Avail (CA) = live deployable cash | Total = CA + long option premiums';
     if (activeSlot === 'H') return 'Today MTM | Current Value | P&L';
     return '';
@@ -547,7 +567,7 @@
     } else if (activeSlot === 'M') {
       const rows = [
         ..._mByAcct,
-        { account: 'TOTAL', availMargin: _mTotal.availMargin, usedMargin: _mTotal.usedMargin, totalMargin: _mTotal.totalMargin, utilPct: _mTotal.utilPct },
+        { account: 'TOTAL', availMargin: _mTotal.availMargin, usedMargin: _mTotal.usedMargin, totalMargin: _mTotal.totalMargin, utilPct: _mTotal.utilPct, liveCash: _mTotal.liveCash },
       ];
       exportRowsToCsv(rows, [
         { header: 'Account',      key: 'account' },
@@ -555,6 +575,7 @@
         { header: 'Used Margin',  key: 'usedMargin',  format: (v) => v == null ? '' : String(v) },
         { header: 'Total Margin', key: 'totalMargin', format: (v) => v == null ? '' : String(v) },
         { header: 'Util %',       key: 'utilPct',     format: (v) => v == null ? '' : `${Math.round(v * 100)}%` },
+        { header: 'Available Cash', key: 'liveCash',  format: (v) => v == null ? '' : String(v) },
       ], 'nav-m-breakdown.csv');
     } else if (activeSlot === 'C') {
       const rows = [

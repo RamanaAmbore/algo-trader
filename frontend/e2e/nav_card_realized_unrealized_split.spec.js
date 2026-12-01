@@ -54,6 +54,28 @@ import { test, expect } from '@playwright/test';
 
 const BASE = process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:5174';
 
+// 2026-12-01 fix — Unrealized moved from this page's own page-local
+// `rawPositions`/`rawHoldings` fetch into the SHARED, SWR-cached
+// `portfolioAggregates.unrealizedTotal` (`$lib/data/portfolioStore.svelte.js`,
+// backed by `positionsStore`/`pulseHoldingsStore` in marketDataStores.svelte.js
+// — `md.positions`/`md.pulse.holdings` in localStorage, TTL 15 min,
+// "aggressively refreshed on mount so the cache is only for instant-paint").
+// That SWR cache survives across tests in the SAME browser context/origin,
+// so test N's mocked fixture leaked into test N+1's initial paint before its
+// own fresh mock resolved. Clear the relevant `md.*` keys via an init script
+// (runs before ANY page script, including the store's own module-eval-time
+// localStorage read) so every test starts from a clean cache, matching real
+// production behavior on a genuinely fresh session.
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => {
+    try {
+      for (const k of ['md.positions', 'md.pulse.positions', 'md.pulse.holdings', 'md.holdings', 'md.funds']) {
+        localStorage.removeItem(k);
+      }
+    } catch (_e) { /* storage unavailable (e.g. private mode) -- fine, nothing to clear */ }
+  });
+});
+
 const GRAND_NET_TOTAL = 275_430.5;
 
 const HIST_FIXTURE_UNFILTERED = {

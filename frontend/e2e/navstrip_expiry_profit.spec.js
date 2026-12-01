@@ -29,10 +29,12 @@ test.describe('P pill — three values present', () => {
 
   /**
    * The P pill (.ps-agg:first-child) must contain exactly:
-   *   [label "P"] [value today] [sep "/"] [value lifetime] [sep "/"] [value expiry]
-   * i.e. 2 separators and 3 .ps-agg-v spans.
+   *   [label "P"] [value today] [sep "/"] [value adjusted-market-change]
+   *   [sep "/"] [value lifetime] [sep "/"] [value expiry]
+   * i.e. 3 separators and 4 .ps-agg-v spans. (2026-12: "Adjusted Market
+   * Change" — a theoretical stub, .ps-theo — inserted as the 2nd value.)
    */
-  async function assertPPillThreeValues(page, route) {
+  async function assertPPillFourValues(page, route) {
     await page.goto(route);
     const strip = page.locator('.ps-strip').first();
     await expect(strip).toBeVisible({ timeout: TIMEOUT });
@@ -41,36 +43,41 @@ test.describe('P pill — three values present', () => {
     const pPill = strip.locator('.ps-agg').first();
     await expect(pPill).toBeVisible({ timeout: TIMEOUT });
 
-    // Three value spans
+    // Four value spans
     const vals = pPill.locator('.ps-agg-v');
-    await expect(vals).toHaveCount(3, { timeout: TIMEOUT });
+    await expect(vals).toHaveCount(4, { timeout: TIMEOUT });
 
-    // Two separators
+    // Three separators
     const seps = pPill.locator('.ps-agg-sep');
-    await expect(seps).toHaveCount(2, { timeout: TIMEOUT });
+    await expect(seps).toHaveCount(3, { timeout: TIMEOUT });
 
     // Label is "P"
     const label = pPill.locator('.ps-agg-k');
     await expect(label).toHaveText('P');
 
-    // Third value carries the ps-exp class (expiry profit — amber)
-    const expiryVal = vals.nth(2);
+    // Second value carries the ps-theo class (theoretical stub)
+    const theoVal = vals.nth(1);
+    await expect(theoVal).toHaveClass(/ps-theo/);
+
+    // Fourth value carries the ps-exp class (expiry profit — amber)
+    const expiryVal = vals.nth(3);
     await expect(expiryVal).toHaveClass(/ps-exp/);
 
-    // All values are non-empty strings (may be "0" when no positions)
-    for (let i = 0; i < 3; i++) {
+    // All values are non-empty strings (may be "0", or "—" for the
+    // still-stubbed theoretical slot).
+    for (let i = 0; i < 4; i++) {
       await expect(vals.nth(i)).not.toBeEmpty();
     }
   }
 
-  test('/pulse — P pill has three slash-joined values', async ({ page }) => {
-    await assertPPillThreeValues(page, '/pulse');
+  test('/pulse — P pill has four slash-joined values', async ({ page }) => {
+    await assertPPillFourValues(page, '/pulse');
   });
 
-  test('/dashboard — P pill has three slash-joined values', async ({ page }) => {
+  test('/dashboard — P pill has four slash-joined values', async ({ page }) => {
     // /performance is the public investor page without an algo layout;
     // /dashboard is the operator algo page that carries the ps-strip.
-    await assertPPillThreeValues(page, '/dashboard');
+    await assertPPillFourValues(page, '/dashboard');
   });
 });
 
@@ -226,7 +233,7 @@ test.describe('SSOT — decomposeSymbol used for root+strike (cache-independent)
     } else {
       // No F&O positions — 0 is correct; just confirm pill structure.
       const vals = strip.locator('.ps-agg').first().locator('.ps-agg-v');
-      await expect(vals).toHaveCount(3, { timeout: TIMEOUT });
+      await expect(vals).toHaveCount(4, { timeout: TIMEOUT });
     }
   });
 });
@@ -291,7 +298,7 @@ test.describe('P pill slots 1 + 2 — F&O-filtered SSOT', () => {
     const strip = page.locator('.ps-strip').first();
     await expect(strip).toBeVisible({ timeout: TIMEOUT });
 
-    const lifetimeVal = strip.locator('.ps-agg').first().locator('.ps-agg-v').nth(1);
+    const lifetimeVal = strip.locator('.ps-agg').first().locator('.ps-agg-v').nth(2); // index 1 is the 2026-12 theo stub
     await expect(lifetimeVal).toBeVisible({ timeout: TIMEOUT });
     const text = (await lifetimeVal.textContent())?.trim();
     expect(text, 'slot 2 must not be blank').toBeTruthy();
@@ -328,9 +335,9 @@ test.describe('P pill slots 1 + 2 — F&O-filtered SSOT', () => {
     const text = (await todayVal.textContent())?.trim() ?? '';
     expect(text, 'slot 1 must not be blank').toBeTruthy();
 
-    // Structural guard: pill must still have 3 slots
+    // Structural guard: pill must still have 4 slots
     const vals = strip.locator('.ps-agg').first().locator('.ps-agg-v');
-    await expect(vals).toHaveCount(3, { timeout: TIMEOUT });
+    await expect(vals).toHaveCount(4, { timeout: TIMEOUT });
 
     // Numeric guard: rendered text must match aggCompact(filtered.dayTotal).
     // The SSE-tick delta may shift the value slightly; we allow the formatted
@@ -390,7 +397,7 @@ test.describe('P pill slots 1 + 2 — F&O-filtered SSOT', () => {
     const filtered = await fetchFilteredPositionsPnl(page);
     if (filtered === null) return;
 
-    const lifetimeVal = strip.locator('.ps-agg').first().locator('.ps-agg-v').nth(1);
+    const lifetimeVal = strip.locator('.ps-agg').first().locator('.ps-agg-v').nth(2); // index 1 is the 2026-12 theo stub
     const text = (await lifetimeVal.textContent())?.trim() ?? '';
     expect(text, 'slot 2 must render a value').toBeTruthy();
 
@@ -440,15 +447,16 @@ test.describe('P pill slots 1 + 2 — F&O-filtered SSOT', () => {
 
     const pPill = strip.locator('.ps-agg').first();
     const vals = pPill.locator('.ps-agg-v');
-    await expect(vals).toHaveCount(3, { timeout: TIMEOUT });
+    await expect(vals).toHaveCount(4, { timeout: TIMEOUT });
 
-    // Slot 1 and slot 2 must both be non-empty
-    for (const i of [0, 1]) {
+    // Slot 1 (today, index 0) and slot 2 (lifetime, index 2) must both be
+    // non-empty. Index 1 is the 2026-12 theo stub (also non-blank, renders '—').
+    for (const i of [0, 2]) {
       const text = (await vals.nth(i).textContent())?.trim();
-      expect(text, `slot ${i + 1} must not be blank on /performance`).toBeTruthy();
+      expect(text, `slot at index ${i} must not be blank on /performance`).toBeTruthy();
     }
-    // Slot 3 is amber (ps-exp) — unchanged by this fix
-    await expect(vals.nth(2)).toHaveClass(/ps-exp/);
+    // Slot 3 (expiry, now index 3) is amber (ps-exp) — unchanged by this fix
+    await expect(vals.nth(3)).toHaveClass(/ps-exp/);
   });
 });
 
@@ -682,18 +690,18 @@ test.describe('Slot 1 — SSOT match within 10% of broker day_change_val', () =>
 test.describe('Mobile layout — P pill fits', () => {
   test.use({ viewport: { width: 360, height: 800 } });
 
-  test('four pills and P pill fit within 360px viewport', async ({ page }) => {
+  test('three pills and P pill fit within 360px viewport', async ({ page }) => {
     await loginAsAdmin(page);
     await page.goto('/pulse');
 
     const strip = page.locator('.ps-strip').first();
     await expect(strip).toBeVisible({ timeout: TIMEOUT });
 
-    // All four pills must be within the strip's bounds
+    // All three pills must be within the strip's bounds (2026-12: C folded into M)
     const stripBox = await strip.boundingBox();
     expect(stripBox).toBeTruthy();
     const pills = strip.locator('.ps-agg');
-    await expect(pills).toHaveCount(4, { timeout: TIMEOUT });
+    await expect(pills).toHaveCount(3, { timeout: TIMEOUT });
 
     for (const pill of await pills.all()) {
       const box = await pill.boundingBox();

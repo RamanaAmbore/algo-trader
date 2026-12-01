@@ -1,7 +1,9 @@
 /**
  * navstrip_api_crosscheck.spec.js
  *
- * Validates NavStrip slot values (P, M, C, H) against raw API responses.
+ * Validates NavStrip slot values (P, M, H) against raw API responses. M's
+ * 3rd value (available cash, 2026-12: folded in from the now-removed
+ * standalone C pill) is checked by the "M:3" test below.
  *
  * For each NavStrip pill:
  * 1. Read the displayed DOM value (compact format: "2.33L", "₹450", "—")
@@ -56,7 +58,7 @@ function tolerance(expected) {
  * The ps-agg-k span contains an InfoHint component with label text.
  * We match by looking for the ps-agg that contains a ps-agg-k with the label.
  * @param {import('@playwright/test').Page} page
- * @param {string} letter - 'P', 'M', 'C', or 'H'
+ * @param {string} letter - 'P', 'M', or 'H'
  * @returns {import('@playwright/test').Locator}
  */
 function pill(page, letter) {
@@ -64,7 +66,6 @@ function pill(page, letter) {
   const classMap = {
     'p': 'ps-k-p',
     'm': 'ps-k-m',
-    'c': 'ps-k-c',
     'h': 'ps-k-h',
   };
   const klass = classMap[letterLower];
@@ -77,7 +78,7 @@ function pill(page, letter) {
 /**
  * Get the nth slot value in a pill (compact format text).
  * @param {import('@playwright/test').Page} page
- * @param {string} letter - 'P', 'M', 'C', or 'H'
+ * @param {string} letter - 'P', 'M', or 'H'
  * @param {number} n - slot index (0 = first value)
  * @returns {Promise<number | null>}
  */
@@ -231,8 +232,10 @@ test.describe('NavStrip API cross-check', () => {
     ).toBeLessThan(tol);
   });
 
-  test('C:1 cash available matches /api/funds Σ live_cash', async ({ page, request }) => {
-    const domVal = await slotValue(page, 'C', 0);
+  test('M:3 available cash matches /api/funds Σ live_cash', async ({ page, request }) => {
+    // 2026-12: the standalone C pill was folded into the M pill as its 3rd
+    // value, so this now reads M's slot index 2 instead of a separate C pill.
+    const domVal = await slotValue(page, 'M', 2);
 
     if (domVal === null) {
       test.skip('No data loaded — NavStrip shows "—"');
@@ -262,7 +265,7 @@ test.describe('NavStrip API cross-check', () => {
     const tol = tolerance(expected);
     expect(
       diff,
-      `C:1 mismatch: DOM=${domVal} API=${expected} diff=${diff} tol=${tol}`,
+      `M:3 mismatch: DOM=${domVal} API=${expected} diff=${diff} tol=${tol}`,
     ).toBeLessThan(tol);
   });
 

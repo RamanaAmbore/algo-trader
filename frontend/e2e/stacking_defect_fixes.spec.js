@@ -1092,13 +1092,15 @@ test.describe('Functional — InfoHint popup z-index outranks NavBreakdown (real
     const infoZ = await infoPopout.evaluate((el) => Number(getComputedStyle(el).zIndex));
     await pChip.click(); // dismiss before opening the breakdown panel
 
-    // Open the C value's NavBreakdown panel and read its overlay's
+    // Open the M value's NavBreakdown panel and read its overlay's
     // z-index (`.ps-breakdown-panel` itself sets no z-index of its own —
     // it inherits the overlay's stacking context, calc(var(--z-dropdown) - 1) = 19999).
-    const cValue = page.locator('.ps-strip .ps-k-c')
+    // 2026-12: was the C pill (.ps-k-c, now removed — folded into M's 3rd
+    // value); any breakdown-opening pill works equally well for this check.
+    const mValue = page.locator('.ps-strip .ps-k-m')
       .locator('xpath=following-sibling::span[1][contains(@class, "ps-agg-v")]')
       .first();
-    await cValue.click();
+    await mValue.click();
     const breakdown = page.locator('.ps-breakdown-panel');
     const breakdownVisible = await breakdown.isVisible({ timeout: 5000 }).catch(() => false);
     if (!breakdownVisible) {

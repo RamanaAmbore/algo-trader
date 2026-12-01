@@ -19,8 +19,9 @@
   import { bookChanged } from '$lib/data/bookChanged';
   import { authStore, visibleInterval } from '$lib/stores';
   import {
-    positionsStore, holdingsStore, fundsStore, getFillWatchIntervalMs,
+    positionsStore, holdingsStore, pulseHoldingsStore, fundsStore, getFillWatchIntervalMs,
   } from '$lib/data/marketDataStores.svelte.js';
+  import { portfolioAggregates } from '$lib/data/portfolioStore.svelte.js';
   import { pollOrderFillWatch } from '$lib/data/orderFillPoller.js';
   import SymbolPanel from '$lib/SymbolPanel.svelte';
   import SymbolContextMenu from '$lib/SymbolContextMenu.svelte';
@@ -89,7 +90,6 @@
     buildPnlByAccountMonthParams, normalizePnlByAccountMonthResponse,
     buildFlatRows, buildTotalsRow, formatMonthLabel, HIST_PNL_SEGMENTS,
   } from '$lib/data/historicalPnlByMonth.js';
-  import { positionUnrealizedOnly } from '$lib/data/nav.js';
   // agAggFmt is the theme-agnostic '—'-for-null / aggCompact valueFormatter
   // (pure function, no DOM/theme coupling) already used by NavBreakdown —
   // reused here verbatim instead of duplicating it, so the historical
@@ -284,15 +284,10 @@
   async function _refreshPerf() {
     _perfRefreshing = true;
     try {
-      // 2026-12-01 (operator: "only historical with the last refresh") —
-      // an explicit manual refresh must also re-snapshot Realized/Unrealized
-      // together, not just `rawPositions`/`rawHoldings`, or "last refresh"
-      // would silently mean "page load" instead of what the operator just
-      // clicked. SEQUENCED, not parallel: `_loadRealizedSinceInception`
-      // ends by snapshotting Unrealized from `rawPositions`/`rawHoldings`
-      // (see its own comment) -- it must run AFTER `loadAll` has finished
-      // writing those, never racing it, or Unrealized could snapshot the
-      // stale pre-refresh values instead of what this refresh just fetched.
+      // An explicit manual refresh also re-fetches the historical Realized
+      // total, not just this page's own grids — Unrealized needs no
+      // explicit refresh call here since it's a live read from the shared
+      // `portfolioAggregates` store (see `_realizedTotal`'s own comment).
       await loadAll({ fresh: true });
       await _loadRealizedSinceInception();
     } finally { _perfRefreshing = false; }
@@ -1510,6 +1505,13 @@
       if (hFulfilled) holdingsStore.ingest(h);
       if (pFulfilled) positionsStore.ingest(p);
       if (fFulfilled) fundsStore.ingest(f);
+      // 2026-12-01 — also feed `pulseHoldingsStore` (the `md.pulse.holdings`
+      // key `portfolioAggregates`'s Unrealized/NavStrip-H-pill figures read
+      // from), using the SAME already-fetched `h` response — no second
+      // network round-trip. `/performance` is a public page outside the algo
+      // layout, so nothing else here would ever otherwise feed this store,
+      // leaving Unrealized's holdings leg permanently null.
+      if (hFulfilled) pulseHoldingsStore.ingest(h);
       applyData(h, p, f, nb);
     } catch (e) {
       error = e.message || 'Failed to load data';
@@ -1595,11 +1597,11 @@
     }
 
     await loadAll();
-    // Sequenced, not a racing independent effect (2026-12-01 fix) — must
-    // run AFTER `rawPositions`/`rawHoldings` are populated by the line
-    // above, or the Unrealized snapshot it takes (see
-    // `_snapshotUnrealizedTotal`'s own comment) would freeze at 0/empty
-    // instead of the real just-loaded data.
+    // Kicks off the historical Realized fetch once on mount (fire-and-forget
+    // — not awaited, this page's own grids don't depend on it). Unrealized
+    // itself no longer depends on this page's `loadAll()` timing at all —
+    // it's a live read from the shared `portfolioAggregates` store (see
+    // `_realizedTotal`'s own comment above).
     _loadRealizedSinceInception();
 
     unsub = createPerformanceSocket((msg) => {
@@ -1841,27 +1843,6 @@
   // missing-vs-zero convention this codebase uses everywhere else).
   let _realizedSinceInception = $state(/** @type {number|null} */ (null));
 
-  // 2026-12-01 (operator: "realized can include today's closed positions
-  // too") — `grand_net_total` above is synced from the broker P&L ledger
-  // once daily (05:30 IST); a position closed earlier TODAY has not
-  // synced yet, so its own `realised` leg is currently invisible in BOTH
-  // figures: not here (hasn't synced), and deliberately excluded from
-  // Unrealized by `positionUnrealizedOnly()` (see that function's own
-  // docstring on avoiding eventual double-counting once a trade DOES
-  // sync). Bridges that gap: sum today's already-closed (qty === 0)
-  // positions' own realised P&L straight from the live book, add it on
-  // top of the historical total. Operator-accepted tradeoff, explicitly
-  // confirmed: this can briefly double-count against tomorrow's sync for
-  // the same trade (one day's overlap window, not avoided on purpose —
-  // simplicity over a perfect non-overlap guarantee).
-  //
-  // Snapshotted (NOT a live `$derived`) in `_snapshotUnrealizedTotal`
-  // below, same moment and same reason as Unrealized itself — Realized
-  // and Unrealized must refresh together, at the same cadence, or one
-  // ticking live next to the other frozen would just move the
-  // inconsistency this whole fix is about rather than remove it.
-  let _realizedTotal = $state(/** @type {number|null} */ (null));
-
   async function _loadRealizedSinceInception() {
     try {
       const resp = await fetchHistoryPnlByAccountMonth({});
@@ -1871,52 +1852,25 @@
       // Keep the last good value — a transient failure must not blank
       // an already-shown figure (Staleness indicator freeze rule).
     }
-    // Snapshot Unrealized at this SAME moment — see `_snapshotUnrealizedTotal`'s
-    // own comment for why this must not be a continuously-live `$derived`.
-    // Runs regardless of whether the fetch above succeeded or failed, so a
-    // transient historical-fetch error never also stalls Unrealized's own
-    // refresh.
-    _snapshotUnrealizedTotal();
   }
 
-  // Unrealized side of the same split — mark-to-market on everything
-  // still open, firm-wide (deliberately NOT filtered by
-  // `selectedAccounts`, same reasoning as `_realizedSinceInception`
-  // above). Holdings carry no separate realised/unrealised fields at
-  // all (a CNC holding's whole `pnl` is unrealised by definition until
-  // sold, at which point the sold qty becomes a positions row — see
-  // "Holdings sold -> P&L splits between holdings and positions" in
-  // CLAUDE.md), so every holdings row's full `pnl` counts. Positions
-  // use the shared `positionUnrealizedOnly()` (nav.js) — see its own
-  // docstring for why `unrealised` alone, never `pnl`.
-  //
-  // 2026-12-01 (operator: "make sure realized and unrealized only
-  // historical with the last refresh") — this used to be a plain
-  // `$derived`, continuously recomputing from live `rawPositions`/
-  // `rawHoldings` on every fill/poll/websocket update `loadAll()`
-  // triggers, while `_realizedSinceInception` beside it only updates
-  // once per `_loadRealizedSinceInception()` call. That mismatch meant
-  // Unrealized silently ticked live next to a genuinely historical
-  // Realized figure. Now a frozen `$state` snapshot, recomputed in the
-  // SAME function/moment as `_realizedSinceInception` (below), so both
-  // halves of the Realized/Unrealized split update together, at the
-  // same "last refresh" cadence, and neither ticks live in between.
-  let _unrealizedTotal = $state(0);
-
-  function _snapshotUnrealizedTotal() {
-    _unrealizedTotal =
-      rawPositions.reduce((s, r) => s + positionUnrealizedOnly(r), 0)
-      + rawHoldings.reduce((s, r) => s + (Number(r.pnl) || 0), 0);
-    // Today's already-closed (qty === 0) positions' own realised P&L —
-    // see `_realizedTotal`'s own comment above for why this bridges the
-    // historical-sync lag. Folded into the SAME snapshot as Unrealized,
-    // not a separate live `$derived`, so both halves of the split stay
-    // on one cadence.
-    const _todaysClosedRealized = rawPositions
-      .filter((r) => Number(r.quantity ?? 0) === 0)
-      .reduce((s, r) => s + (Number(r.realised) || Number(r.pnl) || 0), 0);
-    _realizedTotal = _realizedSinceInception == null ? null : _realizedSinceInception + _todaysClosedRealized;
-  }
+  // 2026-12-01 (operator: "the values should come from store to keep
+  // them in sync as much as possible" + "make sure the numbers are
+  // consistent across the surfaces including navstrip, dashboard,
+  // pulse, etc") — Unrealized and "today's closed positions' realised
+  // P&L" now live in the SHARED `portfolioAggregates` store
+  // (`$lib/data/portfolioStore.svelte.js`), not computed locally from
+  // this page's own `rawPositions`/`rawHoldings`. Any other surface
+  // reading the same two getters can never silently drift from this
+  // page's own numbers — see that file's own comment on both getters
+  // for the full rationale (today's-close sync-lag bridge, the
+  // accepted overlap tradeoff, and why `positionUnrealizedOnly()` is
+  // used rather than a position's raw `pnl`).
+  const _realizedTotal = $derived(
+    _realizedSinceInception == null
+      ? null
+      : _realizedSinceInception + portfolioAggregates.todaysClosedRealized
+  );
 
   async function _loadHistoricalPnl() {
     const gen = ++_histReqGen;
@@ -2207,7 +2161,7 @@
        the visitor is authenticated as partner, designated, or admin. Hidden
        silently for anonymous / demo sessions (fetchMyNav → 401 → swallowed).
        Not rendered on the algo dashboard (compactHeader=true). -->
-  <NavCard realizedSinceInception={_realizedTotal} unrealizedTotal={_unrealizedTotal} />
+  <NavCard realizedSinceInception={_realizedTotal} unrealizedTotal={portfolioAggregates.unrealizedTotal} />
 {/if}
 
 {#if !compactHeader}

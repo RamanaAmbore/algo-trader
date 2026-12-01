@@ -34,7 +34,7 @@
  *            Exp P&L is derived exactly once in portfolioStore, not per-surface.
  *   Reuse — _reduceStoreExpRows / positionExpPnl / expPnlRows are the single
  *            shared implementation both NavStrip and Snapshot consume.
- *   UX    — NavStrip P pill shows 3 values; Snapshot TOTAL row has a
+ *   UX    — NavStrip P pill shows 4 values; Snapshot TOTAL row has a
  *            .byund-row-total element with numeric cells.
  *
  * Run:
@@ -127,24 +127,24 @@ test.describe('NavStrip P pill — structure', () => {
     await loginAsAdmin(page);
   });
 
-  test('P pill has 3 slash-separated values on /pulse', async ({ page }) => {
+  test('P pill has 4 slash-separated values on /pulse', async ({ page }) => {
     await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded' });
     const strip = page.locator('.ps-strip');
     await expect(strip).toBeVisible({ timeout: TIMEOUT });
     const pPill = strip.locator('.ps-agg').first();
     await expect(pPill).toBeVisible({ timeout: TIMEOUT });
     const vals = pPill.locator('.ps-agg-v');
-    await expect(vals).toHaveCount(3, { timeout: TIMEOUT });
+    await expect(vals).toHaveCount(4, { timeout: TIMEOUT });
   });
 
-  test('P pill has 3 slash-separated values on /admin/derivatives', async ({ page }) => {
+  test('P pill has 4 slash-separated values on /admin/derivatives', async ({ page }) => {
     await page.goto(`${BASE}/admin/derivatives`, { waitUntil: 'domcontentloaded' });
     const strip = page.locator('.ps-strip');
     await expect(strip).toBeVisible({ timeout: TIMEOUT });
     const pPill = strip.locator('.ps-agg').first();
     await expect(pPill).toBeVisible({ timeout: TIMEOUT });
     const vals = pPill.locator('.ps-agg-v');
-    await expect(vals).toHaveCount(3, { timeout: TIMEOUT });
+    await expect(vals).toHaveCount(4, { timeout: TIMEOUT });
   });
 });
 
@@ -182,7 +182,7 @@ test.describe('Snapshot TOTAL row — structure', () => {
     // Both surfaces rendered in same DOM — no async gap possible
     const pPill   = strip.locator('.ps-agg').first();
     const pVals   = pPill.locator('.ps-agg-v');
-    await expect(pVals).toHaveCount(3, { timeout: TIMEOUT });
+    await expect(pVals).toHaveCount(4, { timeout: TIMEOUT });
   });
 });
 

@@ -29,7 +29,7 @@ test.describe('NavStrip P pill — Day P&L', () => {
     await page.goto('/dashboard');
 
     // Wait for PositionStrip to mount (renders the P pill)
-    // The P pill is a .ps-agg span containing 3 slots (P / Lifetime / Expiry)
+    // The P pill is a .ps-agg span containing 4 slots (Day / Adjusted / Lifetime / Expiry)
     const pPill = page.locator('.ps-agg').first();
     await expect(pPill).toBeVisible({ timeout: TIMEOUT });
 

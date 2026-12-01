@@ -18,8 +18,8 @@
 import { browser } from '$app/environment';
 import { untrack } from 'svelte';
 import { symbolTickCount, getSnapshot, liveSnap } from '$lib/data/symbolStore.svelte.js';
-import { positionsStore, pulseHoldingsStore, fundsStore } from '$lib/data/marketDataStores.svelte.js';
-import { baseDayPnlForPosition, dayChangePct } from '$lib/data/nav.js';
+import { positionsStore, pulseHoldingsStore, fundsStore, getTheoreticalDailyLoss } from '$lib/data/marketDataStores.svelte.js';
+import { baseDayPnlForPosition, dayChangePct, positionUnrealizedOnly } from '$lib/data/nav.js';
 import { getUnderlyingSpot } from '$lib/data/underlyingSpotStore.svelte.js';
 import { resolveExpiryAnchor, legExtrinsicDisplay, positionExpPnl, positionExpPnlPieces, isExpiredHeldContract, expiredPositionExpPnl, expiredPositionExpPnlPieces } from '$lib/data/expiryPnl.js';
 import { decomposeSymbol } from '$lib/data/decomposeSymbol.js';
@@ -797,6 +797,8 @@ let _lastLivePositionsPnl    = /** @type {number|null} */ (null);
 let _lastLiveHoldingsTotal   = /** @type {number|null} */ (null);
 let _lastLiveHoldingsValue   = /** @type {number|null} */ (null);
 let _lastLongOptionsCashPaid = 0;
+let _lastPositionsUnrealizedLeg     = /** @type {number|null} */ (null);
+let _lastTodaysClosedRealized = /** @type {number|null} */ (null);
 // _lastLiveCashTotal / _lastMarginAvail / _lastMarginTotal (real-money
 // fix, 2026-09 NavStrip "₹0 margin for an extended period" incident):
 // REMOVED. The old freeze-to-last-remembered-scalar pattern held the
@@ -922,6 +924,71 @@ const _longOptionsCashPaid = $derived.by(() => {
   return s;
 });
 
+// 2026-12-01 (operator: "the values should come from store to keep them
+// in sync as much as possible" + "make sure the numbers are consistent
+// across the surfaces including navstrip, dashboard, pulse, etc") —
+// Unrealized (mark-to-market on everything still open) and today's
+// already-closed positions' own realised P&L (the operator's "realized
+// can include today's closed positions too" / "unrealized for added
+// positions also" requests), as SHARED, live getters here instead of
+// PerformancePage.svelte's own page-local computation — any surface
+// that reads these from `portfolioAggregates` can never silently drift
+// from another, since both read the identical reactive value.
+//
+// Unrealized: positions use the shared `positionUnrealizedOnly()`
+// (nav.js) — see its own docstring for why `unrealised` alone, never
+// `pnl` (avoids eventually double-counting a position's own realised
+// leg against Historical Performance's synced total once that trade
+// syncs in). Holdings reuse `_liveHoldingsTotal` (defined above) rather
+// than re-summing raw `h.pnl` independently — that derived already uses
+// live LTP when available, matching the NavStrip H pill exactly; a
+// second, parallel re-sum here would show a different number from the H
+// pill for the same book intraday. A CNC holding's whole P&L is
+// unrealised by definition until sold anyway (see "Holdings sold ->
+// P&L splits..." in CLAUDE.md), so no filtering is needed on that leg.
+//
+// Missing vs zero: each leg freezes independently via its OWN `_last*`
+// variable (never loaded == null, confirmed-flat == 0 — same convention
+// as every other getter in this file). The combined total is null
+// while EITHER leg has never loaded even once, so a consumer never
+// silently reads a positions-only (or holdings-only) partial sum as if
+// it were the whole figure.
+const _positionsUnrealizedLeg = $derived.by(() => {
+  // Tracked read — see _livePositionsPnl's comment above.
+  const posRows = positionsStore.value;
+  if (!posRows || positionsStore.meta?.degraded) return _lastPositionsUnrealizedLeg;
+  let s = 0;
+  for (const p of posRows) s += positionUnrealizedOnly(p);
+  _lastPositionsUnrealizedLeg = s;
+  return s;
+});
+const _unrealizedTotal = $derived.by(() => {
+  const posLeg = _positionsUnrealizedLeg;
+  const holdLeg = _liveHoldingsTotal;
+  return (posLeg == null || holdLeg == null) ? null : posLeg + holdLeg;
+});
+
+// Today's already-closed (qty === 0) positions' own realised P&L — the
+// broker P&L ledger sync (Kite Console/Dhan) runs once daily (05:30
+// IST), so a position closed earlier TODAY hasn't synced into
+// Historical Performance's `grand_net_total` yet, and is deliberately
+// excluded from `_unrealizedTotal` above (it's realised, not
+// unrealised). Without this, such a trade would be invisible in both
+// Realized and Unrealized until tomorrow's sync. Operator-accepted
+// tradeoff: this can briefly double-count against tomorrow's sync for
+// the same trade (one day's overlap window, not avoided on purpose).
+const _todaysClosedRealized = $derived.by(() => {
+  // Tracked read — see _livePositionsPnl's comment above.
+  const posRows = positionsStore.value;
+  if (!posRows || positionsStore.meta?.degraded) return _lastTodaysClosedRealized;
+  let s = 0;
+  for (const p of posRows) {
+    if (Number(p?.quantity ?? 0) === 0) s += (Number(p?.realised) || Number(p?.pnl) || 0);
+  }
+  _lastTodaysClosedRealized = s;
+  return s;
+});
+
 // Margin available (deployable) across all accounts.
 //
 // Real-money fix (2026-09): see _liveCashTotal's comment above — sums
@@ -972,4 +1039,25 @@ export const portfolioAggregates = {
   /** Total margin capacity (used + available) across all accounts. null when
    *  no funds poll has ever landed — see liveCashTotal's doc above. */
   get marginTotal()        { return _marginTotal;         },
+  /** Mark-to-market on everything still open (positions' unrealised leg +
+   *  `liveHoldingsTotal`, same live-LTP figure the H pill shows), firm-wide,
+   *  live. null while either leg has never loaded even once — never a
+   *  silent partial sum. Shared SSOT for PerformancePage's NavCard
+   *  "Unrealized" figure and any other surface needing this same concept —
+   *  read from here, never re-derive independently (2026-12-01, operator:
+   *  "the values should come from store to keep them in sync"). */
+  get unrealizedTotal()    { return _unrealizedTotal;      },
+  /** Today's already-closed (qty === 0) positions' own realised P&L — bridges
+   *  the once-daily broker-ledger sync lag so a same-day close isn't
+   *  invisible in both Realized and Unrealized until tomorrow. See this
+   *  getter's own `$derived` definition above for the accepted overlap
+   *  tradeoff. */
+  get todaysClosedRealized(){ return _todaysClosedRealized; },
+  /** Portfolio-wide theoretical Day P&L move (frozen-vol Black-Scholes/
+   *  Black-76 reprice since this morning's baseline) — `PositionsResponse.
+   *  theoretical_daily_loss`, published from the last successful
+   *  `positionsStore` fetch (see marketDataStores.svelte.js). null when
+   *  never published or the backend has nothing to report. Feeds
+   *  PositionStrip's "Adjusted Market Change" node (2026-12-01). */
+  get theoreticalDailyLoss(){ return getTheoreticalDailyLoss(); },
 };

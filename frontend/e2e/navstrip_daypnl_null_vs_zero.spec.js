@@ -135,10 +135,10 @@ test.describe('NavStrip — P∆/HD∆ pills render "—" (not 0) before the fir
     const pDelta = pPill.locator('.ps-agg-v').nth(0);
     await expect(pDelta).toHaveText('—', { timeout: TIMEOUT });
 
-    // H pill (Holdings) is the 4th .ps-agg (today / value / lifetime per
-    // the P/M/C/H pill-cluster layout documented in CLAUDE.md). Its first
-    // slot is the Day P&L (dispHoldingsToday).
-    const hPill = strip.locator('.ps-agg').nth(3);
+    // H pill (Holdings) is the 3rd .ps-agg (today / value / lifetime —
+    // 2026-12: the P/M/H pill-cluster layout, C folded into M's 3rd value,
+    // per CLAUDE.md). Its first slot is the Day P&L (dispHoldingsToday).
+    const hPill = strip.locator('.ps-agg').nth(2);
     const hDelta = hPill.locator('.ps-agg-v').nth(0);
     await expect(hDelta).toHaveText('—', { timeout: TIMEOUT });
 

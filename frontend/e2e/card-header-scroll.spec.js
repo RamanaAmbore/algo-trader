@@ -105,7 +105,7 @@ test.describe('Mobile viewport overflow — card headers and NavStrip', () => {
     );
   });
 
-  test('NavStrip has exactly 4 pills (P, M, C, H) visible on mobile', async ({ page }) => {
+  test('NavStrip has exactly 3 pills (P, M, H) visible on mobile', async ({ page }) => {
     await page.goto('/dashboard');
 
     // Wait for the strip to be visible.
@@ -113,10 +113,11 @@ test.describe('Mobile viewport overflow — card headers and NavStrip', () => {
     await strip.waitFor({ state: 'visible', timeout: TIMEOUT });
 
     // Count .ps-agg (pill) elements inside the strip.
+    // 2026-12: the standalone C pill was folded into M's 3rd value.
     const pillCount = await strip.locator('.ps-agg').count();
     expect(pillCount).toBe(
-      4,
-      `NavStrip should display exactly 4 pills (P, M, C, H), but found ${pillCount}`
+      3,
+      `NavStrip should display exactly 3 pills (P, M, H), but found ${pillCount}`
     );
 
     // Verify the strip height is still the fixed value (1.5rem = 24px).

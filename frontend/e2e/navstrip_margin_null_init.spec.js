@@ -21,13 +21,16 @@
  * the "no poll has landed yet" case the fix targets.
  *
  * The second, more subtle assertion covers the null-init trap found
- * during design review: `cashTotal = liveCashTotal + longOptionsCashPaid`
- * — if `liveCashTotal` were still coerced to 0 (the old bug, or a
- * regression reintroducing implicit `null + x` arithmetic), `cashTotal`
- * would silently render `longOptionsCashPaid` ALONE as "cash" — a
- * subtly WRONG non-dash number, not an obviously-missing one. A position
- * carrying a real long CE premium (`longOptionsCashPaid > 0`) is mocked
- * specifically so this trap has something non-zero to leak.
+ * during design review: before the 2026-09 fix, if `liveCashTotal` were
+ * still coerced to 0 (the old bug, or a regression reintroducing implicit
+ * `null + x` arithmetic), a `liveCashTotal + longOptionsCashPaid` sum
+ * would silently render `longOptionsCashPaid` ALONE as "cash" — a subtly
+ * WRONG non-dash number, not an obviously-missing one. (2026-12 update:
+ * PositionStrip no longer computes that sum at all — the former standalone
+ * C pill's `liveCashTotal` value is now the M pill's 3rd value, read
+ * directly with no `+ longOptionsCashPaid` term. The LONG_CE_POSITION mock
+ * and the "not '6K'" guard below are kept as a regression tripwire against
+ * that specific arithmetic ever being reintroduced on this slot.)
  *
  * Five quality dimensions:
  *  1. SSOT   — exercises the real positionsStore/fundsStore singletons
@@ -39,8 +42,8 @@
  *              "degraded mid-session poll" case.
  *  4. Reuse  — mirrors navstrip_degraded_fetch_freeze.spec.js's
  *              route-mock + `.ps-strip` DOM-locator pattern.
- *  5. UX     — asserts the exact operator-visible symptom class (M/C
- *              pills reading '—' vs a wrong non-dash number).
+ *  5. UX     — asserts the exact operator-visible symptom class (M pill's
+ *              3 values reading '—' vs a wrong non-dash number).
  *
  * Run:
  *   cd frontend && npx playwright test navstrip_margin_null_init --workers=1
@@ -114,10 +117,10 @@ async function installMocks(page) {
   });
 }
 
-test.describe('NavStrip — M/C pills render "—" (not ₹0 / NaN) before the first funds poll ever lands', () => {
+test.describe('NavStrip — M pill (incl. its 3rd/cash value) renders "—" (not ₹0 / NaN) before the first funds poll ever lands', () => {
   test.setTimeout(45_000);
 
-  test('margin + cash pills show em-dash placeholders, and cashTotal does not silently leak longOptionsCashPaid alone', async ({ page }) => {
+  test('margin + cash slots show em-dash placeholders, and the M pill cash value does not silently leak longOptionsCashPaid alone', async ({ page }) => {
     await loginAsAdmin(page);
 
     // Clear the persistent (localStorage) cache tier BEFORE any app script
@@ -143,28 +146,32 @@ test.describe('NavStrip — M/C pills render "—" (not ₹0 / NaN) before the f
 
     // Confirm the positions poll DID land (sanity check — proves the page
     // is actually live and reactive, not just frozen at initial markup).
-    const pLifetimeCell = strip.locator('.ps-agg').first().locator('.ps-agg-v').nth(1);
+    // P pill slot 2 (index 1) is the 2026-12 "Adjusted Market Change" stub
+    // (always '—' — see .ps-theo), so lifetime P&L is now slot 3 (index 2).
+    const pLifetimeCell = strip.locator('.ps-agg').first().locator('.ps-agg-v').nth(2);
     // aggCompact(475) → _decFmt(475) → |475| >= 100 → integer-collapse → "475".
     await expect(pLifetimeCell).toHaveText('475', { timeout: TIMEOUT });
 
-    // M pill = 2nd .ps-agg (Available / Total margin).
-    const mPill = strip.locator('.ps-agg').nth(1);
+    // M pill = 2nd .ps-agg (Available / Total margin / Available Cash —
+    // 2026-12: the cash value is folded in here from the now-removed
+    // standalone C pill).
+    const mPill  = strip.locator('.ps-agg').nth(1);
     const mAvail = mPill.locator('.ps-agg-v').nth(0);
     const mTotal = mPill.locator('.ps-agg-v').nth(1);
+    const mCash  = mPill.locator('.ps-agg-v').nth(2);
     await expect(mAvail).toHaveText('—', { timeout: TIMEOUT });
     await expect(mTotal).toHaveText('—', { timeout: TIMEOUT });
-
-    // C pill = 3rd .ps-agg (Live Cash / Total Cash incl. long-option premium).
-    const cPill = strip.locator('.ps-agg').nth(2);
-    const cLive  = cPill.locator('.ps-agg-v').nth(0);
-    const cTotal = cPill.locator('.ps-agg-v').nth(1);
-    await expect(cLive).toHaveText('—', { timeout: TIMEOUT });
-    // THE NULL-INIT TRAP: before the fix, `liveCashTotal + longOptionsCashPaid`
-    // with liveCashTotal coerced to 0 would render longOptionsCashPaid ALONE
-    // here (avg 120.5 × qty 50 = 6025 → aggCompact → "6K") instead of '—'.
-    await expect(cTotal).toHaveText('—', { timeout: TIMEOUT });
-    const cTotalText = (await cTotal.innerText()).trim();
-    expect(cTotalText, 'cashTotal must never silently render longOptionsCashPaid alone when liveCashTotal is null')
+    // THE NULL-INIT TRAP: before the 2026-09 fix, a `liveCashTotal +
+    // longOptionsCashPaid` sum with liveCashTotal coerced to 0 would render
+    // longOptionsCashPaid ALONE here (avg 120.5 × qty 50 = 6025 → aggCompact
+    // → "6K") instead of '—'. PositionStrip no longer forms that sum at all
+    // for this slot, but the guard stays as a tripwire against it coming back.
+    await expect(mCash).toHaveText('—', { timeout: TIMEOUT });
+    const mCashText = (await mCash.innerText()).trim();
+    expect(mCashText, 'M pill cash value must never silently render longOptionsCashPaid alone when liveCashTotal is null')
       .not.toBe('6K');
+
+    // No standalone C pill remains on the strip.
+    await expect(strip.locator('.ps-k-c')).toHaveCount(0);
   });
 });

@@ -1,5 +1,5 @@
 <script>
-  // Glanceable Pos / Day / Hold / Cash strip pinned under the algo navbar.
+  // Glanceable P&L / Margin+Cash / Holdings strip pinned under the algo navbar.
   // Data flows through marketDataStores (three-tier: memory → localStorage
   // → broker fetch). The stores are module-level singletons so a load()
   // here also populates /dashboard / NavCard without extra network calls.
@@ -61,7 +61,7 @@
   // heartbeat/poll-pulse gating (otherwise we'd wait up to 30s for the
   // next poll to notice the boundary crossed).
   let _breakdown = $state(
-    /** @type {{ open: boolean, slot: 'P'|'M'|'C'|'H', left: number, top: number }} */
+    /** @type {{ open: boolean, slot: 'P'|'M'|'H', left: number, top: number }} */
     ({ open: false, slot: 'P', left: 0, top: 0 })
   );
   let _mktTick = $state(0);
@@ -169,7 +169,7 @@
   // caching (Tier 1 memory / Tier 2 localStorage / Tier 3 broker fetch)
   // is handled inside each store. Concurrent calls are deduped by the
   // store (second caller awaits the same Promise).
-  /** @param {MouseEvent|KeyboardEvent} e @param {'P'|'M'|'C'|'H'} slot */
+  /** @param {MouseEvent|KeyboardEvent} e @param {'P'|'M'|'H'} slot */
   function _openBreakdown(e, slot) {
     const rect = /** @type {HTMLElement} */ (e.currentTarget).getBoundingClientRect();
     const PW = Math.min(25.2 * 16, window.innerWidth - 16); // 25.2rem popup width (−10%), clamped 16px inside viewport
@@ -328,9 +328,8 @@
   const flash = createTickFlash({ threshold: 0, durationMs: 300 });
 
   onMount(() => {
-    // Instruments cache feeds both the long-options premium derivation
-    // (lot_size for the C pill) and the expiry profit (slot 3) which
-    // needs findNearestFuture to resolve MCX option underlyings.
+    // Instruments cache feeds the expiry profit (slot 3), which needs
+    // findNearestFuture to resolve MCX option underlyings.
     //
     // _load() fires immediately so positions/holdings/funds paint from
     // broker without waiting for instruments. After instruments resolve,
@@ -384,15 +383,11 @@
 
   // P    = positions P&L lifetime (open + closed intraday).
   // M    = available margin summed across accounts.
-  // Cl   = live cash — decreases when option premium is debited
-  //        (this is what the operator checks before placing another
-  //        long-options order; if it's tight, the next premium
-  //        debit will fail).
-  // C    = Cl + cash debited to buy long options currently held
-  //        (i.e. cash you would have if every long option were
-  //        closed at its entry premium). Derived from the open
-  //        positions list: sum of `average_price × |quantity|` for
-  //        each long CE/PE row.
+  // Cash = live deployable cash (3rd value in the M pill, 2026-12
+  //        simplification — folded in from the now-removed standalone
+  //        C pill) — decreases when option premium is debited; this is
+  //        what the operator checks before placing another long-options
+  //        order (limits for buying options).
   // HD∆  = today's mark-to-market move on holdings (day_change_val).
   // Hld  = total unrealised P&L on holdings since entry.
   // H    = current holding value (cur_val sum across holdings).
@@ -473,6 +468,23 @@
   // tick delta anywhere in either slot.
   // Moved to portfolioAggregates (portfolioStore.svelte.js) — reads from SSOT.
   const _livePositionsPnl = $derived(portfolioAggregates.livePositionsPnl);
+
+  // P pill slot 2 — "Adjusted Market Change" (2026-12, operator request).
+  // THEORETICAL counterpart to slot 1's raw/actual Day P&L: the frozen-vol
+  // Black-Scholes/Black-76 reprice delta since this morning's baseline
+  // (backend: `theoretical_daily_loss` — `grammar.py:_portfolio_theoretical_loss_daily()`,
+  // built for the `loss-positions-total` guard redesign). Portfolio-wide
+  // (not per-position), matching this pill's own aggregate-across-accounts
+  // shape — F&O only, so it is blind to equity P&L and to vega moves
+  // (σ is frozen at this morning's value).
+  //
+  // Moved to portfolioAggregates (portfolioStore.svelte.js) — reads from
+  // SSOT. Wired 2026-12-01: `PositionsResponse.theoretical_daily_loss`,
+  // published from `positionsStore`'s own fetch. Null (not 0) while never
+  // published or the backend has nothing to report — renders '—', never a
+  // fabricated 0 (same rule as the other null-until-first-poll values on
+  // this strip).
+  const _theoDayPnl = $derived(portfolioAggregates.theoreticalDailyLoss);
   // Holdings day P&L SSOT: holdingsDayPnlStore is the module-level singleton
   // that aggregates at 4 Hz via symbolTickCount throttle, mirroring the
   // positionsDayPnlStore pattern. Replaces the former inline _liveHoldingsToday
@@ -637,41 +649,21 @@
   // Live cash — Kite's `avail.cash` (direct funds only — NOT Kite's
   // `avail.live_balance`, which is a different field that also includes
   // collateral) summed across accounts. Falls back to `cash` if the
-  // backend hasn't surfaced `live_cash` yet (older deploys).
+  // backend hasn't surfaced `live_cash` yet (older deploys). Rendered as
+  // the M pill's 3rd value (2026-12 simplification — folded in from the
+  // now-removed standalone C pill, so margin room and cash-buying-power
+  // read together at a glance: "what's my limit for buying another
+  // option right now").
   // Moved to portfolioAggregates (portfolioStore.svelte.js) — reads from SSOT.
   const liveCashTotal = $derived(portfolioAggregates.liveCashTotal);
-  // Cash debited on currently-held long options — derived from the
-  // positions list rather than Kite's `util.option_premium` (which
-  // mixes in adjustments + day's net debit, not just current open
-  // longs). For each long CE/PE row:
-  //
-  //   num_lots = quantity / lot_size
-  //   cash    = average_price × lot_size × num_lots
-  //
-  // We resolve lot_size from the instruments cache and compute
-  // num_lots + the per-lot premium explicitly. Mathematically this
-  // equals `average_price × quantity` (since quantity = lot_size ×
-  // num_lots after broker_apis applies the multiplier), but going
-  // through num_lots makes the formula match the operator's mental
-  // model ("4 lots of NIFTY 22000 PE at ₹180 = 4 × 50 × 180 = ₹36k")
-  // and gracefully handles any future broker adapter that surfaces
-  // qty in lots instead of contracts.
-  // Moved to portfolioAggregates (portfolioStore.svelte.js) — reads from SSOT.
-  const longOptionsCashPaid = $derived(portfolioAggregates.longOptionsCashPaid);
-  // Real-money fix (2026-09): liveCashTotal is now null (genuinely
-  // unknown — no funds poll has ever landed) rather than 0 on cold
-  // start/first-degraded-poll. `null + longOptionsCashPaid` would
-  // silently coerce to `longOptionsCashPaid` alone (JS treats `null` as
-  // 0 in `+`) and render a subtly-WRONG cash figure instead of an
-  // obviously-missing one — explicit null propagation instead.
-  const cashTotal = $derived(liveCashTotal == null ? null : liveCashTotal + longOptionsCashPaid);
 
   // Expiry profit and per-account map now come from positionsDerivedStore
   // (the unified 4 Hz SSOT). PositionStrip no longer computes these locally.
   // Margin: available (what's deployable) and total (used + avail = full
-  // capacity). Pill shows avail / total to match the operator's mental
-  // model "what room do I have, out of what I'd have if everything
-  // unlocked". Util % is no longer surfaced — total clarifies the same
+  // capacity). Pill shows avail / total / live cash to match the operator's
+  // mental model "what room do I have, out of what I'd have if everything
+  // unlocked, and what can I actually spend right now". Util % is no
+  // longer surfaced — total clarifies the same
   // signal without needing a percentage.
   // Moved to portfolioAggregates (portfolioStore.svelte.js) — reads from SSOT.
   const marginAvail = $derived(portfolioAggregates.marginAvail);
@@ -700,10 +692,10 @@
     _pollCycleStamp;
     untrack(() => {
       flash.update('P',    _livePositionsPnl);
+      flash.update('Pt',   _theoDayPnl);
       flash.update('PE',   positionsDerivedStore.expiryTotal);
       flash.update('M',    marginAvail);
       flash.update('Mt',   marginTotal);
-      flash.update('Cp',   cashTotal);
       flash.update('Cash', liveCashTotal);
       flash.update('Pd',   dispPositionsToday);
       flash.update('HDd',  dispHoldingsToday);
@@ -793,7 +785,7 @@
   <span class="ps-agg">
     <span class="ps-agg-k ps-k-p"><InfoHint popup panel label="P" accentColor="#fbbf24"
       title="P — Positions P&L"
-      text="<b>Day P&L:</b> (realised + unrealised) − prior settlement snapshot, all accounts.<br><br><b>Lifetime P&L:</b> Cumulative since position opened. Includes realised + unrealised.<br><br><b>Expiry P&L:</b> Projected F&O value at expiry — intrinsic value (option payoff at spot, or spot itself for futures) minus cost basis, plus any realised P&L on the position." /></span>
+      text="<b>Day P&L:</b> (realised + unrealised) − prior settlement snapshot, all accounts.<br><br><b>Adjusted Market Change:</b> Theoretical F&O-only counterpart to Day P&L — frozen-vol (Black-Scholes/Black-76) reprice delta since this morning's baseline. Blind to equity P&L and to vega (volatility) moves, since the vol input is frozen at this morning's value.<br><br><b>Lifetime P&L:</b> Cumulative since position opened. Includes realised + unrealised.<br><br><b>Expiry P&L:</b> Projected F&O value at expiry — intrinsic value (option payoff at spot, or spot itself for futures) minus cost basis, plus any realised P&L on the position." /></span>
     <span class={'ps-agg-v ' + (dispPositionsToday > 0 ? 'ps-pos' : dispPositionsToday < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pd')}
       style="cursor:pointer"
       role="button"
@@ -802,6 +794,18 @@
       onclick={(e) => _openBreakdown(e, 'P')}
       onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'P')}
       >{fmtMoney(dispPositionsToday)}</span
+    ><span class="ps-agg-sep">|</span
+    ><!-- Adjusted Market Change — THEORETICAL (frozen-vol reprice), distinct
+         from the raw/actual Day P&L to its left. .ps-theo signals
+         "theoretical, not actual" without borrowing another pill's hue.
+         STUB (2026-12): _theoDayPnl is null until a companion backend
+         change exposes the real field — renders '—', never a fabricated 0. -->
+    ><span class={'ps-agg-v ps-theo ' + (_theoDayPnl > 0 ? 'ps-pos' : _theoDayPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pt')}
+      style="cursor:pointer" role="button" tabindex="0"
+      title="Adjusted Market Change — theoretical, F&O only (not yet wired to live data)"
+      onclick={(e) => _openBreakdown(e, 'P')}
+      onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'P')}
+      >{fmtMoney(_theoDayPnl)}</span
     ><span class="ps-agg-sep">|</span
     ><span class={'ps-agg-v ' + (_livePositionsPnl > 0 ? 'ps-pos' : _livePositionsPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('P')}
       style="cursor:pointer" role="button" tabindex="0"
@@ -816,12 +820,15 @@
       >{fmtMoney(positionsDerivedStore.expiryTotal)}</span
     >
   </span>
-  <!-- Margin pill: available / total (used + avail). Operator wants the
-       "room I have / full capacity" framing rather than util %. -->
+  <!-- Margin pill: available / total (used + avail) / available cash for
+       buying options (2026-12: folded in from the now-removed standalone
+       C pill — this is the figure that tells the operator their limits
+       for buying options). Operator wants the "room I have / full
+       capacity" framing rather than util %. -->
   <span class="ps-agg">
     <span class="ps-agg-k ps-k-m"><InfoHint popup panel label="M" accentColor="#a78bfa"
       title="M — Margin"
-      text="<b>Available:</b> Cash deployable for new orders = Total − used margin. Updated after every fill.<br><br><b>Total:</b> Full collateral across all accounts = Available + margin blocked for open positions." /></span>
+      text="<b>Available:</b> Cash deployable for new orders = Total − used margin. Updated after every fill.<br><br><b>Total:</b> Full collateral across all accounts = Available + margin blocked for open positions.<br><br><b>Cash:</b> Live deployable cash (buying power) — this tells you your limits for buying options right now." /></span>
     <span class={'ps-agg-v ' + (marginAvail > 0 ? 'ps-margin' : marginAvail < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('M')}
       style="cursor:pointer" role="button" tabindex="0"
       onclick={(e) => _openBreakdown(e, 'M')}
@@ -833,32 +840,12 @@
       onclick={(e) => _openBreakdown(e, 'M')}
       onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'M')}
       >{fmtMoney(marginTotal)}</span
-    >
-  </span>
-  <!-- Cash pill: available (CA, deployable now) / total (incl. premium
-       tied up in long options). Avail-first matches the M pill's
-       framing. Canonical labels (Bloomberg PRTU, IBKR Portfolio):
-         CA = Cash Available — nets realised P&L, premium debits,
-              blocked margin per broker books.
-         C  = Total Cash    = CA + Σ(avg × qty for long CE/PE)
-       Per-broker drift in how realised M2M is folded into avail.cash
-       is documented in the audit memo; if the sum diverges from broker
-       apps, the Dhan/Groww adapter math is the first place to look. -->
-  <span class="ps-agg">
-    <span class="ps-agg-k ps-k-c"><InfoHint popup panel label="C" accentColor="#38bdf8"
-      title="C — Cash"
-      text="<b>Cash Available (CA):</b> Live deployable cash. Nets realised P&L + long option premiums paid.<br><br><b>Total Cash:</b> CA + premium tied up in long options (recoverable if closed)." /></span>
-    <span class={'ps-agg-v ' + (liveCashTotal > 0 ? 'ps-cash' : liveCashTotal < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Cash')}
-      style="cursor:pointer" role="button" tabindex="0"
-      onclick={(e) => _openBreakdown(e, 'C')}
-      onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'C')}
-      >{fmtMoney(liveCashTotal)}</span
     ><span class="ps-agg-sep">|</span
-    ><span class={'ps-agg-v ' + (cashTotal > 0 ? 'ps-cash-dim' : cashTotal < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Cp')}
+    ><span class={'ps-agg-v ' + (liveCashTotal > 0 ? 'ps-cash' : liveCashTotal < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Cash')}
       style="cursor:pointer" role="button" tabindex="0"
-      onclick={(e) => _openBreakdown(e, 'C')}
-      onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'C')}
-      >{fmtMoney(cashTotal)}</span
+      onclick={(e) => _openBreakdown(e, 'M')}
+      onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'M')}
+      >{fmtMoney(liveCashTotal)}</span
     >
   </span>
   <span class="ps-agg">
@@ -899,7 +886,6 @@
           <span class="ps-bd-title">
             {_breakdown.slot === 'P' ? 'Positions P&L'
               : _breakdown.slot === 'M' ? 'Margin'
-              : _breakdown.slot === 'C' ? 'Cash'
               : 'Holdings'}
           </span>
           <button class="ps-bd-close" onclick={() => (_breakdown.open = false)} aria-label="Close">×</button>
@@ -1076,7 +1062,6 @@
   /* Per-pill label accent — each pill identifier gets its own hue */
   .ps-k-p { color: var(--c-action); }           /* P — amber  */
   .ps-k-m { color: var(--algo-violet); }        /* M — violet */
-  .ps-k-c { color: var(--algo-sky); }           /* C — sky    */
   .ps-k-h { color: var(--algo-cyan); }          /* H — cyan   */
   .ps-agg-v {
     font-size: var(--fs-lg);
@@ -1098,17 +1083,30 @@
   .ps-pos-dim { color: var(--algo-green-text); }   /* slot 2 of paired P&L — pastel green */
   .ps-neg-dim { color: var(--algo-red-text); }     /* slot 2 of paired P&L — pastel red   */
   .ps-flat    { color: var(--algo-slate); }
-  /* Negative cash (margin debt) flips to red via .ps-neg. */
-  .ps-cash     { color: #7dd3fc; }                        /* slot 1: available (bright sky) */
-  .ps-cash-dim { color: var(--algo-sky-text); }           /* slot 2: total incl. premiums (pastel sky) */
+  /* Negative cash (margin debt) flips to red via .ps-neg. Reused by the M
+     pill's 3rd value (available cash) and the H pill's value slot — both
+     are non-directional magnitudes, same bright-sky hue. */
+  .ps-cash     { color: #7dd3fc; }
   /* Margin capacity — violet, clearly distinct from cash sky-blue. */
   .ps-margin     { color: var(--algo-violet); }           /* slot 1: available (bright violet) */
   .ps-margin-dim { color: var(--algo-violet-text); }      /* slot 2: total capacity (pastel violet) */
   /* Expiry profit — amber action palette; signals a time-bound outcome. */
   .ps-exp  { color: var(--c-action); }
+  /* Adjusted Market Change (P pill slot 2) — THEORETICAL, distinct from
+     the raw/actual Day P&L beside it. Italic + a dashed underline signal
+     "model estimate" without borrowing another pill's hue (amber/violet/
+     sky/cyan are all already spoken for). Sign-aware color (ps-pos/ps-neg/
+     ps-flat) still applies once the real value is wired. */
+  .ps-theo {
+    font-style: italic;
+    text-decoration: underline dashed;
+    text-decoration-color: currentColor;
+    text-underline-offset: 2px;
+    opacity: 0.85;
+  }
 
-  /* InfoHint inside pill label — inherit the pill hue so P/M/C/H
-     keep their amber/violet/sky/cyan accent. Strip the chip's own
+  /* InfoHint inside pill label — inherit the pill hue so P/M/H
+     keep their amber/violet/cyan accent. Strip the chip's own
      circular styling: it renders as a plain colored letter. */
   .ps-agg-k :global(.info-btn) {
     color: inherit;

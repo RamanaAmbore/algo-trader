@@ -70,7 +70,7 @@ function parseAggCompact(str) {
  * Read the three values from a `.ps-agg` pill span.
  * Returns [slot1, slot2, slot3] as raw numbers (null when not found / dash).
  * @param {import('@playwright/test').Page} page
- * @param {number} pillIndex  0-based index among .ps-agg elements (P=0, M=1, C=2, H=3)
+ * @param {number} pillIndex  0-based index among .ps-agg elements (P=0, M=1, H=2 — 2026-12: C folded into M's 3rd value)
  */
 async function readPillSlots(page, pillIndex) {
   const vals = await page.locator('.ps-agg').nth(pillIndex).locator('.ps-agg-v').allInnerTexts();
@@ -137,7 +137,7 @@ test.describe('NavStrip consistency with MarketPulse TOTAL rows', () => {
     await page.waitForTimeout(1_500);
 
     // Read P pill slots [day, lifetime, expiry]
-    const [_pDay, pLifetime, _pExpiry] = await readPillSlots(page, 0);
+    const [_pDay, _pTheo, pLifetime, _pExpiry] = await readPillSlots(page, 0);
     expect(pLifetime, 'P slot 2 must parse to a number').not.toBeNull();
 
     // Read Positions TOTAL row 'pnl' cell from the ag-Grid.
@@ -169,7 +169,7 @@ test.describe('NavStrip consistency with MarketPulse TOTAL rows', () => {
 
     await page.waitForTimeout(1_500);
 
-    const [pDay, _pLifetime, _pExpiry] = await readPillSlots(page, 0);
+    const [pDay, _pTheo, _pLifetime, _pExpiry] = await readPillSlots(page, 0);
     expect(pDay, 'P slot 1 must parse to a number').not.toBeNull();
 
     const gridTotalDayPnl = await readGridTotalCell(posGrid, 'day_pnl');
@@ -192,7 +192,7 @@ test.describe('NavStrip consistency with MarketPulse TOTAL rows', () => {
     await injectSession(page, _session);
     await page.goto('/pulse');
 
-    const hPill = page.locator('.ps-agg').nth(3);  // H is the 4th pill (0-indexed)
+    const hPill = page.locator('.ps-agg').nth(2);  // H is the 3rd pill (0-indexed; 2026-12: C folded into M)
     await expect(hPill).toBeVisible({ timeout: 20_000 });
 
     const holdGrid = page.locator('.mp-bucket-holdings').first();
@@ -210,7 +210,7 @@ test.describe('NavStrip consistency with MarketPulse TOTAL rows', () => {
     await page.waitForTimeout(1_500);
 
     // H pill: [today, holdingsValue, holdingsLifetimePnl]
-    const [_hDay, hValue, hLifetime] = await readPillSlots(page, 3);
+    const [_hDay, hValue, hLifetime] = await readPillSlots(page, 2);
     expect(hValue,    'H slot 2 (value) must parse').not.toBeNull();
     expect(hLifetime, 'H slot 3 (lifetime) must parse').not.toBeNull();
 

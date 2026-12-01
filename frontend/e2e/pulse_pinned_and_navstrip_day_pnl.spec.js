@@ -306,7 +306,7 @@ test.describe('Bug 2 — P slot 1 not frozen to 0 after cross-page nav', () => {
     ).toBe(false);
   });
 
-  test('P pill has all 3 values after navigating derivatives → pulse → derivatives', async ({ page }) => {
+  test('P pill has all 4 values after navigating derivatives → pulse → derivatives', async ({ page }) => {
     // Cross-page navigation stress test
     await page.goto(`${BASE}/admin/derivatives`, { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(2_000);
@@ -316,13 +316,13 @@ test.describe('Bug 2 — P slot 1 not frozen to 0 after cross-page nav', () => {
     await expect(strip).toBeVisible({ timeout: TIMEOUT });
     const pPill = strip.locator('.ps-agg').first();
     const vals  = pPill.locator('.ps-agg-v');
-    await expect(vals).toHaveCount(3, { timeout: TIMEOUT });
+    await expect(vals).toHaveCount(4, { timeout: TIMEOUT });
 
-    // Navigate back to derivatives — strip must still show 3 slots
+    // Navigate back to derivatives — strip must still show 4 slots
     await page.goto(`${BASE}/admin/derivatives`, { waitUntil: 'domcontentloaded' });
     const strip2 = page.locator('.ps-strip');
     await expect(strip2).toBeVisible({ timeout: TIMEOUT });
-    await expect(strip2.locator('.ps-agg').first().locator('.ps-agg-v')).toHaveCount(3, { timeout: TIMEOUT });
+    await expect(strip2.locator('.ps-agg').first().locator('.ps-agg-v')).toHaveCount(4, { timeout: TIMEOUT });
   });
 });
 
@@ -344,7 +344,7 @@ test.describe('Mobile — pinned card + P pill on 390px', () => {
     const pPill = strip.locator('.ps-agg').first();
     await expect(pPill).toBeVisible({ timeout: 40_000 });
     const vals = pPill.locator('.ps-agg-v');
-    await expect(vals).toHaveCount(3, { timeout: 40_000 });
+    await expect(vals).toHaveCount(4, { timeout: 40_000 });
   });
 
   test('strip does not overflow viewport on 390px', async ({ page }) => {

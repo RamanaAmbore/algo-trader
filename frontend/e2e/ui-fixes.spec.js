@@ -9,10 +9,11 @@
  *    timestamp button (`.algo-ts`) toggles when clicked; clicking empty space
  *    in `.page-header` does NOTHING
  * 3. Conn tab border — `.lp-conn-row` elements now have `border-bottom-style: solid`
- * 4. NavBreakdown slot-specific tables — P/M/C/H slots show different column headers:
+ * 4. NavBreakdown slot-specific tables — P/M/H slots show different column headers
+ *    (2026-12: the standalone C slot, as triggered from PositionStrip's own pills,
+ *    was folded into M's 3rd column — see test 4c below):
  *    - P: "Day P&L", "Lifetime P&L" (no generic "NAV")
- *    - M: "Avail Margin", "Total Margin" (or similar)
- *    - C: "Live Cash", "Total Cash" (or similar)
+ *    - M: "Avail Margin", "Total Margin", "Cash" (available cash, folded in)
  *    - H: "Today MTM", "Value", "Lifetime" (or similar holdings columns)
  *
  * Quality dimensions:
@@ -271,7 +272,7 @@ test.describe('UI fixes — mobile page-header height, no click zone, conn tab b
     }
   });
 
-  test('4c. NavBreakdown C slot shows cash columns', async ({ page }) => {
+  test('4c. NavBreakdown M slot also shows an Available Cash column (2026-12: folded from the removed C pill)', async ({ page }) => {
     await page.goto('/pulse');
 
     const strip = page.locator('.ps-strip');
@@ -281,13 +282,16 @@ test.describe('UI fixes — mobile page-header height, no click zone, conn tab b
       return;
     }
 
-    // Click C slot value
-    const cValue = page.locator('.ps-strip .ps-k-c')
+    // The standalone C pill (.ps-k-c) is gone from PositionStrip.
+    await expect(page.locator('.ps-strip .ps-k-c')).toHaveCount(0);
+
+    // Click M slot value — its breakdown now carries the cash column too.
+    const mValue = page.locator('.ps-strip .ps-k-m')
       .locator('xpath=following-sibling::span[1][contains(@class, "ps-agg-v")]')
       .first();
 
-    if (await cValue.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await cValue.click();
+    if (await mValue.isVisible({ timeout: 3000 }).catch(() => false)) {
+      await mValue.click();
       await page.waitForTimeout(300);
 
       const popup = page.locator('.ps-breakdown-panel');
@@ -297,14 +301,15 @@ test.describe('UI fixes — mobile page-header height, no click zone, conn tab b
         return;
       }
 
-      // Check for cash-specific columns
+      // Check for the folded-in cash column alongside the margin columns.
       const headerText = await popup.textContent();
       if (headerText) {
-        expect(headerText).toMatch(/Live Cash|Total Cash|Cash/i, 'C slot popup should show cash columns');
-        console.log('[PASS] 4c: C slot popup shows cash columns');
+        expect(headerText).toMatch(/Margin/i, 'M slot popup should still show margin columns');
+        expect(headerText).toMatch(/Cash/i, 'M slot popup should also show the folded-in Available Cash column');
+        console.log('[PASS] 4c: M slot popup shows margin + cash columns');
       }
     } else {
-      console.log('[SKIP] 4c: No C-slot value visible');
+      console.log('[SKIP] 4c: No M-slot value visible');
     }
   });
 
@@ -413,5 +418,51 @@ test.describe('UI fixes — mobile page-header height, no click zone, conn tab b
     } else {
       console.log('[SKIP] 5b: No P-slot value visible');
     }
+  });
+
+  test('6. Dashboard Capital tab C panel is unchanged by the PositionStrip M/C fold (2026-12)', async ({ page }) => {
+    // Scope guard: dashboard's Capital tab mounts its OWN standalone
+    // <NavBreakdown activeSlot="C"> independent of PositionStrip's pills —
+    // the 2026-12 fold (C's value folded into PositionStrip's M pill) must
+    // never touch this panel. It should still render exactly 3 money
+    // columns (Live Cash / Collateral / Total Cash), not gain a margin
+    // column or lose a cash column.
+    await page.goto('/dashboard');
+    await page.waitForTimeout(2000);
+
+    const capTab = page.getByRole('tab', { name: 'Capital' });
+    const capTabVisible = await capTab.isVisible({ timeout: 10_000 }).catch(() => false);
+    if (!capTabVisible) {
+      console.log('[SKIP] 6: Capital tab not visible (no data or layout changed)');
+      return;
+    }
+    await capTab.click();
+    await page.waitForTimeout(500);
+
+    // "Cash & Funds" subheader marks the start of the C-slot NavBreakdown.
+    const cashHeader = page.locator('.bucket-subheader', { hasText: 'Cash & Funds' });
+    const cashHeaderVisible = await cashHeader.isVisible({ timeout: 5_000 }).catch(() => false);
+    if (!cashHeaderVisible) {
+      console.log('[SKIP] 6: Cash & Funds panel not visible (no data)');
+      return;
+    }
+
+    // The C-slot grid is the ag-Grid immediately following that subheader.
+    const cGrid = cashHeader.locator('xpath=following-sibling::*[contains(@class,"nav-bd-wrap")][1]');
+    const cGridVisible = await cGrid.isVisible({ timeout: 5_000 }).catch(() => false);
+    if (!cGridVisible) {
+      console.log('[SKIP] 6: C-slot NavBreakdown grid not rendered (no funds data)');
+      return;
+    }
+
+    const headerCells = cGrid.locator('.ag-header-cell-text');
+    // ag-Grid header text renders visually uppercased via CSS text-transform
+    // (innerText reflects the rendered case) — compare case-insensitively.
+    const headerTexts = (await headerCells.allInnerTexts()).map((t) => t.trim().toLowerCase());
+    expect(headerTexts, 'C panel must still have exactly Account/Live Cash/Collateral/Total Cash')
+      .toEqual(['account', 'live cash', 'collateral', 'total cash']);
+    expect(headerTexts.join(' ')).not.toMatch(/margin/i);
+
+    console.log('[PASS] 6: Dashboard Capital tab C panel unchanged —', headerTexts);
   });
 });

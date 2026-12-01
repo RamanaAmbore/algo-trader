@@ -23,7 +23,7 @@
  *   the close button's distance from the panel's true right edge.
  *
  * Verifies:
- *   1. Breakdown popup opens on pill click (P/M/C/H values).
+ *   1. Breakdown popup opens on pill click (P/M/H values — 2026-12: C folded into M).
  *   2. Close button's right edge is aligned with panel right edge minus
  *      the canonical header padding (0.85rem = ~13.6px at 16px root font).
  *   3. BrokerHealthBadge's close button has the same distance (consistency).
@@ -95,7 +95,7 @@ test.describe('NavStrip breakdown close-button gap — all four slots (2026-10-3
     };
   }
 
-  test('P/M/C/H slots all share the same close-button gap', async ({ page }) => {
+  test('P/M/H slots all share the same close-button gap', async ({ page }) => {
     test.setTimeout(60000);
     const strip = page.locator('.ps-strip');
     const stripVisible = await strip.isVisible({ timeout: 5000 }).catch(() => false);
@@ -105,7 +105,8 @@ test.describe('NavStrip breakdown close-button gap — all four slots (2026-10-3
     }
 
     const results = {};
-    for (const [slot, cls] of [['P', '.ps-k-p'], ['M', '.ps-k-m'], ['C', '.ps-k-c'], ['H', '.ps-k-h']]) {
+    // 2026-12: C pill removed (folded into M's 3rd value) — only P/M/H remain.
+    for (const [slot, cls] of [['P', '.ps-k-p'], ['M', '.ps-k-m'], ['H', '.ps-k-h']]) {
       results[slot] = await measureSlot(page, cls);
     }
 

@@ -2,8 +2,8 @@
  * NavStrip (PositionStrip) data-completeness spec.
  *
  * Verifies that:
- *   1. All four pills (P / M / C / H) are visible and contain non-blank
- *      values after login and data load.
+ *   1. All three pills (P / M / H — 2026-12: C folded into M's 3rd value)
+ *      are visible and contain non-blank values after login and data load.
  *   2. Each pill's first slot is non-zero (not blank / dash / "0") — confirms
  *      the strip is receiving data, not stuck in a blank/zero state.
  *   3. During closed hours, confirms the strip shows last-session snapshot
@@ -65,7 +65,7 @@ test.describe('NavStrip data completeness', () => {
     await ctx.close();
   });
 
-  test('all four pills are visible with non-blank first slot values', async ({ page }) => {
+  test('all three pills are visible with non-blank first slot values', async ({ page }) => {
     await injectSession(page, _session);
     await page.goto('/pulse');
 
@@ -80,25 +80,25 @@ test.describe('NavStrip data completeness', () => {
       return spans.length >= 4 && [...spans].some(s => (s.textContent || '').trim().length > 0);
     }, { timeout: 30_000 });
 
-    // All four pills must be present and visible.
+    // All three pills must be present and visible (2026-12: C pill folded
+    // into M as a 3rd value — see navstrip_margin_null_init.spec.js).
     const pills = page.locator('.ps-agg');
-    await expect(pills).toHaveCount(4, { timeout: 5_000 });
+    await expect(pills).toHaveCount(3, { timeout: 5_000 });
 
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       await expect(pills.nth(i)).toBeVisible();
     }
 
-    // Check pill keys (P, M, C, H) in order.
+    // Check pill keys (P, M, H) in order.
     const pillKeys = await page.locator('.ps-agg-k').allInnerTexts();
     expect(pillKeys[0]).toBe('P');
     expect(pillKeys[1]).toBe('M');
-    expect(pillKeys[2]).toBe('C');
-    expect(pillKeys[3]).toBe('H');
+    expect(pillKeys[2]).toBe('H');
 
     // Each pill must have at least one .ps-agg-v with a non-blank string.
     // We check the first slot (index 0) of each pill — most likely populated
     // when the strip has live data.
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       const firstVal = pills.nth(i).locator('.ps-agg-v').first();
       await expect(firstVal).not.toBeEmpty({ timeout: 10_000 });
       const text = await firstVal.innerText();
@@ -113,7 +113,7 @@ test.describe('NavStrip data completeness', () => {
     }
   });
 
-  test('P pill has three slash-separated values', async ({ page }) => {
+  test('P pill has four slash-separated values', async ({ page }) => {
     await injectSession(page, _session);
     await page.goto('/pulse');
 
@@ -125,16 +125,21 @@ test.describe('NavStrip data completeness', () => {
       return spans.length >= 4;
     }, { timeout: 30_000 });
 
-    // P pill (first .ps-agg) must have exactly 3 .ps-agg-v slots.
+    // P pill (first .ps-agg) must have exactly 4 .ps-agg-v slots — Day P&L,
+    // Adjusted Market Change (theoretical — .ps-theo, wired 2026-12-01 to
+    // PositionsResponse.theoretical_daily_loss), Lifetime P&L, Expiry P&L.
     const pPillVals = page.locator('.ps-agg').first().locator('.ps-agg-v');
-    await expect(pPillVals).toHaveCount(3, { timeout: 10_000 });
+    await expect(pPillVals).toHaveCount(4, { timeout: 10_000 });
 
-    // P pill must have exactly 2 .ps-agg-sep (slash) separators.
+    // P pill must have exactly 3 .ps-agg-sep (slash) separators.
     const pPillSeps = page.locator('.ps-agg').first().locator('.ps-agg-sep');
-    await expect(pPillSeps).toHaveCount(2, { timeout: 5_000 });
+    await expect(pPillSeps).toHaveCount(3, { timeout: 5_000 });
 
-    // All three slots must be non-blank.
-    for (let i = 0; i < 3; i++) {
+    // Slots 0, 2, 3 (Day/Lifetime/Expiry) must be non-blank. Slot 1
+    // (Adjusted Market Change) is a deliberate stub pending a companion
+    // backend change — it renders '—', not blank, so it IS covered by
+    // the loop below (an em-dash is non-blank text).
+    for (let i = 0; i < 4; i++) {
       const val = pPillVals.nth(i);
       const text = await val.innerText();
       expect(text.trim(), `P pill slot ${i + 1} is blank`).not.toBe('');
@@ -153,15 +158,16 @@ test.describe('NavStrip data completeness', () => {
       return spans.length >= 4;
     }, { timeout: 30_000 });
 
-    // H pill (fourth .ps-agg) must have exactly 3 .ps-agg-v slots.
-    const hPillVals = page.locator('.ps-agg').nth(3).locator('.ps-agg-v');
+    // H pill (third .ps-agg, 2026-12: C pill removed, H shifted from 4th to 3rd)
+    // must have exactly 3 .ps-agg-v slots.
+    const hPillVals = page.locator('.ps-agg').nth(2).locator('.ps-agg-v');
     await expect(hPillVals).toHaveCount(3, { timeout: 10_000 });
 
-    const hPillSeps = page.locator('.ps-agg').nth(3).locator('.ps-agg-sep');
+    const hPillSeps = page.locator('.ps-agg').nth(2).locator('.ps-agg-sep');
     await expect(hPillSeps).toHaveCount(2, { timeout: 5_000 });
   });
 
-  test('M and C pills each have two slash-separated values', async ({ page }) => {
+  test('M pill has three slash-separated values (available / total margin / available cash)', async ({ page }) => {
     await injectSession(page, _session);
     await page.goto('/pulse');
 
@@ -173,13 +179,13 @@ test.describe('NavStrip data completeness', () => {
       return spans.length >= 4;
     }, { timeout: 30_000 });
 
-    // M pill (second .ps-agg) must have 2 slots.
+    // M pill (second .ps-agg) must have 3 slots — 2026-12: the standalone
+    // C pill's available-cash value is now the M pill's 3rd value.
     const mPillVals = page.locator('.ps-agg').nth(1).locator('.ps-agg-v');
-    await expect(mPillVals).toHaveCount(2, { timeout: 10_000 });
+    await expect(mPillVals).toHaveCount(3, { timeout: 10_000 });
 
-    // C pill (third .ps-agg) must have 2 slots.
-    const cPillVals = page.locator('.ps-agg').nth(2).locator('.ps-agg-v');
-    await expect(cPillVals).toHaveCount(2, { timeout: 10_000 });
+    // No C pill (.ps-k-c) remains anywhere on the strip.
+    await expect(page.locator('.ps-strip .ps-k-c')).toHaveCount(0);
   });
 
   test('strip shows data during closed hours (snapshot path)', async ({ page }) => {
@@ -203,14 +209,23 @@ test.describe('NavStrip data completeness', () => {
     const allVals = await page.locator('.ps-agg-v').allInnerTexts();
     const nonBlankCount = allVals.filter(v => v.trim() !== '').length;
 
-    // All value spans (at minimum 8 of them across 4 pills) must be non-blank.
+    // All value spans (at minimum 8 of them across 3 pills) must be non-blank.
     expect(
       nonBlankCount,
       `Only ${nonBlankCount}/${allVals.length} pill slots are non-blank — strip may be failing to hydrate from snapshot`
     ).toBeGreaterThanOrEqual(8);
 
-    // No value slot should be a literal dash (that indicates null/failed data).
-    const dashCount = allVals.filter(v => v.trim() === '—').length;
+    // No value slot should be a literal dash (that indicates null/failed data)
+    // EXCEPT the P pill's Adjusted Market Change slot (.ps-theo) — wired
+    // 2026-12-01 to a real backend field, but that field's own missing-vs-
+    // zero contract (get_live_theoretical_daily_loss, agent_engine.py)
+    // legitimately returns null whenever no live (non-sim/replay) tick has
+    // published yet this process — which can genuinely be the case during
+    // a closed-hours snapshot read with an idle engine. '—' here is a real
+    // "unknown", not a stub placeholder, but is kept exempt from this
+    // general "no dashes" check for that reason.
+    const dashVals = await page.locator('.ps-agg-v:not(.ps-theo)').allInnerTexts();
+    const dashCount = dashVals.filter(v => v.trim() === '—').length;
     expect(
       dashCount,
       `${dashCount} pill slots show "—" — data failed to load from broker or snapshot`
@@ -226,12 +241,12 @@ test.describe('NavStrip data completeness', () => {
     const strip = page.locator('.ps-strip');
     await expect(strip).toBeVisible({ timeout: 20_000 });
 
-    // On mobile, the strip uses justify-content: space-between. All four
+    // On mobile, the strip uses justify-content: space-between. All three
     // pills must remain within the viewport (not clipped off-screen).
     const pills = page.locator('.ps-agg');
-    await expect(pills).toHaveCount(4, { timeout: 10_000 });
+    await expect(pills).toHaveCount(3, { timeout: 10_000 });
 
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       const box = await pills.nth(i).boundingBox();
       expect(box, `Pill ${i} has no bounding box on mobile`).not.toBeNull();
       if (box) {
