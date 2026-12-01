@@ -286,6 +286,27 @@
       if (!resolved?.quoteKey || seen.has(resolved.quoteKey)) continue;
       seen.add(resolved.quoteKey);
       pairs.push({ root, quoteKey: resolved.quoteKey });
+      // 2026-12-01 anchor-consistency fix (operator: "whatever you show
+      // in payoff layover for underlying price, show it in position legs
+      // of derivatives too and snapshot and other places... consistent
+      // across") — when this held option row carries the backend's
+      // resolved `underlying_anchor_contract` (the REAL settlement-cycle
+      // future, e.g. GOLD's Feb future anchoring a Dec option; front-month
+      // is a real but WRONG contract for GOLD/GOLDM/SILVER/SILVERM), also
+      // subscribe to it so NavStrip's Exp P&L pill (via
+      // portfolioStore.svelte.js:computeRootSpotCache/getUnderlyingSpot)
+      // can read a live tick on the SAME contract the Payoff chart / Legs
+      // grid / Snapshot grid now price off. `__ANCHOR` suffix mirrors the
+      // derivatives page's own strategy-anchor subscription convention
+      // (avoids colliding with this root's own front-month quoteKey).
+      const anchor = p?.underlying_anchor_contract ? String(p.underlying_anchor_contract).toUpperCase() : '';
+      if (anchor) {
+        const anchorKey = `${resolved.exchange}:${anchor}`;
+        if (!seen.has(anchorKey)) {
+          seen.add(anchorKey);
+          pairs.push({ root: `${anchor}__ANCHOR`, quoteKey: anchorKey });
+        }
+      }
     }
     if (pairs.length === 0) return;
     debugLog('navstrip:spot', 'request', { pairs });

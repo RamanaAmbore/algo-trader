@@ -165,6 +165,28 @@ class PositionRow(msgspec.Struct):
     # so this is a safe, additive wire-shape change with no frontend
     # edit required.
     underlying_ltp: Optional[float] = None
+    # The resolved futures tradingsymbol (e.g. "GOLD27FEBFUT") that
+    # `underlying_ltp` above was actually priced against — set by the
+    # same `_enrich_position_greeks` pass, from the same
+    # `option_underlying_quote_key()` resolution, so the two fields can
+    # never disagree. MCX commodity option rows only (see
+    # `is_mcx_underlying` branch in `_enrich_position_greeks`) — for
+    # NSE/NFO options the underlying key is the cash/index ticker
+    # itself (e.g. "NIFTY 50"), not a separately-tradeable "anchor
+    # contract" a consumer would want to subscribe to or display, so
+    # those rows leave this at its default.
+    #
+    # Same missing-vs-zero convention as `underlying_ltp`: `None`
+    # when `underlying_ltp` is also `None` (quote never resolved),
+    # never an empty string. 2026-12-01 fix — GOLD/GOLDM/SILVER/
+    # SILVERM's real settlement-anchor future (e.g. a December option's
+    # real partner is the February future, not the naive same-month
+    # December future) was only surfaced on the Payoff chart; this
+    # field lets every OTHER consumer (Legs grid, Snapshot, NavStrip/
+    # Pulse) read and display the SAME real contract instead of
+    # independently re-deriving a naive (and for these roots, wrong)
+    # front-month guess.
+    underlying_anchor_contract: Optional[str] = None
     # Intraday split — exposed so the Candidates grid can detect
     # close-and-reopen activity and synthesize separate display rows.
     # All post-multiplier (matches the `quantity` column's units).

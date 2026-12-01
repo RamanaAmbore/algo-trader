@@ -45,7 +45,7 @@
     findNearestFuture, hasFNO,
     instrumentsCacheVersion,
   } from '$lib/data/instruments';
-  import { resolveUnderlying, resolveUnderlyingTradingsymbol, resolveUnderlyingPrevClose, resolveUnderlyingSpotTriple, buildUndLiveFallbackEntry } from '$lib/data/resolveUnderlying';
+  import { resolveUnderlying, resolveUnderlyingTradingsymbol, resolveUnderlyingPrevClose, resolveUnderlyingSpotTriple, buildUndLiveFallbackEntry, resolveDisplayUnderlyingTs, resolveAnchorContractSpot, pickHeldAnchorContract } from '$lib/data/resolveUnderlying';
   import { expiryPnl, expiryPnlWithRealised, resolveExpiryAnchor, legExtrinsicDisplay, expiredLegFrozenPnl } from '$lib/data/expiryPnl';
   import { createTickFlash } from '$lib/data/tickFlash.svelte.js';
   import { decomposeSymbol, formatSymbol } from '$lib/data/decomposeSymbol';
@@ -998,7 +998,11 @@
    *  uses) and on the non-Exp-Close views ('legs' or 'paired') — the Exp
    *  Close tab has its own expiry-band grouping. Spot/close/chg% reuse
    *  `resolveUnderlyingSpotTriple` — the SAME extracted formula the
-   *  Snapshot grid's row for this exact underlying already computes, so
+   *  Snapshot grid's row for this exact underlying already computes
+   *  (2026-12-01: including its anchor-contract resolution — see
+   *  `resolveDisplayUnderlyingTs`'s own docstring — so this row now also
+   *  agrees with the Payoff overlay's marker for GOLD/GOLDM/SILVER/
+   *  SILVERM, whose real settlement future differs from front-month), so
    *  the two surfaces can never disagree.
    *
    *  2026-11-29 operator bug report ("gold is showing in two rows... the
@@ -1017,6 +1021,7 @@
     if (!candidatePositions.some(c => c.kind === 'opt')) return null;
     const { ltp, close, pct, resolvedTs, exchange } = resolveUnderlyingSpotTriple(selectedUnderlying, {
       positions, holdings, undLive: _undLive, underlyingQuotes: _underlyingQuotes, findNearestFuture,
+      decomposeSymbol,
     });
     return { underlying: selectedUnderlying, resolvedTs, exchange, ltp, close, pct, _isUnderlyingAnchor: true };
   });
@@ -1380,6 +1385,20 @@
       const r = resolveUnderlying(_stratUnd || selectedUnderlying, findNearestFuture);
       const exch = r?.exchange || 'MCX';
       out.push({ root: `${_anchor}__ANCHOR`, quoteKey: `${exch}:${_anchor}` });
+    }
+    // Held-position anchor subscription (2026-12-01 consistency fix): the
+    // strategy-anchor entry above only covers the currently-SELECTED
+    // underlying's loaded strategy. Every OTHER held underlying in the
+    // Snapshot grid needs its own real anchor contract (from the backend's
+    // `underlying_anchor_contract` on its position rows) subscribed too,
+    // or its row keeps serving front-month forever regardless of this
+    // fix — mirrors the strategy-anchor entry's own `__ANCHOR` suffix
+    // convention to avoid colliding with that root's front-month entry.
+    for (const g of _byUnderlyingTotals) {
+      const anchor = pickHeldAnchorContract(g.underlying, [...positions, ...holdings], decomposeSymbol);
+      if (!anchor || out.some(p => p.quoteKey.endsWith(`:${anchor}`))) continue;
+      const r = resolveUnderlying(g.underlying, findNearestFuture);
+      out.push({ root: `${anchor}__ANCHOR`, quoteKey: `${r?.exchange || 'MCX'}:${anchor}` });
     }
     return out;
   });
@@ -2514,8 +2533,17 @@
       // strategy's own matching-expiry future).
       const anchor = String(strategy?.spot_anchor_contract || '').toUpperCase();
       if (anchor) {
-        const v = liveSnap(anchor)?.ltp;
-        if (v > 0) return v;
+        // Tier 1+2 extracted (2026-12-01, operator: "whatever you show in
+        // payoff layover for underlying price, show it in position legs
+        // of derivatives too and snapshot and other places... consistent
+        // across") into resolveAnchorContractSpot — the SAME shared
+        // tier-chain the Legs anchor row / Snapshot grid / NavStrip / Pulse
+        // now call via resolveUnderlyingSpotTriple/computeRootSpotCache, so
+        // every surface prices an anchor contract through IDENTICAL logic.
+        // Pure refactor: behaviour here is byte-for-byte unchanged from the
+        // inline tier1(liveSnap)+tier2(strategy.spot) this replaces.
+        const v = resolveAnchorContractSpot(anchor, strategy?.spot, (s) => liveSnap(s)?.ltp);
+        if (v != null) return v;
       } else {
         // Tier 1b (C2 fix): NSE underlyings have no anchor future — the
         // backend prices strategy.spot off the cash/index ticker
@@ -2530,12 +2558,15 @@
         // refetch instead of ticking live like the rest of the page.
         const _selLtp = _undLive[selectedUnderlying]?.ltp;
         if (_selLtp > 0) return _selLtp;
+        // Tier 2 (no-anchor fallthrough): backend's own resolved value for
+        // this strategy — already anchor-priced
+        // (backend/api/routes/options.py:_resolve_spot). Reached only when
+        // Tier 1b has no live tick yet (cold store). Kept inline (not
+        // routed through resolveAnchorContractSpot) since there's no
+        // anchor symbol to try here — see that function's own docstring.
+        const s = Number(strategy?.spot || 0);
+        if (s > 0) return s;
       }
-      // Tier 2: backend's own resolved value for this strategy — already
-      // anchor-priced (backend/api/routes/options.py:_resolve_spot).
-      // Reached only when Tier 1/1b have no live tick yet (cold store).
-      const s = Number(strategy?.spot || 0);
-      if (s > 0) return s;
     }
     // Tier 3: no strategy loaded yet for this underlying (cold start) —
     // fall back to front-month so the marker isn't blank.
@@ -2556,12 +2587,22 @@
   // selectedUnderlying too (see its own comment).
   //
   // Each entry resolves via liveSnap (SSE tick, same SSOT as before) on
-  // the front-month tradingsymbol — resolveUnderlyingTradingsymbol() is
-  // the same shared resolution boundary underlyingSpotStore's
-  // getUnderlyingSpot() (NavStrip) now uses, so all three surfaces
-  // (Snapshot / Payoff / NavStrip) always track the same contract
-  // (operator-confirmed: always front-month, never the strategy's
-  // pricing anchor when they differ).
+  // the DISPLAY tradingsymbol — `resolveDisplayUnderlyingTs()`.
+  //
+  // *Amended 2026-12-01 — reversal of the prior "always front-month"
+  // decision.* This comment used to say "operator-confirmed: always
+  // front-month, never the strategy's pricing anchor when they differ".
+  // That was itself the bug: front-month is a real but WRONG contract for
+  // GOLD/GOLDM/SILVER/SILVERM, whose futures trade on a wider cycle than
+  // their options. Per the later operator instruction ("whatever you show
+  // in payoff layover for underlying price, show it in position legs of
+  // derivatives too and snapshot and other places... consistent across"),
+  // a HELD underlying now resolves to its real `underlying_anchor_contract`
+  // (via `resolveDisplayUnderlyingTs`, falling back to front-month only
+  // when unheld) — the SAME resolution boundary underlyingSpotStore's
+  // getUnderlyingSpot() (NavStrip/Pulse, via portfolioStore's
+  // computeRootSpotCache) now uses, so Snapshot / Payoff / Legs anchor /
+  // NavStrip / Pulse all track the same contract for a held underlying.
   const _undLive = $derived.by(() => {
     // Gap B (Commit 4, mirrors _clientPayoffStub's own Gap B): always
     // track _quoteGeneration so a batchQuote landing (loadUnderlyingQuotes)
@@ -2571,14 +2612,41 @@
     // value lands, until some UNRELATED tick happened to touch this derived.
     void _quoteGeneration;
     const m = /** @type {Record<string, {ltp: number, close: number|null}>} */ ({});
+    const _combinedRows = /** @type {any[]} */ ([...positions, ...holdings]);
     for (const { root } of _underlyingQuoteKeys) {
-      const ts = resolveUnderlyingTradingsymbol(root, findNearestFuture);
+      const frontMonthTs = resolveUnderlyingTradingsymbol(root, findNearestFuture);
+      const ts = resolveDisplayUnderlyingTs(root, _combinedRows, decomposeSymbol, findNearestFuture);
       const snap = liveSnap(ts);
       const v = snap?.ltp;
       if (v > 0) {
         const c = snap?.close;
         m[root] = { ltp: v, close: c > 0 ? c : null };
-      } else {
+        continue;
+      }
+      // No live tick on the resolved symbol. When `ts` is a REAL anchor
+      // (differs from the naive front-month symbol), try the held row's
+      // own poll-frozen, already-anchor-priced `underlying_ltp` BEFORE the
+      // front-month batchQuote-cache fallback below — using that cache
+      // here would silently reintroduce the exact front-month-vs-anchor
+      // mismatch this fix exists to close (see pickUnderlyingSpot's own
+      // docstring for the identical rule on the NavStrip/Pulse side).
+      if (ts !== frontMonthTs) {
+        const heldRow = _combinedRows.find((r) => {
+          const sym = String(r?.tradingsymbol || r?.symbol || '').toUpperCase();
+          if (!sym || !r?.underlying_anchor_contract) return false;
+          return String(decomposeSymbol(sym)?.root || '').toUpperCase() === root;
+        });
+        const heldLtp = Number(heldRow?.underlying_ltp);
+        if (heldLtp > 0) {
+          m[root] = { ltp: heldLtp, close: null };
+          continue;
+        }
+        // Held underlying_ltp unusable too (rare) — fall through to the
+        // front-month cold-start tier below as an absolute last resort
+        // (something real beats blank) rather than leaving this root
+        // missing from `m`.
+      }
+      {
         // Cold-start fallback (2026-09 Commit 4, single spot resolver):
         // fold in the SAME tier-3 (batchQuote cache) getUnderlyingSpot()
         // falls back to, instead of omitting the root entirely until the
@@ -2660,22 +2728,23 @@
   // root's close for a few seconds until _throttledTick's next tick forced
   // a re-run.
   //
-  // Tier order changed from strategy-first to front-month-first
-  // (operator-confirmed Option B: always front-month, everywhere) — now
-  // that loadStrategy() no longer sends a `spot` override (cold-start
+  // Tier order: front-month-first, UNLESS `sel` is held and resolves to a
+  // real anchor contract (2026-12-01 amendment — see `_undLive`'s own
+  // comment for the full reversal rationale; the prior "Option B: always
+  // front-month, everywhere" decision treated front-month as universally
+  // correct, which is wrong for GOLD/GOLDM/SILVER/SILVERM). Now that
+  // loadStrategy() no longer sends a `spot` override (cold-start
   // spot-anchor fix above), `strategy.spot_prev_close` reliably carries
-  // the BACKEND's resolved anchor contract's close, which on a contango
-  // MCX root can differ from the front-month close the Snapshot row and
-  // liveSpot use. Front-month tiers win first so the SPOT chip's Chg%
-  // stays consistent with liveSpot/Snapshot; strategy.spot_prev_close is
-  // now only a last-resort fallback, gated to the current underlying so
-  // a still-loading strategy for a different root can't leak its close in.
+  // the BACKEND's resolved anchor contract's close as a last-resort
+  // fallback, gated to the current underlying so a still-loading strategy
+  // for a different root can't leak its close in.
   const _prevClose = $derived.by(() => {
     void _throttledTick;
     const sel = selectedUnderlying; // tracked — real reactive dependency
     // Tier 0 (2026-09 Commit 8, operator-confirmed held-instruments-only
     // basis): when the underlying itself is HELD (a position or holding
-    // whose OWN resolved front-month tradingsymbol matches), its row's
+    // whose OWN resolved DISPLAY tradingsymbol matches — the real anchor
+    // contract when held, front-month otherwise, 2026-12-01), its row's
     // `prev_close` is ALREADY the backend-corrected `daily_book.ltp` value
     // (CLAUDE.md's close_price/ltp invariant) — strictly more authoritative
     // than any of the Kite-tick/batchQuote/anchor tiers below, which are
@@ -2684,7 +2753,7 @@
     // those EXPLICIT, clearly-labeled tiers (kiteClose) unchanged when the
     // underlying isn't held — no attempt to synthesize a daily_book row
     // for a pure index / unheld future in this pass.
-    const _resolvedTs = untrack(() => resolveUnderlyingTradingsymbol(sel, findNearestFuture));
+    const _resolvedTs = untrack(() => resolveDisplayUnderlyingTs(sel, [...positions, ...holdings], decomposeSymbol, findNearestFuture));
     // Tier 1: front-month live close (same source as Snapshot's P.Close column).
     const _liveClose = _undLive[sel]?.close;
     // Tier 2: front-month batchQuote-cached close.
@@ -6666,7 +6735,11 @@
         const _live = _undLive[g.underlying];
         const _ltp   = _live ? _live.ltp   : (_q ? Number(_q.ltp) : null);
         const _kiteClose = _live ? _live.close : (_q ? Number(_q.prev_close) : null);
-        const _resolvedUndTs = resolveUnderlyingTradingsymbol(g.underlying, findNearestFuture);
+        // 2026-12-01: resolves to the held row's real anchor contract
+        // (resolveDisplayUnderlyingTs) instead of the naive front-month
+        // symbol, so the CSV export agrees with the on-screen row, the
+        // Legs anchor row and the Payoff overlay for the same underlying.
+        const _resolvedUndTs = resolveDisplayUnderlyingTs(g.underlying, [...positions, ...holdings], decomposeSymbol, findNearestFuture);
         const _close = resolveUnderlyingPrevClose([...positions, ...holdings], _resolvedUndTs, _kiteClose).value;
         const _pct   = (_ltp != null && _close != null && _close > 0) ? ((_ltp - _close) / _close) * 100 : null;
         // Day P&L / lifetime P&L already filtered by matchAccount/matchStrategy
@@ -6773,7 +6846,12 @@
                silently disagree with a now-held-instrument-sourced
                P.Close; LTP / Chg% / P.Close must stay one consistent
                triple. -->
-          {@const _resolvedUndTs = resolveUnderlyingTradingsymbol(g.underlying, findNearestFuture)}
+          <!-- 2026-12-01: resolves to the held row's real anchor contract
+               (resolveDisplayUnderlyingTs) instead of the naive front-month
+               symbol — same resolver the Legs anchor row, the CSV export
+               and the Payoff overlay's marker now share, so this row can
+               never disagree with any of them for the same underlying. -->
+          {@const _resolvedUndTs = resolveDisplayUnderlyingTs(g.underlying, [...positions, ...holdings], decomposeSymbol, findNearestFuture)}
           {@const _close = resolveUnderlyingPrevClose([...positions, ...holdings], _resolvedUndTs, _kiteClose).value}
           {@const _pct   = (_ltp != null && _close != null && _close > 0) ? ((_ltp - _close) / _close) * 100 : null}
           <!-- Filter consistency (§5, tightened item-3 round 4): Day P&L /

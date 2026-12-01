@@ -27,7 +27,11 @@ import {
   resolveUnderlyingPrevClose,
   buildUndLiveFallbackEntry,
   resolveUnderlyingSpotTriple,
+  resolveAnchorContractSpot,
+  pickHeldAnchorContract,
+  resolveDisplayUnderlyingTs,
 } from '$lib/data/resolveUnderlying.js';
+import { decomposeSymbol } from '$lib/data/decomposeSymbol.js';
 import { seedRootMap } from '$lib/data/rootOf.js';
 
 // ── Fix #14: MCX_COMMODITIES must match backend MCX_VIRTUAL_ROOTS ─────────────
@@ -460,6 +464,22 @@ describe('pickUnderlyingSpot', () => {
     const v = pickUnderlyingSpot('CRUDEOIL', () => 'CRUDEOIL26JUNFUT', getSnap, quotes, null);
     expect(v).toBe(5900);
   });
+
+  // ── 2026-12-01 anchor-consistency fix ──────────────────────────────────
+  it('anchorTs present with a live tick: returns the anchor tick, ignoring resolveTs/quotes entirely', () => {
+    const snaps = { GOLD26FEBFUT: { ltp: 149800 }, GOLD26DECFUT: { ltp: 999999 } };
+    const getSnap = (sym) => snaps[sym];
+    const quotes = { GOLD: { ltp: 1 } };
+    const v = pickUnderlyingSpot('GOLD', () => 'GOLD26DECFUT', getSnap, quotes, null, 'GOLD26FEBFUT');
+    expect(v).toBe(149800);
+  });
+
+  it('anchorTs present with no live tick: returns 0 — never falls through to quotes[root] (front-month-cached)', () => {
+    const getSnap = () => undefined;
+    const quotes = { GOLD: { ltp: 999999 } };
+    const v = pickUnderlyingSpot('GOLD', () => 'GOLD26DECFUT', getSnap, quotes, null, 'GOLD26FEBFUT');
+    expect(v).toBe(0);
+  });
 });
 
 // ============================================================================
@@ -594,5 +614,128 @@ describe('resolveUnderlyingSpotTriple — shared LTP/Chg%/P.Close derivation for
     expect(r.ltp).toBeNull();
     expect(r.close).toBeNull();
     expect(r.pct).toBeNull();
+  });
+
+  // ── 2026-12-01 anchor-consistency fix ──────────────────────────────────
+  // Operator: "whatever you show in payoff layover for underlying price,
+  // show it in position legs of derivatives too and snapshot and other
+  // places... consistent across". A held GOLD December option's real
+  // anchor is a Feb future (GOLD/GOLDM/SILVER/SILVERM trade on a wider
+  // futures cycle than their options) — resolvedTs must be that anchor,
+  // not the naive front-month resolution, when `decomposeSymbol` is
+  // injected and a held row carries `underlying_anchor_contract`.
+  it('a GOLD Dec-option position row resolves resolvedTs to its real anchor contract (GOLD26FEBFUT), not front-month', () => {
+    const r = resolveUnderlyingSpotTriple('GOLD', {
+      positions: [{ tradingsymbol: 'GOLD26DEC150000CE', underlying_anchor_contract: 'GOLD26FEBFUT', underlying_ltp: 149800 }],
+      holdings: [],
+      undLive: {},
+      underlyingQuotes: {},
+      findNearestFuture: () => ({ s: 'GOLD26DECFUT', e: 'MCX', x: '2026-12-31' }), // naive front-month — must NOT win
+      decomposeSymbol,
+    });
+    expect(r.resolvedTs).toBe('GOLD26FEBFUT');
+  });
+
+  it('a root with no held position still resolves resolvedTs to front-month, unchanged (CRUDEOIL, monthly-cycle, unaffected)', () => {
+    const r = resolveUnderlyingSpotTriple('CRUDEOIL', {
+      positions: [], holdings: [],
+      undLive: {}, underlyingQuotes: {},
+      findNearestFuture: () => ({ s: 'CRUDEOIL26JUNFUT', e: 'MCX', x: '2026-06-18' }),
+      decomposeSymbol,
+    });
+    expect(r.resolvedTs).toBe('CRUDEOIL26JUNFUT');
+  });
+
+  it('omitting decomposeSymbol keeps the exact prior front-month-only behaviour (backward compat)', () => {
+    const r = resolveUnderlyingSpotTriple('GOLD', {
+      positions: [{ tradingsymbol: 'GOLD26DEC150000CE', underlying_anchor_contract: 'GOLD26FEBFUT', underlying_ltp: 149800 }],
+      holdings: [],
+      undLive: {},
+      underlyingQuotes: {},
+      findNearestFuture: () => ({ s: 'GOLD26DECFUT', e: 'MCX', x: '2026-12-31' }),
+      // decomposeSymbol intentionally omitted
+    });
+    expect(r.resolvedTs).toBe('GOLD26DECFUT');
+  });
+});
+
+// ============================================================================
+// pickHeldAnchorContract / resolveDisplayUnderlyingTs (2026-12-01) — the
+// shared "which real contract represents this held underlying" resolver,
+// consumed by resolveUnderlyingSpotTriple, the derivatives page's
+// _undLive/_prevClose/Snapshot-row/CSV-export sites, PositionStrip's
+// anchor-subscription builder, and pulseLoad.js's collectUnderlyings.
+// ============================================================================
+
+describe('pickHeldAnchorContract', () => {
+  it('returns the held row\'s anchor contract for a matching root', () => {
+    const rows = [{ tradingsymbol: 'GOLD26DEC150000CE', underlying_anchor_contract: 'gold26febfut' }];
+    expect(pickHeldAnchorContract('GOLD', rows, decomposeSymbol)).toBe('GOLD26FEBFUT');
+  });
+
+  it('returns null when no held row matches the root', () => {
+    const rows = [{ tradingsymbol: 'RELIANCE', underlying_anchor_contract: null }];
+    expect(pickHeldAnchorContract('GOLD', rows, decomposeSymbol)).toBeNull();
+  });
+
+  it('returns null when a matching row exists but carries no anchor contract (e.g. a future, not an option)', () => {
+    const rows = [{ tradingsymbol: 'GOLD26FEBFUT' }];
+    expect(pickHeldAnchorContract('GOLD', rows, decomposeSymbol)).toBeNull();
+  });
+
+  it('does not confuse GOLD with GOLDM/GOLDPETAL (exact root match, not startsWith)', () => {
+    const rows = [{ tradingsymbol: 'GOLDM26DEC50000CE', underlying_anchor_contract: 'GOLDM26FEBFUT' }];
+    expect(pickHeldAnchorContract('GOLD', rows, decomposeSymbol)).toBeNull();
+    expect(pickHeldAnchorContract('GOLDM', rows, decomposeSymbol)).toBe('GOLDM26FEBFUT');
+  });
+
+  it('first-row-wins simplification: first anchor-carrying row for the root is returned, not a modal-expiry tie-break', () => {
+    const rows = [
+      { tradingsymbol: 'GOLD26DEC150000CE', underlying_anchor_contract: 'GOLD26FEBFUT' },
+      { tradingsymbol: 'GOLD26NOV148000CE', underlying_anchor_contract: 'GOLD26JANFUT' },
+    ];
+    expect(pickHeldAnchorContract('GOLD', rows, decomposeSymbol)).toBe('GOLD26FEBFUT');
+  });
+});
+
+describe('resolveDisplayUnderlyingTs', () => {
+  it('prefers the held anchor contract over front-month', () => {
+    const rows = [{ tradingsymbol: 'GOLD26DEC150000CE', underlying_anchor_contract: 'GOLD26FEBFUT' }];
+    const ts = resolveDisplayUnderlyingTs('GOLD', rows, decomposeSymbol, () => ({ s: 'GOLD26DECFUT', e: 'MCX' }));
+    expect(ts).toBe('GOLD26FEBFUT');
+  });
+
+  it('falls back to front-month resolution when unheld', () => {
+    const ts = resolveDisplayUnderlyingTs('GOLD', [], decomposeSymbol, () => ({ s: 'GOLD26DECFUT', e: 'MCX' }));
+    expect(ts).toBe('GOLD26DECFUT');
+  });
+});
+
+// ============================================================================
+// resolveAnchorContractSpot (2026-12-01) — the shared Tier-1/Tier-2 core of
+// the Payoff overlay's own payoffSpot $derived.by, extracted so every
+// surface needing an anchor-priced spot resolves through IDENTICAL logic.
+// ============================================================================
+
+describe('resolveAnchorContractSpot', () => {
+  it('Tier 1: returns the live tick on the anchor contract when present', () => {
+    const snaps = { GOLD26FEBFUT: { ltp: 149800 } };
+    const v = resolveAnchorContractSpot('GOLD26FEBFUT', 149500, (s) => snaps[s]?.ltp);
+    expect(v).toBe(149800);
+  });
+
+  it('Tier 2: falls back to the numeric fallback when no live tick on the anchor', () => {
+    const v = resolveAnchorContractSpot('GOLD26FEBFUT', 149500, () => undefined);
+    expect(v).toBe(149500);
+  });
+
+  it('no anchor and no usable fallback: returns null (never 0/NaN)', () => {
+    expect(resolveAnchorContractSpot('', 0, () => undefined)).toBeNull();
+    expect(resolveAnchorContractSpot(null, null, () => undefined)).toBeNull();
+  });
+
+  it('a zero/negative live tick is not usable — falls through to the fallback', () => {
+    const v = resolveAnchorContractSpot('GOLD26FEBFUT', 149500, () => 0);
+    expect(v).toBe(149500);
   });
 });

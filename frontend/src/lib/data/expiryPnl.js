@@ -268,6 +268,19 @@ export function buildPositionRowFromBroker(p, source) {
     // above) so the exp-P&L term and the MTM term share the same point in
     // time, not a live tick vs a stale poll.
     underlying_ltp: p?.underlying_ltp != null ? Number(p.underlying_ltp) : 0,
+    // underlying_anchor_contract (2026-12-01) — the REAL settlement-cycle
+    // futures tradingsymbol `underlying_ltp` above was priced against
+    // (e.g. "GOLD26FEBFUT" anchoring a December GOLD option — GOLD/GOLDM/
+    // SILVER/SILVERM futures trade on a wider cycle than their options).
+    // Sibling field on the same backend schema/enrichment pass as
+    // underlying_ltp (backend/api/schemas.py, positions.py:_compute_greeks);
+    // same None-when-unresolved convention — never fabricated. Consumed by
+    // resolveUnderlying.js's resolveDisplayUnderlyingTs/pickHeldAnchorContract
+    // so the Legs anchor row, Snapshot grid and CSV export price off the
+    // SAME contract the Payoff overlay's marker already does.
+    underlying_anchor_contract: p?.underlying_anchor_contract != null
+      ? String(p.underlying_anchor_contract).toUpperCase()
+      : null,
     pnl:      p?.pnl != null ? Number(p.pnl) : 0,
     realised: p?.realised != null ? Number(p.realised) : 0,
     // unrealised is left undefined (not defaulted to 0) when the backend

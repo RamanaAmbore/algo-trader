@@ -774,6 +774,47 @@ describe('buildPositionRowFromBroker — product passthrough (2026-11 real-money
 });
 
 // ============================================================================
+// buildPositionRowFromBroker — underlying_anchor_contract passthrough
+// (2026-12-01, operator: "whatever you show in payoff layover for
+// underlying price, show it in position legs of derivatives too and
+// snapshot and other places... consistent across"). Sibling field to
+// underlying_ltp on the same backend schema/enrichment pass — same
+// None-when-unresolved convention, never fabricated. Feeds
+// resolveUnderlying.js:pickHeldAnchorContract/resolveDisplayUnderlyingTs
+// so the Legs anchor row / Snapshot grid / CSV export / NavStrip / Pulse
+// all price GOLD/GOLDM/SILVER/SILVERM off the SAME real settlement-cycle
+// future the Payoff overlay's marker already does.
+// ============================================================================
+
+describe('buildPositionRowFromBroker — underlying_anchor_contract passthrough', () => {
+  it('copies a real anchor contract through, upper-cased', () => {
+    const p = { tradingsymbol: 'GOLD26DEC150000CE', account: 'ZG0790', underlying_anchor_contract: 'gold26febfut' };
+    const row = buildPositionRowFromBroker(p, 'live');
+    expect(row.underlying_anchor_contract).toBe('GOLD26FEBFUT');
+  });
+
+  it('defaults to null when absent — never fabricates an anchor (missing-vs-zero convention)', () => {
+    const p = { tradingsymbol: 'CRUDEOIL26JUN5800FUT', account: 'ZG0790' };
+    const row = buildPositionRowFromBroker(p, 'live');
+    expect(row.underlying_anchor_contract).toBeNull();
+  });
+
+  it('survives splitClosedReopened on the closed+reopened overnight-carry branch', () => {
+    const p = buildPositionRowFromBroker({
+      tradingsymbol: 'GOLD26DEC150000CE', account: 'ZG0790', underlying_anchor_contract: 'GOLD26FEBFUT',
+      quantity: 25, overnight_quantity: 50,
+      day_buy_quantity: 0, day_sell_quantity: 25,
+      day_buy_value: 0, day_sell_value: 3250,
+      average_price: 120, last_price: 130, previous_close: 125,
+      pnl: 500, realised: 0, unrealised: 250,
+    }, 'live');
+    const pieces = splitClosedReopened(p);
+    expect(pieces.length).toBeGreaterThan(0);
+    for (const piece of pieces) expect(piece.underlying_anchor_contract).toBe('GOLD26FEBFUT');
+  });
+});
+
+// ============================================================================
 // _forceBaseline / baseline_stale resolution across splitClosedReopened
 // (2026-11 Day P&L audit, 6D follow-up — frontend mirror of the backend's
 // `pnl_math.baseline_gap_day_pnl_substitute` fix).

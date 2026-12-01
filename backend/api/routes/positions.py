@@ -1731,6 +1731,10 @@ async def _fetch(force_refresh: bool = False) -> PositionsResponse:
     # /performance + /dashboard grids can surface them as columns without
     # round-tripping through /api/options/analytics per symbol.
     await _asyncio.to_thread(_enrich_position_greeks, rows)
+    # Request-path ticker backstop (2026-12-01) — live path only, never
+    # the closed-hours snapshot path below. See
+    # `_subscribe_mcx_anchor_contracts_nowait`'s own docstring.
+    _subscribe_mcx_anchor_contracts_nowait(rows)
     # Per-exchange close-snapshot overlay (Jul 2026 unified animation model).
     rows = await _overlay_snapshot_for_closed_exchanges(rows, kind="positions")
     # Item 1 (2026-10-22) — the overlay above tags every broad-window-open
@@ -2765,6 +2769,13 @@ def _enrich_position_greeks(rows: list) -> None:
         # this instead of reconstructing it via multi-source client-side
         # fallbacks. Operator 2026-07-01: "use ssot."
         #
+        # MCX commodity options resolve underlying spot as the matching
+        # futures contract (option_underlying_quote_key above) — price
+        # that via Black-76, not cash-spot BS (see derivatives.py
+        # module comment on `_gbs_price`'s cost-of-carry `b`). Computed
+        # here (before the stamp below) so both the Greeks branch AND
+        # the underlying_anchor_contract stamp share one answer.
+        is_mcx = is_mcx_underlying(p.get("root") or "")
         # P2-B fix (2026-11-29 audit): only stamp when S is genuinely
         # positive. A failed/zero quote (broker outage, underlying not
         # in the batch response) must leave `row.underlying_ltp` at its
@@ -2775,6 +2786,13 @@ def _enrich_position_greeks(rows: list) -> None:
         # matters for "quote never attempted/failed" vs "resolved").
         if S > 0:
             row.underlying_ltp = S
+            # 2026-12-01 fix — stamp the REAL resolved futures contract
+            # `S` was priced against (MCX only; see schemas.py's field
+            # comment for why NSE/NFO is skipped). `u_key` is always
+            # "EXCHANGE:SYMBOL" (option_underlying_quote_key's own
+            # contract) — split off the exchange prefix.
+            if is_mcx and ":" in u_key:
+                row.underlying_anchor_contract = u_key.split(":", 1)[1]
         if S <= 0:
             continue
         K = float(p.get("strike") or 0.0)
@@ -2786,11 +2804,6 @@ def _enrich_position_greeks(rows: list) -> None:
         T_days = max((expiry - today).days, 0)
         T_years = max(T_days, 1) / 365.0   # never let T hit zero
         try:
-            # MCX commodity options resolve underlying spot as the matching
-            # futures contract (option_underlying_quote_key above) — price
-            # that via Black-76, not cash-spot BS (see derivatives.py
-            # module comment on `_gbs_price`'s cost-of-carry `b`).
-            is_mcx = is_mcx_underlying(p.get("root") or "")
             iv_fn, g_fn = (implied_vol_76, greeks_76) if is_mcx else (implied_vol, greeks)
             sigma = iv_fn(row.last_price, S, K, T_years, DEFAULT_RISK_FREE, p["opt_type"])
             g = g_fn(S, K, T_years, DEFAULT_RISK_FREE, sigma, p["opt_type"])
@@ -2801,6 +2814,51 @@ def _enrich_position_greeks(rows: list) -> None:
             # response — the operator gets 0/0 for this row and keeps
             # going. Log at debug, not error.
             logger.debug(f"Greeks compute failed for {row.tradingsymbol}", exc_info=True)
+
+
+def _subscribe_mcx_anchor_contracts_nowait(rows: list) -> None:
+    """Fire-and-forget: subscribe each row's resolved
+    `underlying_anchor_contract` to KiteTicker so a live tick exists for
+    the frontend's live-tick-first tier chain, closing the up-to-5-minute
+    gap before `background.py`'s own per-cycle MCX-anchor subscribe
+    (`_add_mcx_spot_anchors`) next runs.
+
+    Only relevant for the bimonthly-cycle MCX roots (GOLD/GOLDM/SILVER/
+    SILVERM) whose real settlement-anchor future can differ from the
+    plain front-month future `_add_mcx_spot_anchors` always subscribes —
+    those roots are exactly the ones where `underlying_anchor_contract`
+    is populated. Live path only (never the closed-hours snapshot path):
+    there is no ticker to feed while the market is shut, and the
+    snapshot read must not acquire this side effect.
+
+    Must be called from an async context (uses `asyncio.create_task`),
+    never from `_enrich_position_greeks` itself — that function runs
+    inside `asyncio.to_thread()`, where there is no running event loop
+    for `create_task` to attach to.
+    """
+    if not rows:
+        return
+    anchor_syms = {
+        r.underlying_anchor_contract
+        for r in rows
+        if getattr(r, "underlying_anchor_contract", None)
+    }
+    if not anchor_syms:
+        return
+    try:
+        import asyncio
+        from backend.brokers.kite_ticker import get_ticker
+        from backend.api.routes.options import _subscribe_anchor_nowait
+        ticker = get_ticker()
+        for anchor_sym in anchor_syms:
+            # has_sym() pre-check so a repeat request (the common case —
+            # most requests see the same already-subscribed anchor) skips
+            # even the cheap day-cached token resolve, not just the
+            # network hop.
+            if not ticker.has_sym(anchor_sym):
+                asyncio.create_task(_subscribe_anchor_nowait(anchor_sym, "MCX"))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"positions: MCX anchor-contract subscribe skipped: {exc}")
 
 
 async def _resolve_positions_source(

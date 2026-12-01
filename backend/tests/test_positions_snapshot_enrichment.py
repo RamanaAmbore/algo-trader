@@ -570,3 +570,296 @@ async def test_enrich_position_greeks_default_schema_value_is_none():
         last_price=2800.0,
     )
     assert row.underlying_ltp is None
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-01 — `underlying_anchor_contract`: the resolved futures
+# tradingsymbol `underlying_ltp` was priced against, so every non-Payoff-
+# chart consumer (Legs grid, Snapshot, NavStrip/Pulse) can display the
+# SAME real anchor the GOLD/GOLDM/SILVER/SILVERM bimonthly-cycle fix
+# resolves, instead of each independently re-deriving a naive (and for
+# these roots, wrong) front-month guess.
+# ---------------------------------------------------------------------------
+
+def _mcx_fut(sym: str, underlying: str, expiry: str):
+    from types import SimpleNamespace
+    return SimpleNamespace(s=sym, u=underlying, e="MCX", t="FUT", x=expiry)
+
+
+def _mcx_opt(sym: str, underlying: str, expiry: str):
+    from types import SimpleNamespace
+    return SimpleNamespace(s=sym, u=underlying, e="MCX", t="CE", x=expiry)
+
+
+@pytest.mark.asyncio
+async def test_enrich_position_greeks_gold_bimonthly_anchor_is_real_february_future():
+    """A December GOLD option's `underlying_anchor_contract` must be the
+    REAL February future (its true settlement partner — confirmed via
+    live put-call parity, see test_mcx_bimonthly_option_underlying_spot_key.py),
+    never the naive same-month December future, and must agree with the
+    exact key `underlying_ltp` was fetched from."""
+    from types import SimpleNamespace
+    from backend.api.routes.positions import _enrich_position_greeks
+    from backend.api.schemas import PositionRow
+
+    items = [
+        _mcx_fut("GOLD26DECFUT", "GOLD", "2026-12-04"),
+        _mcx_fut("GOLD27FEBFUT", "GOLD", "2027-02-05"),
+        _mcx_opt("GOLD26DEC125000CE", "GOLD", "2026-12-31"),
+    ]
+
+    rows = [
+        PositionRow(
+            account="ZG0790",
+            tradingsymbol="GOLD26DEC125000CE",
+            exchange="MCX",
+            product="NRML",
+            quantity=1,
+            average_price=500.0,
+            pnl=0.0,
+            last_price=500.0,
+            underlying_ltp=None,
+        ),
+    ]
+
+    def mock_batch_fetch(underlying_keys: set[str]) -> dict[str, float]:
+        return {k: 68000.0 for k in underlying_keys if k == "MCX:GOLD27FEBFUT"}
+
+    with patch(
+        "backend.api.routes.positions._batch_fetch_spots",
+        side_effect=mock_batch_fetch,
+    ), patch(
+        "backend.api.cache.peek_stale",
+        return_value=SimpleNamespace(items=items),
+    ):
+        _enrich_position_greeks(rows)
+
+    assert rows[0].underlying_ltp == 68000.0, (
+        f"expected underlying_ltp stamped from the Feb future quote, got "
+        f"{rows[0].underlying_ltp}"
+    )
+    assert rows[0].underlying_anchor_contract == "GOLD27FEBFUT", (
+        f"expected the REAL February future as the anchor contract (not "
+        f"the naive same-month December future), got "
+        f"{rows[0].underlying_anchor_contract!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_enrich_position_greeks_crudeoil_monthly_anchor_matches_underlying_ltp_key():
+    """No regression for a verified-monthly commodity (CRUDEOIL): the
+    anchor contract must equal the SAME symbol `underlying_ltp`'s quote
+    key already used — front-month and real anchor coincide."""
+    from backend.api.routes.positions import _enrich_position_greeks
+    from backend.api.schemas import PositionRow
+
+    rows = [
+        PositionRow(
+            account="ZG0790",
+            tradingsymbol="CRUDEOIL25OCT9400CE",
+            exchange="MCX",
+            product="NRML",
+            quantity=10,
+            average_price=150.0,
+            pnl=0.0,
+            last_price=150.0,
+            underlying_ltp=None,
+        ),
+    ]
+
+    def mock_batch_fetch(underlying_keys: set[str]) -> dict[str, float]:
+        if "MCX:CRUDEOIL25OCTFUT" in underlying_keys:
+            return {"MCX:CRUDEOIL25OCTFUT": 5150.0}
+        return {}
+
+    with patch(
+        "backend.api.routes.positions._batch_fetch_spots",
+        side_effect=mock_batch_fetch,
+    ):
+        _enrich_position_greeks(rows)
+
+    assert rows[0].underlying_ltp == 5150.0
+    assert rows[0].underlying_anchor_contract == "CRUDEOIL25OCTFUT", (
+        f"the monthly-cycle case must not regress — anchor contract must "
+        f"equal the same symbol underlying_ltp was quoted from, got "
+        f"{rows[0].underlying_anchor_contract!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_enrich_position_greeks_failed_quote_leaves_anchor_contract_none_too():
+    """P2-B's missing-vs-zero convention extends to the new field: a
+    failed/zero broker-quote resolution must leave BOTH `underlying_ltp`
+    AND `underlying_anchor_contract` at their None defaults, never a
+    fabricated contract symbol paired with a None price."""
+    from backend.api.routes.positions import _enrich_position_greeks
+    from backend.api.schemas import PositionRow
+
+    rows = [
+        PositionRow(
+            account="ZG0790",
+            tradingsymbol="CRUDEOIL25OCT9400CE",
+            exchange="MCX",
+            product="NRML",
+            quantity=10,
+            average_price=150.0,
+            pnl=0.0,
+            last_price=150.0,
+            underlying_ltp=None,
+        ),
+    ]
+
+    with patch(
+        "backend.api.routes.positions._batch_fetch_spots",
+        return_value={},  # broker quote failed entirely
+    ):
+        _enrich_position_greeks(rows)
+
+    assert rows[0].underlying_ltp is None
+    assert rows[0].underlying_anchor_contract is None, (
+        "a failed broker-quote resolution must leave underlying_anchor_contract "
+        "at its None default too, never a fabricated contract symbol"
+    )
+
+
+@pytest.mark.asyncio
+async def test_enrich_position_greeks_nse_option_never_gets_anchor_contract():
+    """NSE/NFO options must never get `underlying_anchor_contract` even
+    when the quote succeeds — the underlying key there is the cash/index
+    ticker itself (e.g. "NIFTY 50"), not a separately-tradeable contract
+    a consumer would want to display or subscribe to."""
+    from backend.api.routes.positions import _enrich_position_greeks
+    from backend.api.schemas import PositionRow
+
+    rows = [
+        PositionRow(
+            account="ZG0790",
+            tradingsymbol="RELIANCE25OCT2800CE",
+            exchange="NFO",
+            product="MIS",
+            quantity=10,
+            average_price=50.0,
+            pnl=0.0,
+            last_price=50.0,
+            underlying_ltp=None,
+        ),
+    ]
+
+    def mock_batch_fetch(underlying_keys: set[str]) -> dict[str, float]:
+        return {k: 2800.0 for k in underlying_keys}
+
+    with patch(
+        "backend.api.routes.positions._batch_fetch_spots",
+        side_effect=mock_batch_fetch,
+    ):
+        _enrich_position_greeks(rows)
+
+    assert rows[0].underlying_ltp == 2800.0
+    assert rows[0].underlying_anchor_contract is None, (
+        "NSE/NFO options must never get underlying_anchor_contract"
+    )
+
+
+@pytest.mark.asyncio
+async def test_subscribe_mcx_anchor_contracts_nowait_subscribes_unseen_anchor():
+    """The request-path ticker backstop fires a fire-and-forget subscribe
+    for each row's resolved `underlying_anchor_contract`, skipping any
+    anchor the ticker already has a live sym for (`has_sym()` pre-check)."""
+    from backend.api.routes.positions import _subscribe_mcx_anchor_contracts_nowait
+    from backend.api.schemas import PositionRow
+
+    rows = [
+        PositionRow(
+            account="ZG0790",
+            tradingsymbol="GOLD26DEC125000CE",
+            exchange="MCX",
+            product="NRML",
+            quantity=1,
+            average_price=500.0,
+            pnl=0.0,
+            last_price=500.0,
+            underlying_ltp=68000.0,
+            underlying_anchor_contract="GOLD27FEBFUT",
+        ),
+    ]
+
+    mock_ticker = MagicMock()
+    mock_ticker.has_sym.return_value = False
+
+    with patch(
+        "backend.brokers.kite_ticker.get_ticker", return_value=mock_ticker
+    ), patch(
+        "backend.api.routes.options._subscribe_anchor_nowait",
+        new_callable=AsyncMock,
+    ) as mock_sub:
+        _subscribe_mcx_anchor_contracts_nowait(rows)
+        # Let the fire-and-forget create_task actually run before asserting.
+        await asyncio.sleep(0)
+
+    mock_ticker.has_sym.assert_called_once_with("GOLD27FEBFUT")
+    mock_sub.assert_awaited_once_with("GOLD27FEBFUT", "MCX")
+
+
+@pytest.mark.asyncio
+async def test_subscribe_mcx_anchor_contracts_nowait_skips_already_subscribed():
+    """`has_sym()` returning True must skip the subscribe call entirely —
+    the common case for a repeat request."""
+    from backend.api.routes.positions import _subscribe_mcx_anchor_contracts_nowait
+    from backend.api.schemas import PositionRow
+
+    rows = [
+        PositionRow(
+            account="ZG0790",
+            tradingsymbol="GOLD26DEC125000CE",
+            exchange="MCX",
+            product="NRML",
+            quantity=1,
+            average_price=500.0,
+            pnl=0.0,
+            last_price=500.0,
+            underlying_ltp=68000.0,
+            underlying_anchor_contract="GOLD27FEBFUT",
+        ),
+    ]
+
+    mock_ticker = MagicMock()
+    mock_ticker.has_sym.return_value = True
+
+    with patch(
+        "backend.brokers.kite_ticker.get_ticker", return_value=mock_ticker
+    ), patch(
+        "backend.api.routes.options._subscribe_anchor_nowait",
+        new_callable=AsyncMock,
+    ) as mock_sub:
+        _subscribe_mcx_anchor_contracts_nowait(rows)
+        await asyncio.sleep(0)
+
+    mock_sub.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_subscribe_mcx_anchor_contracts_nowait_empty_rows_no_crash():
+    """No anchor contracts present (e.g. all equity rows) must no-op
+    without touching the ticker at all."""
+    from backend.api.routes.positions import _subscribe_mcx_anchor_contracts_nowait
+    from backend.api.schemas import PositionRow
+
+    rows = [
+        PositionRow(
+            account="ZG0790",
+            tradingsymbol="RELIANCE",
+            exchange="NSE",
+            product="CNC",
+            quantity=10,
+            average_price=2800.0,
+            pnl=0.0,
+            last_price=2850.0,
+        ),
+    ]
+
+    mock_ticker = MagicMock()
+    with patch("backend.brokers.kite_ticker.get_ticker", return_value=mock_ticker):
+        _subscribe_mcx_anchor_contracts_nowait(rows)
+        await asyncio.sleep(0)
+
+    mock_ticker.has_sym.assert_not_called()

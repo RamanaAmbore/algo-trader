@@ -85,3 +85,49 @@ describe('collectUnderlyings — anchor underlying must match the real option ro
     expect(String(anchor.displayUnderlying || anchor.underlying_group).toUpperCase()).toBe(realRowUnderlying);
   });
 });
+
+/**
+ * 2026-12-01 anchor-consistency fix — operator: "whatever you show in
+ * payoff layover for underlying price, show it in position legs of
+ * derivatives too and snapshot and other places... consistent across".
+ * `resolveUnderlyingForOption`'s own same-month heuristic is a real but
+ * WRONG approximation for GOLD/GOLDM/SILVER/SILVERM (their futures trade
+ * on a wider cycle than their options) — a held row's backend-resolved
+ * `underlying_anchor_contract` must override it, so Pulse's underlying-
+ * anchor row prices identically to the Payoff chart / Legs grid / Snapshot
+ * grid for the same held contract.
+ */
+describe('collectUnderlyings — underlying_anchor_contract override (2026-12-01)', () => {
+  it('a held GOLD Dec-option row\'s real anchor contract overrides the same-month heuristic', () => {
+    const { underlyingInfos } = collectUnderlyings({
+      pRows: [{
+        symbol: 'GOLD26DEC150000CE', exchange: 'MCX',
+        underlying_anchor_contract: 'GOLD26FEBFUT',
+      }],
+      hRows: [],
+      activeLists: [],
+      // Same-month heuristic resolves to the (wrong) Dec future.
+      findNearestFut: () => null,
+      listFuts: (root) => (root === 'GOLD' ? [{ s: 'GOLD26DECFUT', e: 'MCX', x: '2026-12-31' }] : []),
+      getInst: () => null,
+    });
+    const anchor = [...underlyingInfos.values()][0];
+    expect(anchor).toBeTruthy();
+    expect(anchor.tradingsymbol).toBe('GOLD26FEBFUT');
+    expect(anchor.quoteKey).toBe('MCX:GOLD26FEBFUT');
+  });
+
+  it('a held row with no anchor contract keeps the same-month heuristic unchanged (CRUDEOIL, monthly-cycle, unaffected)', () => {
+    const { underlyingInfos } = collectUnderlyings({
+      pRows: [{ symbol: 'CRUDEOIL26JUN5800CE', exchange: 'MCX' }],
+      hRows: [],
+      activeLists: [],
+      findNearestFut: () => null,
+      listFuts: (root) => (root === 'CRUDEOIL' ? [{ s: 'CRUDEOIL26JUNFUT', e: 'MCX', x: '2026-06-17' }] : []),
+      getInst: () => null,
+    });
+    const anchor = [...underlyingInfos.values()][0];
+    expect(anchor).toBeTruthy();
+    expect(anchor.tradingsymbol).toBe('CRUDEOIL26JUNFUT');
+  });
+});

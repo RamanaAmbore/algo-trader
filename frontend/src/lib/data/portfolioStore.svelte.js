@@ -115,7 +115,7 @@ const _EMPTY_ROOT_SPOT_CACHE = /** @type {Record<string, number>} */ ({});
  * @param {any[] | null | undefined} posRows
  * @param {(sym: string) => boolean} isFO
  * @param {(sym: string) => { root: string | null }} decompose
- * @param {(root: string) => number} getSpot
+ * @param {(root: string, anchorTs?: string|null) => number} getSpot
  * @param {Record<string, number>} prev
  * @returns {Record<string, number>}
  */
@@ -135,7 +135,28 @@ export function computeRootSpotCache(posRows, isFO, decompose, getSpot, prev) {
     if (!isFO(sym) || !sym) continue;
     const root = (decompose(sym).root || sym).toUpperCase();
     if (root && !(root in next)) {
-      const live = getSpot(root);
+      // 2026-12-01 anchor-consistency fix (operator: "whatever you show
+      // in payoff layover for underlying price, show it in position legs
+      // of derivatives too and snapshot and other places... consistent
+      // across") — `p` is the FIRST row seen for this root (same
+      // first-row-wins semantics this loop already had), so when it
+      // carries the backend's resolved `underlying_anchor_contract` (the
+      // real settlement-cycle future — wrong to assume front-month for
+      // GOLD/GOLDM/SILVER/SILVERM), price off THAT contract's own live
+      // tick instead of the naive front-month tick `getSpot(root)` used
+      // to resolve exclusively. SIMPLIFICATION, flagged: first-row-wins,
+      // not the backend's modal-expiry tie-break for the rare case of two
+      // different real expiries held on the same root at once — see
+      // resolveUnderlying.js:pickHeldAnchorContract's own docstring.
+      const anchorTs = p?.underlying_anchor_contract
+        ? String(p.underlying_anchor_contract).toUpperCase()
+        : null;
+      const live = getSpot(root, anchorTs);
+      // Fallback order when the anchor has no live tick yet: the row's
+      // own poll-frozen `underlying_ltp` (already anchor-priced by the
+      // backend when `anchorTs` is set) — NEVER the front-month
+      // batchQuote cache, which `getSpot` itself refuses to fall back to
+      // once an `anchorTs` is passed (see pickUnderlyingSpot's docstring).
       next[root] = live > 0 ? live : (Number(p?.underlying_ltp) || 0);
     }
   }
@@ -162,7 +183,7 @@ const _rootSpotCache = $derived.by(() => {
     posRows,
     isFOSymbol,
     decomposeSymbol,
-    (root) => untrack(() => getUnderlyingSpot(root)),
+    (root, anchorTs) => untrack(() => getUnderlyingSpot(root, anchorTs)),
     _rootSpotCacheLast,
   );
   return _rootSpotCacheLast;

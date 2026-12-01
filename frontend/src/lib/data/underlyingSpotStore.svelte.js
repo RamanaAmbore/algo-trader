@@ -83,10 +83,17 @@ function _uspotCacheKey(/** @type {string} */ root) {
  * must never happen in here.
  *
  * @param {string} root - e.g. "CRUDEOIL", "NIFTY", "GOLD"
+ * @param {string|null} [anchorTs] - 2026-12-01 anchor-consistency fix:
+ *   when the caller (portfolioStore's `computeRootSpotCache`, the only
+ *   caller with position-row visibility) has already resolved this root's
+ *   real held anchor contract, pass it here so NavStrip/Pulse's spot price
+ *   agrees with the Payoff chart / Legs grid / Snapshot grid for the same
+ *   held underlying, instead of silently reading front-month. See
+ *   `pickUnderlyingSpot`'s own docstring for the exact fallback contract.
  * @returns {number}
  */
-export function getUnderlyingSpot(root) {
-  return pickUnderlyingSpot(root, resolveUnderlyingTradingsymbol, getSnapshot, _quotes, findNearestFuture);
+export function getUnderlyingSpot(root, anchorTs) {
+  return pickUnderlyingSpot(root, resolveUnderlyingTradingsymbol, getSnapshot, _quotes, findNearestFuture, anchorTs);
 }
 
 /**

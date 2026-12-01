@@ -248,3 +248,95 @@ class TestAddMcxSpotAnchors:
             f"shared CRUDEOIL root (deduplicated across both legs), "
             f"got {mock_laf.await_count} calls"
         )
+
+    # -----------------------------------------------------------------
+    # 2026-12-01 — per-option REAL settlement-anchor subscription. The
+    # durable fix for GOLD/GOLDM/SILVER/SILVERM's bimonthly futures
+    # cycle: this is the SAME real anchor positions.py:_enrich_position_
+    # greeks stamps into `underlying_anchor_contract`, subscribed here
+    # as a plain pair so it survives the nightly ticker restart with no
+    # derivatives page open.
+    # -----------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_add_mcx_spot_anchors_subscribes_real_per_option_anchor_distinct_from_front_month(self):
+        """A December GOLD option's real settlement anchor (the February
+        future) must be subscribed as a PLAIN pair, additive to — never
+        replacing — the front-month (December) future the virtual-root
+        alias still points at."""
+        from backend.api.background import _add_mcx_spot_anchors
+
+        book_pairs = [("GOLD26DEC125000CE", "MCX")]
+        book_seen = set()
+
+        with patch("backend.api.algo.symbol_resolver.list_active_futures") as mock_laf, \
+             patch(
+                 "backend.api.algo.derivatives.option_underlying_quote_key",
+                 return_value="MCX:GOLD27FEBFUT",
+             ):
+            mock_laf.return_value = ["GOLD26DECFUT"]  # front-month, for the alias
+            aliases = await _add_mcx_spot_anchors(book_pairs, book_seen)
+
+        assert ("GOLD27FEBFUT", "MCX") in book_seen, (
+            f"the real per-option settlement anchor must be subscribed as "
+            f"a plain pair, book_seen={book_seen}"
+        )
+        assert ("GOLD27FEBFUT", "MCX") in book_pairs, (
+            f"the real per-option settlement anchor must be appended to "
+            f"book_pairs, got {book_pairs}"
+        )
+        assert aliases.get("GOLD26DECFUT") == "GOLD", (
+            f"the virtual-root alias must still point at front-month "
+            f"(December), never the per-option real anchor, got {aliases}"
+        )
+        assert "GOLD27FEBFUT" not in aliases, (
+            "the real per-option anchor must never itself become a "
+            "virtual-root alias target — exactly one deterministic token "
+            "per root for display purposes"
+        )
+
+    @pytest.mark.asyncio
+    async def test_add_mcx_spot_anchors_monthly_cycle_anchor_equals_front_month_no_dup(self):
+        """No regression for a verified-monthly commodity: when the real
+        per-option anchor equals the front-month future already
+        subscribed, it must not be appended a second time."""
+        from backend.api.background import _add_mcx_spot_anchors
+
+        book_pairs = [("CRUDEOIL26OCTCE", "MCX")]
+        book_seen = set()
+
+        with patch("backend.api.algo.symbol_resolver.list_active_futures") as mock_laf, \
+             patch(
+                 "backend.api.algo.derivatives.option_underlying_quote_key",
+                 return_value="MCX:CRUDEOIL26OCTFUT",
+             ):
+            mock_laf.return_value = ["CRUDEOIL26OCTFUT"]
+            await _add_mcx_spot_anchors(book_pairs, book_seen)
+
+        assert book_pairs.count(("CRUDEOIL26OCTFUT", "MCX")) == 1, (
+            f"a monthly-cycle root whose real anchor equals front-month "
+            f"must not be subscribed twice, book_pairs={book_pairs}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_add_mcx_spot_anchors_per_option_anchor_resolve_failure_no_crash(self):
+        """A single option symbol's anchor resolution raising must not
+        abort the whole function — the per-symbol try/except degrades
+        to skipping just that symbol."""
+        from backend.api.background import _add_mcx_spot_anchors
+
+        book_pairs = [("GOLD26DEC125000CE", "MCX")]
+        book_seen = set()
+
+        with patch("backend.api.algo.symbol_resolver.list_active_futures") as mock_laf, \
+             patch(
+                 "backend.api.algo.derivatives.option_underlying_quote_key",
+                 side_effect=Exception("cache miss boom"),
+             ):
+            mock_laf.return_value = ["GOLD26DECFUT"]
+            aliases = await _add_mcx_spot_anchors(book_pairs, book_seen)
+
+        assert aliases.get("GOLD26DECFUT") == "GOLD", (
+            f"the front-month alias must still be produced even when the "
+            f"per-option anchor resolve raises, got {aliases}"
+        )

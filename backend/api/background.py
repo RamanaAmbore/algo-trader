@@ -2485,11 +2485,15 @@ async def _add_mcx_spot_anchors(
     aliases: dict[str, str] = {}
     try:
         from backend.api.algo.symbol_resolver import list_active_futures as _laf
+        from backend.api.algo.derivatives import option_underlying_quote_key as _oukq
+        mcx_opt_syms = [
+            sym for sym, exch in book_pairs
+            if exch == 'MCX' and sym and _re_module.search(r'(CE|PE)$', sym)
+        ]
         mcx_roots = {
             _re_module.match(r'^([A-Z]+)', sym).group(1)
-            for sym, exch in book_pairs
-            if exch == 'MCX' and sym and _re_module.search(r'(CE|PE)$', sym)
-            and _re_module.match(r'^([A-Z]+)', sym)
+            for sym in mcx_opt_syms
+            if _re_module.match(r'^([A-Z]+)', sym)
         }
         for root in mcx_roots:
             futs = await _laf(root, 'MCX', limit=1)
@@ -2499,6 +2503,35 @@ async def _add_mcx_spot_anchors(
                     book_seen.add(key)
                     book_pairs.append(key)
                 aliases[futs[0].upper()] = root  # "CRUDEOIL26OCTFUT" → "CRUDEOIL"
+        # Per-option REAL settlement-anchor subscription (2026-12-01) —
+        # a held option's real underlying-spot pricing partner, resolved
+        # by `option_underlying_quote_key()` (the SAME function
+        # positions.py:_enrich_position_greeks uses to stamp
+        # `underlying_ltp`/`underlying_anchor_contract`), can differ from
+        # the plain front-month future subscribed just above for
+        # bimonthly-cycle roots (GOLD/GOLDM/SILVER/SILVERM) — a December
+        # option's real partner is the February future, not December.
+        # Added as a PLAIN subscription pair, never into `aliases`: the
+        # virtual-root display symbol (e.g. "GOLD") must keep resolving
+        # to exactly one deterministic front-month token regardless of
+        # which contract a specific option's own Greeks are priced
+        # against (see the "MCX virtual-root alias" invariant,
+        # CLAUDE.md). This is the durable fix — it re-runs every cycle
+        # with no page open, so it survives the nightly ticker restart
+        # and a conn_service restart; `positions.py`'s own request-path
+        # subscribe only closes the gap before this next runs.
+        for _opt_sym in mcx_opt_syms:
+            try:
+                _u_key = _oukq(_opt_sym)
+            except Exception:
+                continue
+            if not _u_key or not _u_key.startswith('MCX:'):
+                continue
+            _anchor_sym = _u_key.split(':', 1)[1]
+            _anchor_key = (_anchor_sym, 'MCX')
+            if _anchor_key not in book_seen:
+                book_seen.add(_anchor_key)
+                book_pairs.append(_anchor_key)
         # Pass 2: alias MCX futures roots not already covered by Pass 1
         # (pure-futures positions with no CE/PE, so they never appeared
         # in mcx_roots above).

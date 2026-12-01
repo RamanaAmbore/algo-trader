@@ -144,8 +144,13 @@ export function collectUnderlyings({ pRows, hRows, activeLists, findNearestFut, 
    * `parseDerivSymbol`'s own documented fallback role).
    * @param {string} sym
    * @param {string} triggerMajor
+   * @param {any} [row] - the full source row (position/holding), when
+   *   available, so a held row's own backend-resolved
+   *   `underlying_anchor_contract` can override this function's own
+   *   same-month approximation (see the 2026-12-01 override below).
+   *   Watchlist items never carry this field — omitted there, harmless.
    */
-  const addUnderlying = (sym, triggerMajor) => {
+  const addUnderlying = (sym, triggerMajor, row) => {
     const parsed = parseDerivSymbol(sym);
     if (!parsed) return;
     const { underlying: regexU, expiry, kind } = parsed;
@@ -154,9 +159,27 @@ export function collectUnderlyings({ pRows, hRows, activeLists, findNearestFut, 
     if (!isOpt && !isFut) return;
     const instU = getInst ? getInst(sym)?.u : null;
     const u = instU || regexU;
-    const info = isOpt
+    let info = isOpt
       ? resolveUnderlyingForOption(u, expiry, findNearestFut, listFuts)
       : resolveUnderlying(u, findNearestFut);
+    // 2026-12-01 anchor-consistency fix (operator: "whatever you show in
+    // payoff layover for underlying price, show it in position legs of
+    // derivatives too and snapshot and other places... consistent
+    // across") — `resolveUnderlyingForOption`'s own same-month heuristic
+    // (above) is a real but WRONG approximation for GOLD/GOLDM/SILVER/
+    // SILVERM, whose futures trade on a wider cycle than their options
+    // (see resolveUnderlying.js:resolveDisplayUnderlyingTs's own
+    // docstring). A held row carrying the backend's REAL resolved
+    // `underlying_anchor_contract` is authoritative over that heuristic —
+    // override the anchor's tradingsymbol/quoteKey (NOT underlying_group,
+    // which stays the option-month grouping bucket this heuristic already
+    // picked; only WHICH contract represents that bucket changes).
+    const realAnchor = row?.underlying_anchor_contract
+      ? String(row.underlying_anchor_contract).toUpperCase()
+      : '';
+    if (info && realAnchor && realAnchor !== info.tradingsymbol) {
+      info = { ...info, tradingsymbol: realAnchor, quoteKey: `${info.exchange}:${realAnchor}` };
+    }
     if (info && !underlyingInfos.has(info.underlying_group)) {
       underlyingInfos.set(info.underlying_group, { ...info, _major: triggerMajor });
     }
@@ -166,7 +189,7 @@ export function collectUnderlyings({ pRows, hRows, activeLists, findNearestFut, 
     const sym = String(r.symbol || r.tradingsymbol || '').toUpperCase();
     const exch = r.exchange || 'NFO';
     if (sym) {
-      addUnderlying(sym, 'positions');
+      addUnderlying(sym, 'positions', r);
       contractKeys.add(`${exch}:${sym}`);
     }
   }
@@ -174,7 +197,7 @@ export function collectUnderlyings({ pRows, hRows, activeLists, findNearestFut, 
     const sym = String(r.symbol || r.tradingsymbol || '').toUpperCase();
     const exch = r.exchange || 'NSE';
     if (sym) {
-      addUnderlying(sym, 'holdings');
+      addUnderlying(sym, 'holdings', r);
       contractKeys.add(`${exch}:${sym}`);
     }
   }
@@ -186,7 +209,7 @@ export function collectUnderlyings({ pRows, hRows, activeLists, findNearestFut, 
     const major = list?.is_pinned ? 'pinned' : 'watchlist';
     for (const it of (list?.items || [])) {
       const sym = String(it.tradingsymbol || '').toUpperCase();
-      if (sym) addUnderlying(sym, major);
+      if (sym) addUnderlying(sym, major, it);
     }
   }
 
