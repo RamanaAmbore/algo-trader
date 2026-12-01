@@ -15,6 +15,7 @@ this script's own collaborators (`get_broker`, `ingest_rows`,
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -663,10 +664,19 @@ class TestSyncAccount:
 # ---------------------------------------------------------------------------
 
 class TestArgParser:
-    def test_default_mode_is_backfill(self):
+    def test_default_mode_is_sync(self):
+        """2026-12-01: the default is now the marker-aware incremental
+        'sync' mode, NOT 'backfill' — see `_resolve_dhan_pull_range()`."""
         from scripts.dhan_pnl_sync import _build_arg_parser
         args = _build_arg_parser().parse_args([])
-        assert args.mode == "backfill"
+        assert args.mode == "sync"
+
+    def test_mode_choices_include_backfill_and_derive_pnl(self):
+        from scripts.dhan_pnl_sync import _build_arg_parser
+        args_backfill = _build_arg_parser().parse_args(["--mode", "backfill"])
+        args_derive = _build_arg_parser().parse_args(["--mode", "derive-pnl"])
+        assert args_backfill.mode == "backfill"
+        assert args_derive.mode == "derive-pnl"
 
     def test_account_is_repeatable(self):
         from scripts.dhan_pnl_sync import _build_arg_parser
@@ -695,24 +705,30 @@ class TestMain:
 
     @pytest.mark.asyncio
     async def test_dry_run_prints_plan_and_touches_nothing(self, monkeypatch, capsys):
-        from scripts.dhan_pnl_sync import main
+        from scripts.dhan_pnl_sync import main, _DEFAULT_BACKFILL_START
 
         row = MagicMock(account="DH3747", client_id="1100000001")
         with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=[row])), \
              patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)), \
              patch("scripts.dhan_pnl_sync.sync_account", new=AsyncMock()) as mock_sync:
             code = await main(["--dry-run"])
         assert code == 0
         mock_sync.assert_not_awaited()
         out = capsys.readouterr().out
-        assert "backfill" in out
+        assert "sync" in out
+        payload = json.loads(out)
+        assert payload["mode"] == "sync"
+        assert payload["last_synced_through"] is None
+        assert payload["start"] == _DEFAULT_BACKFILL_START.isoformat()
 
     @pytest.mark.asyncio
     async def test_no_active_accounts_returns_zero(self):
         from scripts.dhan_pnl_sync import main
 
         with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=[])), \
-             patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"):
+             patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)):
             code = await main([])
         assert code == 0
 
@@ -725,6 +741,8 @@ class TestMain:
         ok_outcome = MagicMock(ok=True, account="D2####", trades_ingested=1, ledger_ingested=1)
         with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=[row1, row2])), \
              patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)), \
+             patch("scripts.dhan_pnl_sync.mark_dhan_synced_through", new=AsyncMock()) as mock_mark, \
              patch("backend.brokers.connections.Connections") as mock_conn_cls, \
              patch("scripts.dhan_pnl_sync.sync_account",
                    new=AsyncMock(side_effect=[RuntimeError("boom"), ok_outcome])), \
@@ -736,3 +754,275 @@ class TestMain:
         _, kwargs = mock_alert.call_args
         assert kwargs["source_name"] == "Dhan P&L sync"
         assert kwargs["alert_event"] == "dhan_pnl_sync_failed"
+        mock_mark.assert_not_called(), "a failed run must never advance the marker"
+
+
+# ---------------------------------------------------------------------------
+# "Synced through" marker — read/write round-trip, no-marker fallback,
+# incremental default, explicit --start/--end override, and the
+# partial-run (--ledger-only / --trades-only) non-advancement decision.
+# (Gap 2, 2026-12-01)
+# ---------------------------------------------------------------------------
+
+class TestDhanSyncMarkerRoundTrip:
+    @pytest.mark.asyncio
+    async def test_load_returns_none_when_no_marker_row_exists(self):
+        from scripts.dhan_pnl_sync import load_dhan_last_synced_through, _DHAN_SYNC_MARKER_KEY
+        with patch("backend.shared.helpers.settings.get_string", return_value="") as mock_get:
+            out = await load_dhan_last_synced_through()
+        assert out is None
+        mock_get.assert_called_once_with(_DHAN_SYNC_MARKER_KEY, "")
+
+    @pytest.mark.asyncio
+    async def test_load_parses_a_valid_iso_date(self):
+        from scripts.dhan_pnl_sync import load_dhan_last_synced_through
+        with patch("backend.shared.helpers.settings.get_string", return_value="2026-11-29"):
+            out = await load_dhan_last_synced_through()
+        assert out == date(2026, 11, 29)
+
+    @pytest.mark.asyncio
+    async def test_load_returns_none_on_malformed_stored_value(self):
+        from scripts.dhan_pnl_sync import load_dhan_last_synced_through
+        with patch("backend.shared.helpers.settings.get_string", return_value="not-a-date"):
+            out = await load_dhan_last_synced_through()
+        assert out is None
+
+    @pytest.mark.asyncio
+    async def test_mark_persists_under_task_markers_category(self):
+        from scripts.dhan_pnl_sync import mark_dhan_synced_through, _DHAN_SYNC_MARKER_KEY
+        with patch("backend.shared.helpers.settings.set_string", new=AsyncMock()) as mock_set:
+            await mark_dhan_synced_through(date(2026, 12, 1))
+        mock_set.assert_awaited_once_with(
+            _DHAN_SYNC_MARKER_KEY, "2026-12-01", category="task_markers",
+        )
+
+
+class TestResolveDhanPullRange:
+    """`_resolve_dhan_pull_range()` — the pure-async leaf `main()` calls to
+    keep its own complexity under the project's CC gate."""
+
+    @pytest.mark.asyncio
+    async def test_sync_mode_no_marker_falls_back_to_backfill_start(self):
+        from scripts.dhan_pnl_sync import _resolve_dhan_pull_range, _DEFAULT_BACKFILL_START
+        args = MagicMock(mode="sync", start=None, end=None)
+        with patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)):
+            start, end, last_synced = await _resolve_dhan_pull_range(args, date(2026, 12, 1))
+        assert start == _DEFAULT_BACKFILL_START
+        assert end == date(2026, 12, 1)
+        assert last_synced is None
+
+    @pytest.mark.asyncio
+    async def test_sync_mode_with_marker_starts_the_day_after_it(self):
+        """Confirms the multi-day-gap-since-marker case resolves to a
+        correct, bounded range rather than an error or a silent no-op —
+        same property the Kite script's own `should_sync_today()`/
+        `resolve_sync_plan()` already provide for its marker."""
+        from scripts.dhan_pnl_sync import _resolve_dhan_pull_range
+        args = MagicMock(mode="sync", start=None, end=None)
+        with patch(
+            "scripts.dhan_pnl_sync.load_dhan_last_synced_through",
+            new=AsyncMock(return_value=date(2026, 11, 20)),
+        ):
+            start, end, last_synced = await _resolve_dhan_pull_range(args, date(2026, 12, 1))
+        assert start == date(2026, 11, 21)
+        assert end == date(2026, 12, 1)
+        assert last_synced == date(2026, 11, 20)
+
+    @pytest.mark.asyncio
+    async def test_explicit_start_overrides_the_marker_derived_default(self):
+        from scripts.dhan_pnl_sync import _resolve_dhan_pull_range
+        args = MagicMock(mode="sync", start=date(2026, 1, 1), end=None)
+        with patch(
+            "scripts.dhan_pnl_sync.load_dhan_last_synced_through",
+            new=AsyncMock(return_value=date(2026, 11, 20)),
+        ):
+            start, end, last_synced = await _resolve_dhan_pull_range(args, date(2026, 12, 1))
+        assert start == date(2026, 1, 1), "an explicit --start always wins over the marker default"
+        assert last_synced == date(2026, 11, 20), "the marker is still READ/returned for dry-run display"
+
+    @pytest.mark.asyncio
+    async def test_explicit_end_overrides_today(self):
+        from scripts.dhan_pnl_sync import _resolve_dhan_pull_range
+        args = MagicMock(mode="sync", start=None, end=date(2026, 11, 25))
+        with patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)):
+            start, end, last_synced = await _resolve_dhan_pull_range(args, date(2026, 12, 1))
+        assert end == date(2026, 11, 25)
+
+    @pytest.mark.asyncio
+    async def test_backfill_mode_ignores_the_marker_for_its_own_default_start(self):
+        from scripts.dhan_pnl_sync import _resolve_dhan_pull_range, _DEFAULT_BACKFILL_START
+        args = MagicMock(mode="backfill", start=None, end=None)
+        with patch(
+            "scripts.dhan_pnl_sync.load_dhan_last_synced_through",
+            new=AsyncMock(return_value=date(2026, 11, 20)),
+        ) as mock_load:
+            start, end, last_synced = await _resolve_dhan_pull_range(args, date(2026, 12, 1))
+        assert start == _DEFAULT_BACKFILL_START
+        assert last_synced is None, "backfill mode never even reads the marker"
+        mock_load.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_backfill_mode_explicit_start_still_overrides(self):
+        from scripts.dhan_pnl_sync import _resolve_dhan_pull_range
+        args = MagicMock(mode="backfill", start=date(2026, 3, 1), end=None)
+        start, end, last_synced = await _resolve_dhan_pull_range(args, date(2026, 12, 1))
+        assert start == date(2026, 3, 1)
+
+
+class TestDhanFullRunSucceeded:
+    def test_true_only_when_ok_and_both_surfaces_in_scope(self):
+        from scripts.dhan_pnl_sync import _dhan_full_run_succeeded
+        full_args = MagicMock(ledger_only=False, trades_only=False)
+        assert _dhan_full_run_succeeded(full_args, 0) is True
+
+    def test_false_on_nonzero_exit_code(self):
+        from scripts.dhan_pnl_sync import _dhan_full_run_succeeded
+        full_args = MagicMock(ledger_only=False, trades_only=False)
+        assert _dhan_full_run_succeeded(full_args, 1) is False
+
+    def test_false_when_ledger_only(self):
+        from scripts.dhan_pnl_sync import _dhan_full_run_succeeded
+        args = MagicMock(ledger_only=True, trades_only=False)
+        assert _dhan_full_run_succeeded(args, 0) is False
+
+    def test_false_when_trades_only(self):
+        from scripts.dhan_pnl_sync import _dhan_full_run_succeeded
+        args = MagicMock(ledger_only=False, trades_only=True)
+        assert _dhan_full_run_succeeded(args, 0) is False
+
+
+class TestMainMarkerAdvancement:
+    """End-to-end (through `main()`) marker-advancement behaviour —
+    complements the pure-function tests above with the real wiring."""
+
+    def _rows(self):
+        return [MagicMock(account="DH3747", client_id="1100000001")]
+
+    @pytest.mark.asyncio
+    async def test_successful_full_sync_run_advances_marker_to_end(self):
+        from scripts.dhan_pnl_sync import main
+
+        ok_outcome = MagicMock(ok=True, account="D1####", trades_ingested=1, ledger_ingested=1)
+        with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=self._rows())), \
+             patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)), \
+             patch("scripts.dhan_pnl_sync.mark_dhan_synced_through", new=AsyncMock()) as mock_mark, \
+             patch("scripts.dhan_pnl_sync._dhan_run_reconciliation", new=AsyncMock()), \
+             patch("backend.brokers.connections.Connections") as mock_conn_cls, \
+             patch("scripts.dhan_pnl_sync.sync_account", new=AsyncMock(return_value=ok_outcome)):
+            mock_conn_cls.return_value.rebuild_from_db = AsyncMock()
+            code = await main(["--end", "2026-11-30"])
+        assert code == 0
+        mock_mark.assert_awaited_once_with(date(2026, 11, 30))
+
+    @pytest.mark.asyncio
+    async def test_failed_full_sync_run_does_not_advance_marker(self):
+        from scripts.dhan_pnl_sync import main
+
+        bad_outcome = MagicMock(ok=False, account="D1####", trades_ingested=0, ledger_ingested=0,
+                                 segment_errors=["boom"])
+        with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=self._rows())), \
+             patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)), \
+             patch("scripts.dhan_pnl_sync.mark_dhan_synced_through", new=AsyncMock()) as mock_mark, \
+             patch("scripts.dhan_pnl_sync.alert_critical", new=AsyncMock()), \
+             patch("backend.brokers.connections.Connections") as mock_conn_cls, \
+             patch("scripts.dhan_pnl_sync.sync_account", new=AsyncMock(return_value=bad_outcome)):
+            mock_conn_cls.return_value.rebuild_from_db = AsyncMock()
+            code = await main(["--end", "2026-11-30"])
+        assert code == 1
+        mock_mark.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_ledger_only_successful_run_does_not_advance_marker(self):
+        """Decision: a partial run skips marker advancement entirely — it
+        did not sync BOTH surfaces, so the next full run must still
+        re-cover this exact range for the tradebook it skipped."""
+        from scripts.dhan_pnl_sync import main
+
+        ok_outcome = MagicMock(ok=True, account="D1####", trades_ingested=0, ledger_ingested=3)
+        with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=self._rows())), \
+             patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)), \
+             patch("scripts.dhan_pnl_sync.mark_dhan_synced_through", new=AsyncMock()) as mock_mark, \
+             patch("backend.brokers.connections.Connections") as mock_conn_cls, \
+             patch("scripts.dhan_pnl_sync.sync_account", new=AsyncMock(return_value=ok_outcome)):
+            mock_conn_cls.return_value.rebuild_from_db = AsyncMock()
+            code = await main(["--end", "2026-11-30", "--ledger-only"])
+        assert code == 0
+        mock_mark.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_trades_only_successful_run_does_not_advance_marker(self):
+        from scripts.dhan_pnl_sync import main
+
+        ok_outcome = MagicMock(ok=True, account="D1####", trades_ingested=3, ledger_ingested=0)
+        with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=self._rows())), \
+             patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)), \
+             patch("scripts.dhan_pnl_sync.mark_dhan_synced_through", new=AsyncMock()) as mock_mark, \
+             patch("scripts.dhan_pnl_sync._dhan_run_reconciliation", new=AsyncMock()), \
+             patch("backend.brokers.connections.Connections") as mock_conn_cls, \
+             patch("scripts.dhan_pnl_sync.sync_account", new=AsyncMock(return_value=ok_outcome)):
+            mock_conn_cls.return_value.rebuild_from_db = AsyncMock()
+            code = await main(["--end", "2026-11-30", "--trades-only"])
+        assert code == 0
+        mock_mark.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_backfill_mode_successful_run_also_advances_marker(self):
+        """Mirrors the Kite Console script's own "backfill also marks the
+        marker" efficiency fix."""
+        from scripts.dhan_pnl_sync import main
+
+        ok_outcome = MagicMock(ok=True, account="D1####", trades_ingested=1, ledger_ingested=1)
+        with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=self._rows())), \
+             patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch("scripts.dhan_pnl_sync.mark_dhan_synced_through", new=AsyncMock()) as mock_mark, \
+             patch("scripts.dhan_pnl_sync._dhan_run_reconciliation", new=AsyncMock()), \
+             patch("backend.brokers.connections.Connections") as mock_conn_cls, \
+             patch("scripts.dhan_pnl_sync.sync_account", new=AsyncMock(return_value=ok_outcome)):
+            mock_conn_cls.return_value.rebuild_from_db = AsyncMock()
+            code = await main(["--mode", "backfill", "--start", "2026-04-01", "--end", "2026-11-30"])
+        assert code == 0
+        mock_mark.assert_awaited_once_with(date(2026, 11, 30))
+
+    @pytest.mark.asyncio
+    async def test_already_synced_through_today_short_circuits_with_no_broker_call(self):
+        """start > end (e.g. a second same-day run) must resolve to a
+        clean, logged no-op — never an error, never a broker round-trip."""
+        from scripts.dhan_pnl_sync import main
+
+        with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=self._rows())), \
+             patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch(
+                 "scripts.dhan_pnl_sync.load_dhan_last_synced_through",
+                 new=AsyncMock(return_value=date(2026, 11, 30)),
+             ), \
+             patch("backend.brokers.connections.Connections") as mock_conn_cls, \
+             patch("scripts.dhan_pnl_sync.sync_account", new=AsyncMock()) as mock_sync:
+            mock_conn_cls.return_value.rebuild_from_db = AsyncMock()
+            code = await main(["--end", "2026-11-30"])
+        assert code == 0
+        mock_sync.assert_not_awaited()
+        mock_conn_cls.return_value.rebuild_from_db.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_reconciliation_still_runs_on_a_successful_sync_mode_run(self):
+        """Confirms the already-existing reconciliation gate
+        (`exit_code == 0 and not args.ledger_only`) fires for the new
+        default 'sync' mode too, not only 'backfill'."""
+        from scripts.dhan_pnl_sync import main
+
+        ok_outcome = MagicMock(ok=True, account="D1####", trades_ingested=1, ledger_ingested=1)
+        with patch("scripts.dhan_pnl_sync.load_active_dhan_accounts", new=AsyncMock(return_value=self._rows())), \
+             patch("scripts.dhan_pnl_sync._register_all_active_dhan_masks"), \
+             patch("scripts.dhan_pnl_sync.load_dhan_last_synced_through", new=AsyncMock(return_value=None)), \
+             patch("scripts.dhan_pnl_sync.mark_dhan_synced_through", new=AsyncMock()), \
+             patch("scripts.dhan_pnl_sync._dhan_run_reconciliation", new=AsyncMock()) as mock_recon, \
+             patch("backend.brokers.connections.Connections") as mock_conn_cls, \
+             patch("scripts.dhan_pnl_sync.sync_account", new=AsyncMock(return_value=ok_outcome)):
+            mock_conn_cls.return_value.rebuild_from_db = AsyncMock()
+            code = await main(["--end", "2026-11-30"])
+        assert code == 0
+        mock_recon.assert_awaited_once()

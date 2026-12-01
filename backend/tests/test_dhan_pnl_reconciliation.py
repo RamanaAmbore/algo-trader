@@ -817,6 +817,14 @@ class TestMainReconciliationWiring:
         )
         recon_mock = AsyncMock()
         monkeypatch.setattr(dmod, "_dhan_run_reconciliation", recon_mock)
+        # 2026-12-01 (Gap 2): a successful FULL backfill now also advances
+        # the "synced through" marker (mirrors the Kite Console script's
+        # own "backfill also marks the marker" efficiency fix) — mocked
+        # here so this test stays a pure unit test of the reconciliation
+        # wiring, not a real settings/DB write. See `TestMainMarkerAdvancement`
+        # in `test_dhan_pnl_sync.py` for dedicated coverage of the marker
+        # advancement itself.
+        monkeypatch.setattr(dmod, "mark_dhan_synced_through", AsyncMock())
         with patch("backend.brokers.connections.Connections.rebuild_from_db", AsyncMock()):
             exit_code = await dmod.main(["--mode", "backfill", "--start", "2026-04-01", "--end", "2026-04-30"])
 

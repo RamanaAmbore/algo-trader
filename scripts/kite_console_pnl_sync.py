@@ -3383,6 +3383,32 @@ async def alert_pnl_reconciliation_disagreement(
     await _flush_and_dispatch_once()
 
 
+async def _run_reconciliation_and_alert() -> None:
+    """Best-effort reconciliation summary — never raises, never blocks the
+    real sync outcome. Shared by BOTH `main()`'s successful `backfill` and
+    `sync` branches (2026-12-01 fix — a daily `--mode sync` run used to
+    never reconcile at all, only the lighter, unconditional
+    `check_pnl_duplicates_and_gaps()` call at the end of `main()`), so an
+    ongoing sync gets the SAME `daily_book` ground-truth check a one-time
+    backfill already got. Extracted so the exact log+alert shape can't
+    drift between the two call sites."""
+    try:
+        summary = await reconcile_against_daily_book()
+        logger.info(
+            "[KITE-CONSOLE-SYNC] reconciliation: %d group(s) compared, "
+            "%d discrepancy/discrepancies found (%d missing, %d disagree)",
+            summary["groups_compared"], summary["discrepancy_count"],
+            summary["missing_count"], summary["disagree_count"],
+        )
+        # Part 3 — surface any genuine "disagree" groups through the
+        # standard log-then-dispatch alert pipeline (never a direct
+        # send — see `alert_pnl_reconciliation_disagreement()`'s own
+        # docstring).
+        await alert_pnl_reconciliation_disagreement(summary)
+    except Exception:
+        logger.exception("[KITE-CONSOLE-SYNC] reconciliation summary failed (non-fatal)")
+
+
 # ---------------------------------------------------------------------------
 # CLI entrypoint
 # ---------------------------------------------------------------------------
@@ -3554,6 +3580,14 @@ async def main(argv: "list[str] | None" = None) -> int:
     if args.mode == "sync" and exit_code == 0:
         await mark_synced_through(today)
 
+        # 2026-12-01 fix — an ongoing daily `--mode sync` run used to never
+        # reconcile against `daily_book` at all (only the lighter
+        # `check_pnl_duplicates_and_gaps()` call below, which runs
+        # unconditionally for both modes). A `sync` run's own CSV-sourced
+        # ground truth is just as real as a `backfill` run's, so it gets
+        # the SAME reconciliation check — see `_run_reconciliation_and_alert()`.
+        await _run_reconciliation_and_alert()
+
     if args.mode == "backfill" and exit_code == 0:
         # 2026-11-26 — also mark the sync-through marker on a successful
         # backfill (mirroring the sync branch above). This is an
@@ -3574,21 +3608,7 @@ async def main(argv: "list[str] | None" = None) -> int:
         # the real sync outcome. A backfill is the point where the
         # CSV-sourced ground truth is most complete, so it's the most
         # meaningful moment to compare it against daily_book.
-        try:
-            summary = await reconcile_against_daily_book()
-            logger.info(
-                "[KITE-CONSOLE-SYNC] reconciliation: %d group(s) compared, "
-                "%d discrepancy/discrepancies found (%d missing, %d disagree)",
-                summary["groups_compared"], summary["discrepancy_count"],
-                summary["missing_count"], summary["disagree_count"],
-            )
-            # Part 3 — surface any genuine "disagree" groups through the
-            # standard log-then-dispatch alert pipeline (never a direct
-            # send — see `alert_pnl_reconciliation_disagreement()`'s own
-            # docstring).
-            await alert_pnl_reconciliation_disagreement(summary)
-        except Exception:
-            logger.exception("[KITE-CONSOLE-SYNC] reconciliation summary failed (non-fatal)")
+        await _run_reconciliation_and_alert()
 
     # Daily resilient duplicate + missing-month gap check (see
     # `check_pnl_duplicates_and_gaps()`'s own docstring) — runs for BOTH

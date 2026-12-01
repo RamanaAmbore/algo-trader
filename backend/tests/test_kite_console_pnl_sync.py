@@ -2920,6 +2920,149 @@ class TestFilterPlanToSegments:
 
 
 # ===========================================================================
+# 14b. Gap 1 fix (2026-12-01) — a successful `--mode sync` run must
+# reconcile against `daily_book` too, not only `--mode backfill`. Both
+# branches now share `_run_reconciliation_and_alert()`.
+# ===========================================================================
+
+class TestSyncModeAlsoReconciles:
+    def _common_patches(self, monkeypatch, *, trigger=date(2026, 11, 24)):
+        monkeypatch.setattr(
+            mod, "load_active_kite_accounts",
+            AsyncMock(return_value=[_fake_broker_account_row("ZRECON1")]),
+        )
+        monkeypatch.setattr("backend.api.database.async_session", _FakeSessionCtx())
+        monkeypatch.setattr(
+            mod, "collect_recent_fo_expiry_dates",
+            AsyncMock(return_value={("NFO", date(2026, 11, 20))}),
+        )
+        monkeypatch.setattr(mod, "compute_trigger_dates", AsyncMock(return_value={trigger}))
+        monkeypatch.setattr(mod, "load_last_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(mod, "mark_synced_through", AsyncMock())
+        import backend.shared.helpers.date_time_utils as dtu
+        monkeypatch.setattr(
+            dtu, "timestamp_indian",
+            lambda: datetime(trigger.year, trigger.month, trigger.day, 9, 0, tzinfo=timezone.utc),
+        )
+
+    @pytest.mark.asyncio
+    async def test_successful_sync_run_calls_reconciliation_and_alert(self, monkeypatch):
+        self._common_patches(monkeypatch)
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(account="Z1####", ok=True)),
+        )
+        recon_mock = AsyncMock(return_value={
+            "groups_compared": 1, "discrepancy_count": 0,
+            "missing_count": 0, "disagree_count": 0,
+        })
+        monkeypatch.setattr(mod, "reconcile_against_daily_book", recon_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_pnl_reconciliation_disagreement", alert_mock)
+
+        rc = await mod.main(["--mode", "sync"])
+
+        assert rc == 0
+        recon_mock.assert_awaited_once()
+        alert_mock.assert_awaited_once_with(recon_mock.return_value)
+
+    @pytest.mark.asyncio
+    async def test_failed_sync_run_never_reconciles(self, monkeypatch):
+        self._common_patches(monkeypatch)
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(account="Z1####", ok=False, reason="boom")),
+        )
+        recon_mock = AsyncMock()
+        monkeypatch.setattr(mod, "reconcile_against_daily_book", recon_mock)
+
+        rc = await mod.main(["--mode", "sync"])
+
+        assert rc == 1
+        recon_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_reconciliation_failure_is_swallowed_never_raises_and_never_changes_exit_code(
+        self, monkeypatch,
+    ):
+        """Mirrors the pre-existing backfill-branch contract: a
+        reconciliation-pipeline exception must never propagate out of
+        `main()` and must never flip a successful run's exit code."""
+        self._common_patches(monkeypatch)
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(account="Z1####", ok=True)),
+        )
+        monkeypatch.setattr(
+            mod, "reconcile_against_daily_book",
+            AsyncMock(side_effect=RuntimeError("DB unreachable")),
+        )
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_pnl_reconciliation_disagreement", alert_mock)
+
+        rc = await mod.main(["--mode", "sync"])
+
+        assert rc == 0, "a reconciliation failure must never flip a successful run's exit code"
+        alert_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_backfill_branch_reconciliation_still_fires_unchanged(self, monkeypatch):
+        """Regression guard for the shared-helper extraction — the
+        pre-existing `backfill` branch behaviour must be byte-identical."""
+        monkeypatch.setattr(
+            mod, "load_active_kite_accounts",
+            AsyncMock(return_value=[_fake_broker_account_row("ZRECON2")]),
+        )
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(account="Z1####", ok=True)),
+        )
+        monkeypatch.setattr(mod, "mark_synced_through", AsyncMock())
+        recon_mock = AsyncMock(return_value={
+            "groups_compared": 2, "discrepancy_count": 1,
+            "missing_count": 0, "disagree_count": 1,
+        })
+        monkeypatch.setattr(mod, "reconcile_against_daily_book", recon_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_pnl_reconciliation_disagreement", alert_mock)
+
+        rc = await mod.main(["--mode", "backfill"])
+
+        assert rc == 0
+        recon_mock.assert_awaited_once()
+        alert_mock.assert_awaited_once_with(recon_mock.return_value)
+
+
+class TestRunReconciliationAndAlertHelper:
+    """Direct coverage of the extracted shared helper itself."""
+
+    @pytest.mark.asyncio
+    async def test_calls_reconcile_then_alert_with_its_result(self, monkeypatch):
+        summary = {
+            "groups_compared": 3, "discrepancy_count": 1,
+            "missing_count": 1, "disagree_count": 0,
+        }
+        recon_mock = AsyncMock(return_value=summary)
+        monkeypatch.setattr(mod, "reconcile_against_daily_book", recon_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_pnl_reconciliation_disagreement", alert_mock)
+
+        await mod._run_reconciliation_and_alert()
+
+        recon_mock.assert_awaited_once_with()
+        alert_mock.assert_awaited_once_with(summary)
+
+    @pytest.mark.asyncio
+    async def test_swallows_any_exception(self, monkeypatch):
+        monkeypatch.setattr(
+            mod, "reconcile_against_daily_book",
+            AsyncMock(side_effect=RuntimeError("boom")),
+        )
+        # Must not raise.
+        await mod._run_reconciliation_and_alert()
+
+
+# ===========================================================================
 # 15. pnl_pull_range / sync_plan() — REMOVED, 2026-11-26. Both report
 # types now pull `plan`'s own range (see `sync_account()`), chunked by
 # `chunk_by_calendar_month()` — there is no separate fixed-anchor pnl

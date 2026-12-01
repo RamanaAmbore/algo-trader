@@ -86,6 +86,24 @@ already-ingested tradebook rows, restricted to symbols that are flat
 silently including) any symbol that isn't. Run once, best-effort, at the
 end of a successful `main()` call (unless `--ledger-only`).
 
+INCREMENTAL DAILY MODE (added 2026-12-01) — `--mode sync` is now the
+DEFAULT: with no explicit `--start`, the pull range starts the day after
+the persisted "synced through" marker (`_DHAN_SYNC_MARKER_KEY`, stored via
+the same `task_markers` settings category
+`scripts.kite_console_pnl_sync.mark_synced_through()` uses for its own
+marker — see `load_dhan_last_synced_through()` / `mark_dhan_synced_through()`),
+falling back to `_DEFAULT_BACKFILL_START` on this process's first-ever run.
+A bare invocation with no flags at all — the shape the daily scheduled job
+runs — is therefore always safe: it never re-pulls an already-covered
+range, and a multi-day gap since the last marker (a missed run) is bridged
+in one go. `--mode backfill` is the explicit, marker-IGNORING one-time full
+pull; it still advances the marker on success (an efficiency fix mirroring
+the Kite Console script's own backfill branch). The marker is deliberately
+NOT advanced by a `--ledger-only`/`--trades-only` (partial) run — see
+`_dhan_full_run_succeeded()`'s own docstring. Reconciliation above now also
+runs on a successful `sync`-mode run, not only `backfill` (same gate:
+`exit_code == 0 and not args.ledger_only`).
+
 ROW SHAPE — every row this script writes lands in the SAME
 `broker_pnl_history` table Kite's own rows use, with `broker='dhan'`
 (see that model's own column comment). `classify_instrument`,
@@ -128,7 +146,7 @@ import argparse
 import asyncio
 import sys
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -164,6 +182,44 @@ from scripts.kite_console_pnl_sync import (  # noqa: E402
 # trading history start date, and not verified against any cap Dhan's own
 # `get_trade_history` endpoint may impose on the requested range.
 _DEFAULT_BACKFILL_START = date(2026, 4, 1)
+
+# ---------------------------------------------------------------------------
+# "Synced through" marker (added 2026-12-01) — mirrors
+# `scripts.kite_console_pnl_sync.load_last_synced_through()` /
+# `mark_synced_through()` exactly: same `task_markers` settings category,
+# same `get_string`/`set_string` storage mechanism, distinct key. Unlike
+# Kite's marker (which gates an expiry-TRIGGER detector — `should_sync_
+# today()`), Dhan has no analogous per-expiry trigger concept, so this is
+# simply "the last date a FULL (both tradebook + ledger) sync run covered
+# through" — read by `--mode sync` (the default) to resolve an incremental
+# `--start` when none is given explicitly.
+# ---------------------------------------------------------------------------
+_DHAN_SYNC_MARKER_KEY = "task_markers.dhan_pnl_sync_last_synced_date"
+
+
+async def load_dhan_last_synced_through() -> "date | None":
+    """Pure read (no DB I/O — `get_string()` reads the in-process settings
+    cache) of the persisted "synced through" marker. Returns `None` when no
+    marker row exists yet (this process's first-ever `--mode sync` run, or
+    a value that fails to parse as an ISO date) — a `None` is the SAFE
+    "never synced before" signal, resolved by the caller to
+    `_DEFAULT_BACKFILL_START`, never to an error."""
+    from backend.shared.helpers.settings import get_string
+    raw = get_string(_DHAN_SYNC_MARKER_KEY, "")
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+async def mark_dhan_synced_through(d: date) -> None:
+    """Persist the "synced through" marker — same `task_markers` category
+    `scripts.kite_console_pnl_sync.mark_synced_through()` uses for its own
+    marker, distinct key."""
+    from backend.shared.helpers.settings import set_string
+    await set_string(_DHAN_SYNC_MARKER_KEY, d.isoformat(), category="task_markers")
 
 # Dhan's (already Kite-mapped, via `_EXCHANGE_TO_DHAN`'s reverse) exchange
 # string -> this table's own segment vocabulary. Deliberately NOT
@@ -785,14 +841,30 @@ async def _dhan_run_reconciliation() -> None:
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--mode", choices=("backfill", "derive-pnl"), default="backfill",
-        help="'backfill' (default) pulls tradebook/ledger rows from Dhan's "
-             "REST API — unchanged. 'derive-pnl' (2026-11-30) runs the FIFO "
-             "realized-P&L derivation over ALREADY-INGESTED tradebook rows "
-             "— no broker call, no Connections() bootstrap. See "
-             "`backend.api.algo.pnl_history`'s 'Dhan-only: realized P&L "
-             "derived via FIFO' section for the full design, including the "
-             "4 correctness gaps it addresses.",
+        "--mode", choices=("sync", "backfill", "derive-pnl"), default="sync",
+        help="'sync' (DEFAULT, added 2026-12-01) is the ONGOING incremental "
+             "daily pull: with no explicit --start, the range starts the day "
+             "after the persisted 'synced through' marker "
+             f"({_DHAN_SYNC_MARKER_KEY}), or {_DEFAULT_BACKFILL_START.isoformat()} "
+             "when no marker exists yet (this process's first-ever run) — so a "
+             "bare invocation with no flags at all is always safe: it never "
+             "re-pulls an already-covered range, and a multi-day gap since the "
+             "last marker (a missed run) is bridged in one go, through --end "
+             "(default: today). On a successful FULL run (not --ledger-only / "
+             "--trades-only — see those flags' own help), the marker advances "
+             "to --end. 'backfill' is the explicit, marker-IGNORING one-time "
+             f"full historical pull (default start unchanged: "
+             f"{_DEFAULT_BACKFILL_START.isoformat()}) — it still advances the "
+             "marker on a successful full run too (an efficiency fix mirroring "
+             "the Kite Console script's own backfill branch: without it, the "
+             "FIRST ongoing 'sync' run after a one-time 'backfill' would "
+             "immediately re-pull the whole backfilled range again). "
+             "'derive-pnl' (2026-11-30) runs the FIFO realized-P&L derivation "
+             "over ALREADY-INGESTED tradebook rows — no broker call, no "
+             "Connections() bootstrap, and no interaction with the 'synced "
+             "through' marker. See `backend.api.algo.pnl_history`'s "
+             "'Dhan-only: realized P&L derived via FIFO' section for the full "
+             "design, including the 4 correctness gaps it addresses.",
     )
     p.add_argument(
         "--account", action="append", default=None,
@@ -803,9 +875,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--start", type=lambda s: date.fromisoformat(s), default=None,
-        help=f"Backfill start date (YYYY-MM-DD). Default: "
-             f"{_DEFAULT_BACKFILL_START.isoformat()} — an unverified "
-             f"guess, not the account's confirmed trading-history start.",
+        help="Pull start date (YYYY-MM-DD). Explicit --start always wins over "
+             "'sync' mode's marker-derived default and over 'backfill' mode's "
+             f"own default ({_DEFAULT_BACKFILL_START.isoformat()}).",
     )
     p.add_argument(
         "--end", type=lambda s: date.fromisoformat(s), default=None,
@@ -813,11 +885,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--ledger-only", action="store_true",
-        help="Pull only the ledger, skipping the tradebook entirely.",
+        help="Pull only the ledger, skipping the tradebook entirely. A "
+             "successful --ledger-only run does NOT advance the 'synced "
+             "through' marker — it covered only one of the two surfaces, so "
+             "the next full run must still re-cover this exact range for the "
+             "tradebook it skipped.",
     )
     p.add_argument(
         "--trades-only", action="store_true",
-        help="Pull only the tradebook, skipping the ledger entirely.",
+        help="Pull only the tradebook, skipping the ledger entirely. Same "
+             "marker-non-advancement rule as --ledger-only, for the ledger "
+             "surface it skipped.",
     )
     p.add_argument(
         "--dry-run", action="store_true",
@@ -903,6 +981,62 @@ async def _run_derive_pnl_mode(args) -> int:
     return 0
 
 
+async def _resolve_dhan_pull_range(
+    args, today: date,
+) -> "tuple[date, date, date | None]":
+    """Resolves `(start, end, last_synced_through)` for 'sync'/'backfill'
+    mode. Extracted out of `main()` to keep that function's own
+    complexity under this project's CC gate — a pure/async leaf with one
+    settings read and no other side effects, directly unit-testable.
+
+    'sync' (the default) resolves its own start from the persisted
+    "synced through" marker, falling back to `_DEFAULT_BACKFILL_START` on
+    this process's first-ever run (no marker row yet) — see
+    `load_dhan_last_synced_through()`'s own docstring. 'backfill' always
+    ignores the marker for its own start (explicit, one-time full pull).
+    An explicit `--start`/`--end` always wins over either default."""
+    last_synced: "date | None" = None
+    if args.mode == "sync":
+        last_synced = await load_dhan_last_synced_through()
+        default_start = (
+            last_synced + timedelta(days=1) if last_synced is not None
+            else _DEFAULT_BACKFILL_START
+        )
+    else:
+        default_start = _DEFAULT_BACKFILL_START
+    start = args.start or default_start
+    end = args.end or today
+    return start, end, last_synced
+
+
+def _dhan_dry_run_payload(
+    args, target_rows: "list", start: date, end: date, last_synced: "date | None",
+) -> dict:
+    """Pure builder for `--dry-run`'s printed plan — extracted alongside
+    `_resolve_dhan_pull_range()` for the same CC-gate reason."""
+    from backend.shared.helpers.utils import mask_account
+    return {
+        "mode": args.mode,
+        "accounts": [mask_account(r.account) for r in target_rows],
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "ledger_only": args.ledger_only,
+        "trades_only": args.trades_only,
+        "last_synced_through": last_synced.isoformat() if last_synced else None,
+    }
+
+
+def _dhan_full_run_succeeded(args, exit_code: int) -> bool:
+    """True only for a successful FULL run (both tradebook and ledger
+    were in scope this invocation) — gates "synced through" marker
+    advancement. See `_build_arg_parser()`'s `--ledger-only`/
+    `--trades-only` help text for why a partial run must never advance
+    the marker: it covered only one of the two surfaces, so the next
+    full run must still re-cover this exact range for the surface this
+    run skipped."""
+    return exit_code == 0 and not args.ledger_only and not args.trades_only
+
+
 async def main(argv: "list[str] | None" = None) -> int:
     import json
     from backend.brokers.connections import Connections
@@ -923,23 +1057,29 @@ async def main(argv: "list[str] | None" = None) -> int:
     target_rows = [r for r in all_rows if wanted is None or r.account in wanted]
 
     today = timestamp_indian().date()
-    start = args.start or _DEFAULT_BACKFILL_START
-    end = args.end or today
+    start, end, last_synced = await _resolve_dhan_pull_range(args, today)
 
     if args.dry_run:
-        from backend.shared.helpers.utils import mask_account
-        print(json.dumps({
-            "mode": args.mode,
-            "accounts": [mask_account(r.account) for r in target_rows],
-            "start": start.isoformat(),
-            "end": end.isoformat(),
-            "ledger_only": args.ledger_only,
-            "trades_only": args.trades_only,
-        }, indent=2))
+        print(json.dumps(
+            _dhan_dry_run_payload(args, target_rows, start, end, last_synced),
+            indent=2,
+        ))
         return 0
 
     if not target_rows:
         logger.warning("dhan_pnl_sync: no active Dhan accounts to sync")
+        return 0
+
+    if start > end:
+        # Only reachable in 'sync' mode (an already-up-to-date marker, e.g.
+        # a second same-day run) or an operator-supplied inverted explicit
+        # range — never an error, never a silent no-op: logged, and the
+        # marker is left untouched (it already covers `end`).
+        logger.info(
+            "dhan_pnl_sync: resolved range is empty (start %s > end %s) — "
+            "already synced through; nothing to do",
+            start, end,
+        )
         return 0
 
     # Populate `Connections`/the broker registry so `get_broker()` can
@@ -988,6 +1128,22 @@ async def main(argv: "list[str] | None" = None) -> int:
                 "dhan_pnl_sync: %s ok — %d trade row(s), %d ledger row(s)",
                 outcome.account, outcome.trades_ingested, outcome.ledger_ingested,
             )
+
+    # Advance the "synced through" marker on a successful FULL run only
+    # (both 'sync' and 'backfill' — mirrors the Kite Console script's own
+    # "backfill also marks the marker" efficiency fix, so the FIRST
+    # ongoing 'sync' after a one-time 'backfill' doesn't immediately
+    # re-pull the whole backfilled range again). Deliberately gated on
+    # `not args.ledger_only and not args.trades_only`: a partial run has
+    # NOT synced both surfaces, so the next full run must still re-cover
+    # this exact range for whichever surface this run skipped — advancing
+    # the marker here would silently let that gap slip past the next
+    # run's own `start` floor. Marks through `end`, not `today` — matches
+    # whatever range was ACTUALLY resolved (an explicit `--end` is honoured
+    # exactly, same as the Kite script marks through its own resolved
+    # `today`).
+    if _dhan_full_run_succeeded(args, exit_code):
+        await mark_dhan_synced_through(end)
 
     # Best-effort reconciliation summary — mirrors
     # scripts.kite_console_pnl_sync.main()'s own post-backfill gate
