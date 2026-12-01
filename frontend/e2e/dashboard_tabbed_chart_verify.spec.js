@@ -88,3 +88,78 @@ test(`dashboard tabbed chart + header cleanup [${BASE}]`, async ({ page }) => {
     expect(bottomTextCount, 'no x-axis HH:MM text labels on intraday chart').toBe(0);
   }
 });
+
+// 2026-12-01 operator report: "intraday p&l charts in dashboard are also
+// not updated correctly". Root cause: the equity curve's rightmost plotted
+// point came ONLY from the backend's ~5-minute-cadence `_intraday_equity`
+// poll, while the "P&L TODAY" stat overlay directly above it is live
+// (poll/tick-driven via baseDayPnlForPosition). The two could disagree by
+// up to 5 minutes' worth of market movement. Fix: a derived live tail
+// point (sourced from the SAME shared getters the stat overlay uses) is
+// appended to the display-only points array, so the curve's right edge
+// always agrees with the overlay. This test pins that: hovering at the
+// chart's right edge must show a ΔH+ΔP tooltip value matching the P&L
+// TODAY stat, on both desktop and mobile viewports.
+for (const vp of [
+  { name: 'desktop', width: 1440, height: 1000 },
+  { name: 'mobile',  width: 390,  height: 844 },
+]) {
+  test(`dashboard intraday chart right-edge matches live P&L TODAY stat — ${vp.name} [${BASE}]`, async ({ page }) => {
+    let tok = null;
+    for (const u of ['ambore', 'rambo']) {
+      const r = await page.request.post(`${BASE}/api/auth/login`, {
+        data: { username: u, password: _AUTH_PASS },
+      });
+      if (r.ok()) { tok = (await r.json()).access_token; break; }
+    }
+    if (!tok) throw new Error(`login failed against ${BASE}`);
+    await page.context().addInitScript((t) => { sessionStorage.setItem('ramboq_token', t); }, tok);
+    await page.context().setExtraHTTPHeaders({ Authorization: `Bearer ${tok}` });
+
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await page.goto(`${BASE}/dashboard`, { waitUntil: 'networkidle' });
+    await page.waitForTimeout(3500);
+
+    const chartCard = page.locator('.row1-col-chart').first();
+    const eqSvg = chartCard.locator('svg.eq-svg').first();
+
+    // No data for this account right now (fresh demo/empty book) —
+    // nothing to compare; the empty-state assertion above already
+    // covers that structural branch.
+    if (!(await eqSvg.isVisible().catch(() => false))) {
+      test.skip(true, 'Intraday chart has no data to compare on this account/session');
+      return;
+    }
+
+    const statVal = chartCard
+      .locator('.eq-stat', { has: page.locator('.eq-stat-k', { hasText: 'P&L TODAY' }) })
+      .locator('.eq-stat-v')
+      .first();
+    const statText = (await statVal.innerText()).trim();
+    if (statText === '—') {
+      test.skip(true, 'P&L TODAY stat has no value yet (no positions/holdings poll landed)');
+      return;
+    }
+    const statNum = Number(statText.replace(/[₹,+]/g, ''));
+    expect(Number.isFinite(statNum), `P&L TODAY stat parses as a number: "${statText}"`).toBe(true);
+
+    const box = await eqSvg.boundingBox();
+    expect(box, 'eq-svg has a bounding box').toBeTruthy();
+    // Hover 1px inside the right edge — _eqMouseMove maps this to the
+    // domain's tMax, which (post-fix) is always the live tail point.
+    await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2);
+    await page.waitForTimeout(200);
+
+    const tooltipRow = chartCard.locator('.chart-tooltip-row', {
+      has: page.locator('.chart-tooltip-label', { hasText: 'ΔH+ΔP' }),
+    }).first();
+    await expect(tooltipRow).toBeVisible();
+    const tooltipText = (await tooltipRow.locator('.chart-tooltip-value').innerText()).trim();
+    const tooltipNum = Number(tooltipText.replace(/[₹,+]/g, ''));
+    expect(Number.isFinite(tooltipNum), `tooltip value parses as a number: "${tooltipText}"`).toBe(true);
+
+    // Both numbers are ₹-rounded integers off the same live figure —
+    // allow a small tolerance for a poll landing between the two reads.
+    expect(Math.abs(tooltipNum - statNum), 'chart right-edge matches P&L TODAY stat').toBeLessThanOrEqual(5);
+  });
+}

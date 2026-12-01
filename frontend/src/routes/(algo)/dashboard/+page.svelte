@@ -35,6 +35,7 @@
   import { positionsStore, holdingsStore, fundsStore } from '$lib/data/marketDataStores.svelte.js';
   import { positionsDerivedStore } from '$lib/data/positionsDerivedStore.svelte.js';
   import { holdingsDayPnlStore } from '$lib/data/holdingsDayPnlStore.svelte.js';
+  import { portfolioAggregates } from '$lib/data/portfolioStore.svelte.js';
   import { userCaps, userRole, hasCap } from '$lib/rbac';
   import { priceFmt, pctFmt, aggCompact } from '$lib/format';
   import { todayIST } from '$lib/dateFormat.js';
@@ -538,6 +539,68 @@
     if (_equityPoints.length) untrack(() => _eqPulse.notify('eq'));
   });
 
+  // Live tail point — bridges the gap between this card's "P&L TODAY"
+  // stat overlay (live, tick/poll-driven via baseDayPnlForPosition —
+  // see _todayPnl above) and the curve plotted below it, which only
+  // gets a new point every `performance.refresh_interval` minutes
+  // (default 5) from the backend's `_intraday_equity` deque
+  // (background.py:_perf_append_intraday_equity). Without this, the
+  // curve's right edge can sit up to 5 minutes stale while the stat
+  // overlay directly above it keeps moving — on a live book this reads
+  // as "the chart isn't updating correctly" (operator report, 2026-12-01).
+  //
+  // Deliberately firm-wide (no _eqAccounts filtering), matching the
+  // backend deque's own always-firm-wide scope exactly — same reason
+  // _liveHDay/_livePDay below don't take an account filter. The stat
+  // overlay's _eqAccounts-filtered figure can still disagree with this
+  // tail when a per-account filter is active; that pre-existing
+  // overlay-vs-curve scope split (see _todayPnl's own comment) is a
+  // separate, already-documented limitation, not newly introduced here.
+  //
+  // Reuses only EXISTING shared getters/helpers — no new P&L formula:
+  //   h_pnl/p_pnl (lifetime) ← portfolioAggregates (firm-wide SSOT)
+  //   h_day/p_day (today)    ← same per-row helpers _todayPnl uses
+  const _liveHDay = $derived.by(() => {
+    let s = 0;
+    for (const h of _holdings) {
+      const sym = String(h.tradingsymbol || h.symbol || '').toUpperCase();
+      s += Number(holdingsDayPnlStore.byKey[sym] ?? (Number(h.day_change_val) || 0)) || 0;
+    }
+    return s;
+  });
+  const _livePDay = $derived.by(() => {
+    let s = 0;
+    for (const p of _positions) s += Number(_livePosDayPnl(p)) || 0;
+    return s;
+  });
+  const _liveTailPoint = $derived.by(() => {
+    const hPnl = portfolioAggregates.liveHoldingsTotal;
+    const pPnl = portfolioAggregates.livePositionsPnl;
+    // Null means "no successful poll has ever landed" (SSOT convention
+    // — see portfolioStore.svelte.js) — skip the tail rather than show
+    // a fabricated 0 that would momentarily flatten the curve.
+    if (hPnl == null || pPnl == null) return null;
+    const lastReal = _equityPoints.length ? _equityPoints[_equityPoints.length - 1] : null;
+    const nowTs = Date.now();
+    // Never append a tail point at or before the last real point's own
+    // timestamp — avoids a zero/negative-width synthetic segment on
+    // clock skew or immediately after a fresh real point lands.
+    if (lastReal && nowTs <= new Date(lastReal.ts).getTime()) return null;
+    return {
+      ts: new Date(nowTs).toISOString(),
+      h_pnl: hPnl, p_pnl: pPnl,
+      h_day: _liveHDay, p_day: _livePDay,
+      cum_pnl: hPnl + pPnl,
+      day_pnl: _liveHDay + _livePDay,
+    };
+  });
+  /** Points used for every RENDER-facing computation (domain, polylines,
+   *  hover). `_equityPoints` itself stays the raw backend-fetched buffer
+   *  so the fetch-arrival pulse effect above keeps its original meaning. */
+  const _equityPointsDisplay = $derived(
+    _liveTailPoint ? [..._equityPoints, _liveTailPoint] : _equityPoints
+  );
+
   // ── Row 1: Margin utilisation gauges ──────────────────────────────
   // Derived from _funds (which itself derives from fundsStore) so the
   // gauge rows always stay in sync with the Capital-card Funds table
@@ -924,7 +987,7 @@
 
   // ── Equity chart derived state ─────────────────────────────────────
   const _equityDomain = $derived.by(() => {
-    if (!_equityPoints.length) return null;
+    if (!_equityPointsDisplay.length) return null;
     // Y-scale spans every value across every ENABLED series so the
     // chart re-frames automatically when the operator toggles a series
     // on or off. Falls back to day_pnl-only when no series is enabled
@@ -933,7 +996,7 @@
     const fields = enabledFields.length ? enabledFields : ['day_pnl'];
     const vals = [];
     for (const f of fields) {
-      for (const p of _equityPoints) {
+      for (const p of _equityPointsDisplay) {
         const v = Number(p[f]);
         if (Number.isFinite(v)) vals.push(v);
       }
@@ -946,7 +1009,7 @@
     yMax = Math.max(yMax, 0);
     const pad = Math.max((yMax - yMin) * 0.10, 500);
     yMin -= pad; yMax += pad;
-    const ts = _equityPoints.map(p => new Date(p.ts).getTime());
+    const ts = _equityPointsDisplay.map(p => new Date(p.ts).getTime());
     return { yMin, yMax, tMin: Math.min(...ts), tMax: Math.max(...ts) };
   });
 
@@ -964,8 +1027,8 @@
 
   /** Polyline string for any series field. */
   function _eqPolylineFor(field) {
-    if (!_equityPoints.length || !_equityDomain) return '';
-    return _equityPoints
+    if (!_equityPointsDisplay.length || !_equityDomain) return '';
+    return _equityPointsDisplay
       .map(p => `${_eqX(p.ts).toFixed(1)},${_eqY(Number(p[field]) || 0).toFixed(1)}`)
       .join(' ');
   }
@@ -977,8 +1040,8 @@
     return on.length === 1 ? on[0].field : null;
   });
   const _eqAreaPath = $derived.by(() => {
-    if (!_eqDominantField || !_equityPoints.length || !_equityDomain) return '';
-    const pts = _equityPoints;
+    if (!_eqDominantField || !_equityPointsDisplay.length || !_equityDomain) return '';
+    const pts = _equityPointsDisplay;
     const zero = _eqY(0);
     const f = _eqDominantField;
     const first = `${_eqX(pts[0].ts).toFixed(1)},${zero}`;
@@ -1001,8 +1064,8 @@
    *  Prefers the dominant (single-series) field; falls back to day_pnl. */
   const _eqHoverField = $derived(_eqDominantField || 'day_pnl');
   const _eqPositive = $derived(
-    _equityPoints.length
-      ? (Number(_equityPoints[_equityPoints.length - 1][_eqHoverField]) || 0) >= 0
+    _equityPointsDisplay.length
+      ? (Number(_equityPointsDisplay[_equityPointsDisplay.length - 1][_eqHoverField]) || 0) >= 0
       : true
   );
 
@@ -1026,11 +1089,11 @@
   // X-axis time labels (up to 5)
   const _eqXLabels = $derived.by(() => {
     const d = _equityDomain;
-    if (!d || _equityPoints.length < 2) return [];
-    const count = Math.min(5, _equityPoints.length);
-    const step = Math.floor((_equityPoints.length - 1) / (count - 1 || 1));
+    if (!d || _equityPointsDisplay.length < 2) return [];
+    const count = Math.min(5, _equityPointsDisplay.length);
+    const step = Math.floor((_equityPointsDisplay.length - 1) / (count - 1 || 1));
     return Array.from({ length: count }, (_, i) => {
-      const pt = _equityPoints[Math.min(i * step, _equityPoints.length - 1)];
+      const pt = _equityPointsDisplay[Math.min(i * step, _equityPointsDisplay.length - 1)];
       const x  = _eqX(pt.ts).toFixed(1);
       // times from backend are UTC; display in IST
       const d2  = new Date(pt.ts);
@@ -1047,13 +1110,13 @@
   let _hoverY   = $state(0);
 
   const _hoverPt = $derived(
-    _hoverIdx != null && _equityPoints[_hoverIdx]
-      ? _equityPoints[_hoverIdx]
+    _hoverIdx != null && _equityPointsDisplay[_hoverIdx]
+      ? _equityPointsDisplay[_hoverIdx]
       : null
   );
 
   function _eqMouseMove(/** @type {MouseEvent} */ e) {
-    if (!_equityPoints.length || !_equityDomain) return;
+    if (!_equityPointsDisplay.length || !_equityDomain) return;
     const svg = /** @type {SVGSVGElement} */ (e.currentTarget);
     const rect = svg.getBoundingClientRect();
     const svgX = ((e.clientX - rect.left) / rect.width) * CHART_W;
@@ -1061,13 +1124,13 @@
     const ts   = _equityDomain.tMin + frac * (_equityDomain.tMax - _equityDomain.tMin);
     // find nearest point
     let best = 0, bestDt = Infinity;
-    for (let i = 0; i < _equityPoints.length; i++) {
-      const dt = Math.abs(new Date(_equityPoints[i].ts).getTime() - ts);
+    for (let i = 0; i < _equityPointsDisplay.length; i++) {
+      const dt = Math.abs(new Date(_equityPointsDisplay[i].ts).getTime() - ts);
       if (dt < bestDt) { bestDt = dt; best = i; }
     }
     _hoverIdx = best;
-    _hoverX   = parseFloat(_eqX(_equityPoints[best].ts).toFixed(1));
-    _hoverY   = parseFloat(_eqY(_equityPoints[best].day_pnl).toFixed(1));
+    _hoverX   = parseFloat(_eqX(_equityPointsDisplay[best].ts).toFixed(1));
+    _hoverY   = parseFloat(_eqY(_equityPointsDisplay[best].day_pnl).toFixed(1));
   }
 
   function _eqMouseLeave() { _hoverIdx = null; }
@@ -1684,7 +1747,7 @@
 
     <!-- Intraday panel — SVG curve of today's cum P&L. -->
     <div class="card-body" hidden={_chartTab !== 'intraday'}>
-    {#if !_equityPoints.length}
+    {#if !_equityPointsDisplay.length}
       <div class="eq-empty">
         No data yet — markets open at 09:15 IST
       </div>
