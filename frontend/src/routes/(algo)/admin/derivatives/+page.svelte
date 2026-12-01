@@ -864,6 +864,13 @@
   // see `.cand-empty`'s own CSS comment for why this is needed instead of
   // the item's own intrinsic width.
   let _candScrollW = $state(0);
+  // Same measurement, same reason, for the Snapshot grid's own scroll
+  // viewport (2026-11-30 width-consistency fix — see `.byund-grid`'s own
+  // CSS comment: it now uses the IDENTICAL intrinsic max-content column
+  // policy `.cand-grid` already established, so it needs the IDENTICAL
+  // `--byund-vw` empty-state centering guard `.cand-empty`/`--cand-vw`
+  // already carries, for the same reason.
+  let _byundScrollW = $state(0);
   // Pinned-column math (2026-11-28, operator: "pin symbol/account so they
   // don't scroll with the rest of the grid, matching pulse's pinned-column
   // look"). Checkbox (28px) and St (28px, when present) are fixed-width
@@ -6699,7 +6706,9 @@
       <StrategyPicker label="Strategy" />
     {/snippet}
   </CardHeader>
-    <div class="byund-scroll algo-grid-chrome">
+    <div class="byund-scroll algo-grid-chrome"
+         bind:clientWidth={_byundScrollW}
+         style="--byund-vw: {_byundScrollW}px;">
       <div class="byund-grid">
         <div class="byund-headrow">
           <!-- Underlying — pinned identity column (2026-11-28, operator:
@@ -8568,28 +8577,55 @@
   .byund-scroll::-webkit-scrollbar-thumb:hover {
     background: var(--algo-amber-85);
   }
+  /* Column sizing policy (2026-11-30, operator-reported: "positions and
+     snapshot grid horizontal scroll width are not consistent") — root
+     cause confirmed by direct measurement, not guessed: this grid used
+     to carry `minmax(floor, Nfr)` tracks + a hardcoded `min-width:
+     990px`, which is the exact `fr`-stretch-to-fill policy `.cand-grid`
+     (Legs) deliberately moved AWAY from on 2026-09-28 ("lots of white
+     space as columns are getting more space than required" — see that
+     rule's own comment above). The two grids' real content needs are
+     ~707px either way (measured by temporarily applying `.cand-grid`'s
+     own max-content tracks to this grid and reading `scrollWidth`), but
+     the shipped `fr`+990px-floor policy inflated the RENDERED width to
+     1356px on a 1400px-wide desktop viewport (92% pure dead-space
+     stretch, and consequently NO horizontal scrollbar at all — the
+     overflow this grid should have had never appeared) and to 990px on
+     a 360px mobile viewport (40% dead-space stretch inside a scrollbar
+     that DOES appear, so the user scrolls through slack that carries no
+     real column content). `.cand-grid` has neither failure mode: its
+     rendered width always equals its real content width, on every
+     viewport, because every track is `minmax(floor, max-content)` and
+     the grid itself is `width: max-content` with no fr tracks and no
+     separate `min-width` floor. Converting to the IDENTICAL policy
+     (below) makes both grids' horizontal scroll distance equal to their
+     own real content, consistently — the actual fix for "not
+     consistent", rather than attempting to match the two grids' very
+     different `scrollWidth` numbers (different column sets, so those
+     numbers were never going to match, and don't need to).
+     Accepted, pre-existing tradeoff (same one `.cand-grid` already
+     accepted for itself, same comment): on a wide viewport this grid
+     can now leave trailing whitespace inside `.byund-scroll` instead of
+     stretching columns to fill it — not reported, not in scope for this
+     fix; flagged for the operator. `.byund-empty`'s own `--byund-vw`
+     guard (above) was added alongside this so the "no rows" placeholder
+     doesn't inherit `.cand-empty`'s pre-2026-10-22 off-center bug now
+     that this grid, too, sizes intrinsically. */
   .byund-grid {
     display: grid;
     grid-template-columns:
-      minmax(3.5rem, 0.55fr) /* underlying */
-      minmax(4rem,   0.65fr) /* Spot */
-      minmax(3.5rem, 0.5fr)  /* Day % */
-      minmax(4rem,   0.65fr) /* Prev Close */
-      minmax(3.8rem, 0.6fr)  /* Day P&L */
-      minmax(3.8rem, 0.6fr)  /* P&L */
-      minmax(4rem,   0.6fr)  /* Exp P&L */
-      minmax(4rem,   0.6fr)  /* Extrinsic */
-      /* 2026-09-28 audit fix — "Legs/F&O-qty columns are ~3-4x wider
-         than needed". Both hold 1-3 digit integers (~35-40px content),
-         but carried the same fr weight as the money columns, so they
-         grew proportionally with the card instead of staying content-
-         sized. max-content sizes them to their actual content; the
-         freed fr-share redistributes to the remaining fr columns
-         automatically. */
+      minmax(3.5rem, max-content) /* underlying */
+      minmax(4rem,   max-content) /* Spot */
+      minmax(3.5rem, max-content) /* Day % */
+      minmax(4rem,   max-content) /* Prev Close */
+      minmax(3.8rem, max-content) /* Day P&L */
+      minmax(3.8rem, max-content) /* P&L */
+      minmax(4rem,   max-content) /* Exp P&L */
+      minmax(4rem,   max-content) /* Extrinsic */
       minmax(2.5rem, max-content) /* Legs */
       minmax(2.5rem, max-content) /* F&O qty */
-      minmax(4rem,   0.6fr); /* EV */
-    min-width: 990px;
+      minmax(4rem,   max-content); /* EV */
+    width: max-content;
     font-family: var(--font-numeric);
     font-size: var(--fs-lg);
   }
@@ -8843,6 +8879,16 @@
      giving the label span the class in markup and removing this
      now-pointless override. */
   .byund-und-total { font-weight: 800; }
+  /* Empty-state centering (2026-11-30, same fix as `.cand-empty` above —
+     see that rule's own comment for the full mechanism). `.byund-grid`
+     now sizes itself intrinsically (`width: max-content`, see below),
+     so with no row data to size its tracks off of, this placeholder's
+     own content width ("No positions or holdings in the book.") would
+     otherwise set the grid's intrinsic width instead, same bug class.
+     Pinning this item's width to `--byund-vw` (the scroll viewport's own
+     real, unscrolled box — `bind:clientWidth` on `.byund-scroll`, set
+     above) stops it contributing content width to track sizing; `position:
+     sticky; left: 0` keeps it pinned to the visible left edge. */
   .byund-empty {
     grid-column: 1 / -1;
     padding: 0.85rem 0.7rem;
@@ -8850,6 +8896,11 @@
     font-size: var(--fs-md);
     color: var(--c-muted);
     font-style: italic;
+    width: var(--byund-vw, 100%);
+    min-width: 0;
+    box-sizing: border-box;
+    position: sticky;
+    left: 0;
   }
 
   /* Fullscreen fill — Legs grid (2026-10-02 fix). A stale
