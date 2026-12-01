@@ -4,7 +4,7 @@ Single source of truth for the NavStrip header band behavior across all market s
 and execution modes. The NavStrip is a fixed band pinned below the navbar showing live
 P&L, margin, cash, and holdings aggregates across all broker accounts.
 
-**Version**: 2.3 — 2026-12-01  
+**Version**: 2.3.1 — 2026-12-01  
 **Owner**: Platform  
 **Linked files**: `frontend/src/lib/PositionStrip.svelte` · `frontend/src/lib/NavBreakdown.svelte` · `frontend/src/lib/BrokerHealthBadge.svelte` · `frontend/src/lib/InfoHint.svelte` · `frontend/src/lib/data/nav.js` · `backend/api/routes/positions.py` · `backend/api/routes/nav.py` · `backend/api/algo/nav.py` · `backend/api/algo/pnl_math.py`
 
@@ -78,6 +78,23 @@ clickable. Each opens `frontend/src/lib/NavCardBreakdown.svelte`.
   `portfolioAggregates` (see §2).
 - **Masking.** Server-side convention: admin sees real codes, everyone else sees masked
   codes. The popup adds no client-side masking.
+- **Gated to authenticated users (2026-12-01).** An anonymous visitor still sees the FIRM
+  NAV card's Day P&L / Realized / Unrealized figures (the card itself is intentionally public
+  — see §2's SSOT table), but those values are not clickable and the popup never opens for
+  them. `NavCard.svelte`'s own `isLoggedIn` signal gates both the markup (no `role="button"`,
+  no `nav-clickable` class, no click/keydown handler) and `_openBreakdown()` itself refuses
+  when logged out, defense in depth. The per-account drill-down is an operator-traceability
+  tool, not a public disclosure surface.
+- **Palette follows the mount, not a hardcoded theme (2026-12-01).** `NavCardBreakdown.svelte`
+  is `use:portal`-ed to `document.body` to escape `.card-theme-cream`'s stacking context, which
+  also breaks CSS-variable inheritance from that wrapper. So the popup takes an explicit
+  `theme` prop (`'cream'` | `'dark'`), resolved by `NavCard.svelte` from its own DOM ancestor at
+  click time (`.closest('.card-theme-dark')`). On the public `/performance` page this resolves
+  to `'cream'`: the panel, header and ag-Grid (`ag-theme-ramboq`, the same cream grid theme
+  PerformancePage's own grids use) render in the public cream palette instead of the dark
+  navy/amber/cyan algo theme. A future dark-theme embed (e.g. `/dashboard`) would resolve
+  `'dark'` and keep the original look — no such embed exists today (`NavCard` is only mounted
+  from `PerformancePage.svelte`, which only mounts on `/performance`).
 
 ### P pill: Positions P&L
 
@@ -925,4 +942,5 @@ after close (snapshot path). See [DESIGN_GUIDE.md §21.5.5](DESIGN_GUIDE.md) for
 | 2026-10-04 | InfoHint hover-to-open behavior removed app-wide (commit e4094945) — all info hints are now click-only; NavStrip per-slot hints section updated to match; `showOnHover` prop no longer exists. |
 | 2026-10-04 | InfoHint hover-preview + click-to-pin redesign — hover now shows a transient preview (mirrors OptionsPayoff chart tooltip), click pins the panel open; replaces the pure click-only model from the previous entry; NavBreakdown (value-click) unaffected. |
 | 2026-11-30 | v2.2 NAV aggregate per-account formula (commit `a207434e5`): new §2 subsection "NAV aggregate — per-account formula". Covered accounts (Kite, real `broker_pnl_history` coverage) use v5 (`cumulative_realized_pnl` replaces the day-scoped realised leg, cash excluded); uncovered accounts (Dhan, Groww) use the unchanged v4 formula. `nav_formula` field added per account. `understated` no longer triggers on missing P&L history sync. Known limits: gross of charges, Kite coverage from 2026-04-01, `cash_flows_net` placeholder at 0.0. Files: `backend/api/algo/nav.py`, `backend/api/routes/nav.py`. |
-| 2026-12-01 | v2.3 NavStrip restructure (dev, not yet on main): (1) standalone C pill removed; Available Cash is the third value of the M pill (§1 M pill, §2 SSOT, §6 colours). NavBreakdown M-panel gained a Cash column. (2) P pill gained slot 2 "Adjusted Market Change" (`.ps-theo`), a theoretical frozen-vol Day P&L move from `PositionsResponse.theoretical_daily_loss`; slots 3 and 4 are Lifetime and Expiry. Null, never 0. (3) FIRM NAV card on `/performance`: Day P&L, Realized and Unrealized open a centred breakdown popup (`NavCardBreakdown.svelte`), reconciled to the card total. (4) `portfolioAggregates.unrealizedTotal` and `todaysClosedRealized` are shared live getters, with per-account maps, in `portfolioStore.svelte.js`. Files: `frontend/src/lib/PositionStrip.svelte`, `frontend/src/lib/NavBreakdown.svelte`, `frontend/src/lib/NavCard.svelte`, `frontend/src/lib/NavCardBreakdown.svelte`, `frontend/src/lib/data/portfolioStore.svelte.js`, `frontend/src/lib/data/marketDataStores.svelte.js`, `backend/api/schemas.py`. |
+| 2026-12-01 | v2.3 NavStrip restructure: (1) standalone C pill removed; Available Cash is the third value of the M pill (§1 M pill, §2 SSOT, §6 colours). NavBreakdown M-panel gained a Cash column. (2) P pill gained slot 2 "Adjusted Market Change" (`.ps-theo`), a theoretical frozen-vol Day P&L move from `PositionsResponse.theoretical_daily_loss`; slots 3 and 4 are Lifetime and Expiry. Null, never 0. (3) FIRM NAV card on `/performance`: Day P&L, Realized and Unrealized open a centred breakdown popup (`NavCardBreakdown.svelte`), reconciled to the card total. (4) `portfolioAggregates.unrealizedTotal` and `todaysClosedRealized` are shared live getters, with per-account maps, in `portfolioStore.svelte.js`. Files: `frontend/src/lib/PositionStrip.svelte`, `frontend/src/lib/NavBreakdown.svelte`, `frontend/src/lib/NavCard.svelte`, `frontend/src/lib/NavCardBreakdown.svelte`, `frontend/src/lib/data/portfolioStore.svelte.js`, `frontend/src/lib/data/marketDataStores.svelte.js`, `backend/api/schemas.py`. |
+| 2026-12-01 | v2.3.1 FIRM NAV breakdown popup follow-up (commit `f07025c56`): (1) popup gated to `isLoggedIn` — anonymous visitors still see the FIRM NAV figures, just not the per-account drill-down. (2) Popup palette now matches the mounting page's theme (`theme` prop resolved from the DOM ancestor at click time) instead of the hardcoded dark/algo look — `/performance` renders the public cream palette (`ag-theme-ramboq` grid). (3) NavStrip's `.ps-strip-scroll` gap widened 0.6rem → 1rem so the P/M/H pill groups read as clearly separated. Files: `frontend/src/lib/NavCard.svelte`, `frontend/src/lib/NavCardBreakdown.svelte`, `frontend/src/lib/PositionStrip.svelte`. |
