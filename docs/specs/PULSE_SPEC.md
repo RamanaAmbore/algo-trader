@@ -1880,6 +1880,25 @@ to vanish from exp P&L totals.
   
 - **`_expiryPnlOffset`** — payoff chart expiry curve now shifts to include closed-leg P&L, 
   matching the Legs grid TOTAL row.
+
+#### 17.7a Closed-leg checkbox stays live in the Legs grid (2026-12-01)
+
+A closed leg (qty=0) in `CandidateLegRow.svelte` sits in the grid dimmed, because the row is
+marked `cand-closed` and sorted to the end of the list. The dim applies to every direct child
+cell EXCEPT the payoff-include checkbox (`.cand-pin-cb`), so the checkbox always reads as a live,
+toggleable control. Before this change the whole row, checkbox included, was dimmed to
+`opacity: 0.45`. That made the checkbox look disabled even though it was fully functional. A
+parent's `opacity` composites every descendant, so a child could not restore its own opacity.
+
+- **Behaviour is unchanged.** Unchecking a closed leg still drops its realised P&L from the payoff
+  offset (`_expiryPnlOffset`), and from every TOTAL-row aggregate gated on `_isLegEnabled`. Only
+  the visual changed.
+- **Closed rows stay non-clickable for close.** `cursor: default`; `isClosable` is false for
+  `qty = 0`.
+- Pointers: [CandidateLegRow.svelte](frontend/src/routes/(algo)/admin/derivatives/CandidateLegRow.svelte)
+  `.cand-row.cand-closed > :not(.cand-pin-cb)` (the dim rule) and `isClosable`.
+- Invariant: a dimmed-looking row must never make a functional control look disabled. Dim only the
+  non-interactive cells.
   
 - **`_expPnlByRootMap`** — NavStrip P3 per-root exp P&L now includes settled positions' 
   realised/pnl values via `_legExpPnlDisplay`.
@@ -2161,7 +2180,8 @@ from the last market session. The `closed_hours_or_broker()` gate centralizes th
 
 **Off-hours position snapshot filter** (commits cef00739, 5ac11f56):
 - Query uses `AND (db.qty != 0 OR db.date = :today_ist)` to include positions closed intraday
-- Intraday closed positions (qty=0 + date=today IST) → shown with 'closed' chip + opacity:0.45
+- Intraday closed positions (qty=0 + date=today IST) → shown with 'closed' chip, dimmed
+  (every cell except the payoff checkbox, §17.7a)
   in derivatives legs grid; frontend `buildCleanLegs()` filters these out from payoff POST
 - Prior-session closed positions (qty=0 + date≠today IST) → excluded from snapshot
 - Next trading day before market open: yesterday's closed legs absent, only carried-overnight 
@@ -2817,3 +2837,4 @@ See `PULSE_SPEC.md §9 Known Defects` section (BD1–BD4 fixed in `b1d7654c`, D1
 | 2026-10-20 | v1.26 Single arbitrated source per field (commits 9a983ca5, 8d6be90e, 5ea76387): new §11.3. Day P&L % denominator now reads backend `prev_close` only (`_prevCloseSsot`), never live-quote `row.close`; zero-prior-settlement rows fall back to cost basis instead of blanking. Underlying-anchor rows consolidate onto `_applyQuoteFields`; `_applyUnderlyingQuoteFields` deleted. Left-grid `change_pct` (raw symbol change) is unchanged and remains live-quote-sourced. |
 | 2026-10-21 | v1.27 Draft positions UX round 2 (commit `d361bf9c`): §4.4.1 new subsection. Long-press (touch) / right-click (desktop) on a draft row replaces the per-row checkbox for bulk clear; the Clear button is hidden until a draft is selected, with a Cancel control beside it. OrderBook and LogPanel relabel draft `AlgoOrder` rows with a DRAFT pill and exclude them from every status chip. Derivatives payoff gains a per-underlying DRAFT ON/OFF toggle, gated through `_isLegEnabled`. |
 | 2026-10-22 | v1.28 Draft sweep + unified context menu (commits `e8ca302b`, `85a275cd`): §4.4.1 amended. A draft surviving to the next trading-day 08:00 IST boundary after its creation is auto-cleared (no new UI). Long-press/right-click on a draft row no longer selects it directly — it opens the same unified `SymbolContextMenu.svelte` every other row type opens, with "Select for clear"/"Promote to real" as draft-only menu items. MarketPulse's separate hand-rolled context menu is removed; all six of its buckets now use the shared component. Also fixes the derivatives Legs grid's "No candidates" empty-state rendering shifted off the visible scroll viewport in fullscreen. |
+| 2026-12-01 | v1.29 Legs grid closed-leg checkbox (dev, not yet on main): §17.7a new. The dim on `cand-closed` rows now targets every direct child cell except the payoff checkbox (`.cand-pin-cb`), so a closed leg's checkbox reads as a live control. Visual only; payoff and TOTAL-row inclusion logic unchanged. Files: `frontend/src/routes/(algo)/admin/derivatives/CandidateLegRow.svelte`. |
