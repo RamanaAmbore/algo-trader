@@ -2237,12 +2237,39 @@
      overflows; colouring the thumb in the site's amber makes "there is
      more below" obvious at a glance. Firefox uses `scrollbar-color`;
      WebKit/Blink use the pseudo-elements. Idle state is faint, hover is
-     bright so moving the mouse near the bar lights it up. */
-  :global(.algo-viewport),
-  :global(.algo-viewport *),
-  :global(.algo-content *) {
-    scrollbar-color: rgba(251,191,36,0.45) rgba(148,163,184,0.08);
-    scrollbar-width: thin;
+     bright so moving the mouse near the bar lights it up.
+     Standard treatment (2026-11-30, operator decision) — this ambient
+     rule now carries the EXACT track/thumb/hover values
+     `admin/derivatives/+page.svelte`'s `.cand-scroll`/`.byund-scroll`
+     already use (opaque, border-free thumb), so every `ag-theme-algo`
+     grid app-wide (Pulse, Orders, Dashboard, LogPanel, the derivatives
+     wrapper divs) picks up the same crisp look with no per-grid
+     override needed. Per that same page's own history (and
+     derivatives_legs_scrollbar_overlap_regression.spec.js /
+     derivatives_pinned_column_opacity_audit.spec.js): declaring the
+     standards-track `scrollbar-color`/`scrollbar-width` properties on
+     THIS same selector as the `::-webkit-scrollbar` pseudo-element
+     rules makes Chromium silently drop the pseudo-element sizing and
+     substitute its own native scrollbar instead (confirmed live on
+     this exact ambient rule, which was the ORIGINAL instance of this
+     bug class the derivatives page later had to work around locally).
+     Fix: the standards-track properties move into `@supports not
+     selector(::-webkit-scrollbar)` — i.e. Firefox only, which has no
+     pseudo-element path at all and so cannot hit this bypass; every
+     browser that DOES support `::-webkit-scrollbar` (Chromium,
+     WebKit/Safari) now gets ONLY the pseudo-element rules below, which
+     reserve real, non-bypassable layout space for the thumb/track.
+     `scrollbar-width: auto` (not `thin`) matches `.cand-scroll`'s own
+     Firefox fallback — Firefox has no pixel-level scrollbar-width, and
+     `auto` renders closer to this rule's own 10px pseudo-element size
+     than `thin` would. */
+  @supports not selector(::-webkit-scrollbar) {
+    :global(.algo-viewport),
+    :global(.algo-viewport *),
+    :global(.algo-content *) {
+      scrollbar-width: auto;
+      scrollbar-color: var(--algo-amber-border) rgba(15, 25, 45, 0.6);
+    }
   }
   :global(.algo-viewport ::-webkit-scrollbar),
   :global(.algo-content ::-webkit-scrollbar) {
@@ -2251,19 +2278,17 @@
   }
   :global(.algo-viewport ::-webkit-scrollbar-track),
   :global(.algo-content ::-webkit-scrollbar-track) {
-    background: rgba(148,163,184,0.06);
+    background: rgba(15, 25, 45, 0.6);
+    border-radius: 4px;
   }
   :global(.algo-viewport ::-webkit-scrollbar-thumb),
   :global(.algo-content ::-webkit-scrollbar-thumb) {
-    background: rgba(251,191,36,0.45);
-    border-radius: 5px;
-    border: 2px solid transparent;
-    background-clip: padding-box;
+    background: var(--algo-amber-border);
+    border-radius: 4px;
   }
   :global(.algo-viewport ::-webkit-scrollbar-thumb:hover),
   :global(.algo-content ::-webkit-scrollbar-thumb:hover) {
-    background: var(--c-action);
-    background-clip: padding-box;
+    background: var(--algo-amber-85);
   }
 
   /* Page-top header row — H1 on the left, timestamp right-aligned on
