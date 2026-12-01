@@ -455,3 +455,157 @@ class TestAuthClosedHoursUsesSnapshotNotLiveFetch:
             "closed market with an available snapshot must never call "
             "the live broker for positions"
         )
+
+
+class TestStaleIntradayEquityFallsThroughToClosedHoursSnapshot:
+    """2026-12-02 fix — operator: "I want the accurate timestamp when
+    performance page and nav card timestamp when refresh."
+
+    `_intraday_equity` is only cleared LAZILY, on the next append after
+    an IST calendar-date rollover (`_perf_append_intraday_equity` in
+    background.py) — and no append happens at all while every segment
+    stays closed. So after market close, and all weekend, the deque
+    keeps serving a PRIOR session's last tick — both its P&L numbers
+    AND its `as_of_iso` timestamp — even though `_compute_firm_nav`'s
+    own `if _intraday_equity:` check saw it as non-empty and "fresh
+    enough". Fix: also require the deque's own marker date
+    (`_intraday_equity_date`) to equal today's IST calendar date;
+    otherwise treat it exactly as if the deque were empty, falling
+    through to the closed-hours snapshot path (whose `as_of` IS the
+    real, current snapshot capture time)."""
+
+    def test_stale_prior_day_deque_is_ignored_closed_market_uses_snapshot(self):
+        from backend.api.routes import auth as auth_mod
+        from backend.api.schemas import (
+            PositionsResponse, PositionsSummaryRow,
+            HoldingsResponse, HoldingsSummaryRow,
+        )
+        from datetime import date, datetime, timezone
+        from zoneinfo import ZoneInfo
+
+        auth_mod._NAV_CACHE.update(ts=0.0, value=None)
+
+        # A STALE point from last Friday — wildly different numbers and
+        # timestamp from what the closed-hours snapshot readers will
+        # return below. If this is what the test observes, the fix did
+        # NOT take effect.
+        _stale_point = (
+            "2026-11-28T10:00:00+00:00",  # ts (last Friday, UTC)
+            123456.0,  # day_pnl
+            654321.0,  # cum_pnl
+            0.0, 0.0, 0.0, 0.0,
+        )
+
+        df_p = _positions_df_groww_style()
+        df_h = pd.DataFrame(columns=["account"])
+        legacy_sum_p = _legacy_summary_df(day_change_val=99999.0)
+        legacy_sum_h = pd.DataFrame(columns=["account", "day_change_val", "pnl"])
+
+        # Today (Sunday — market fully closed) — the deque's own marker
+        # date is last Friday, two days prior.
+        _today = date(2026, 11, 30)
+        _stale_marker_date = date(2026, 11, 28)
+        _now_sunday = datetime(2026, 11, 30, 4, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+        pos_snap = PositionsResponse(
+            rows=[],
+            summary=[
+                PositionsSummaryRow(account="TOTAL", pnl=800.0, day_change_val=300.0,
+                                     day_change_percentage=3.0, day_prev_val=10000.0),
+            ],
+            refreshed_at="2026-11-28T23:45:00Z",
+            as_of="2026-11-28T23:45:00Z",
+        )
+        hold_snap = HoldingsResponse(
+            rows=[],
+            summary=[
+                HoldingsSummaryRow(account="TOTAL", inv_val=5000.0, cur_val=5200.0,
+                                    pnl=200.0, pnl_percentage=4.0,
+                                    day_change_val=50.0, day_change_percentage=1.0),
+            ],
+            refreshed_at="2026-11-28T23:45:00Z",
+            as_of="2026-11-28T23:45:00Z",
+        )
+
+        async def _fake_positions_snapshot():
+            return pos_snap
+
+        async def _fake_holdings_snapshot():
+            return hold_snap
+
+        async def _fake_compute_firm_nav():
+            return {"nav": 2_000_000.0}
+
+        with (
+            patch("backend.api.background._fetch_holdings_direct", return_value=(df_h, legacy_sum_h)),
+            patch("backend.api.background._fetch_positions_direct", return_value=(df_p, legacy_sum_p)),
+            patch("backend.api.background._intraday_equity", [_stale_point]),
+            patch("backend.api.background._intraday_equity_date", _stale_marker_date),
+            patch("backend.shared.helpers.date_time_utils.timestamp_indian",
+                  return_value=_now_sunday),
+            patch("backend.api.helpers.snapshot_gate._any_segment_open", return_value=False),
+            patch(
+                "backend.api.routes.positions._positions_snapshot",
+                side_effect=_fake_positions_snapshot,
+            ) as mock_pos_snap,
+            patch(
+                "backend.api.routes.holdings._holdings_snapshot",
+                side_effect=_fake_holdings_snapshot,
+            ) as mock_hold_snap,
+            patch("backend.api.algo.nav.compute_firm_nav", side_effect=_fake_compute_firm_nav),
+        ):
+            firm_nav, firm_day_pnl, firm_cum_pnl, as_of_iso, _stale = asyncio.run(
+                auth_mod._compute_firm_nav()
+            )
+
+        assert mock_pos_snap.await_count == 1, (
+            "a stale (prior-session) non-empty _intraday_equity must still "
+            "fall through to the closed-hours snapshot path, not short-"
+            "circuit it"
+        )
+        assert mock_hold_snap.await_count == 1
+
+        assert firm_day_pnl == pytest.approx(350.0), (
+            f"must use the closed-hours snapshot's day_change_val sum "
+            f"(300 + 50 = 350), not the stale deque's frozen 123456.0 — "
+            f"got {firm_day_pnl}"
+        )
+        assert firm_cum_pnl == pytest.approx(1000.0)
+        assert as_of_iso == "2026-11-28T23:45:00Z", (
+            f"as_of must come from the real snapshot capture time, not "
+            f"the stale deque's own frozen timestamp — got {as_of_iso!r}"
+        )
+
+    def test_same_day_deque_still_used_when_fresh(self):
+        """Sanity/negative control — a deque whose marker date DOES match
+        today must still take the intraday-equity path exactly as before
+        (no regression to the already-correct same-day case)."""
+        from backend.api.routes import auth as auth_mod
+        from datetime import date, datetime
+        from zoneinfo import ZoneInfo
+
+        auth_mod._NAV_CACHE.update(ts=0.0, value=None)
+
+        _fresh_point = (
+            "2026-11-30T09:00:00+00:00", 111.0, 222.0, 0.0, 0.0, 0.0, 0.0,
+        )
+        _today = date(2026, 11, 30)
+        _now = datetime(2026, 11, 30, 15, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+        async def _fake_compute_firm_nav():
+            return {"nav": 42.0}
+
+        with (
+            patch("backend.api.background._intraday_equity", [_fresh_point]),
+            patch("backend.api.background._intraday_equity_date", _today),
+            patch("backend.shared.helpers.date_time_utils.timestamp_indian",
+                  return_value=_now),
+            patch("backend.api.algo.nav.compute_firm_nav", side_effect=_fake_compute_firm_nav),
+        ):
+            firm_nav, firm_day_pnl, firm_cum_pnl, as_of_iso, _stale = asyncio.run(
+                auth_mod._compute_firm_nav()
+            )
+
+        assert firm_day_pnl == pytest.approx(111.0)
+        assert firm_cum_pnl == pytest.approx(222.0)
+        assert as_of_iso == "2026-11-30T09:00:00+00:00"

@@ -253,6 +253,7 @@ class TestComputeFirmNavSurvivesPositionsOutage:
         degrades (outage). NavCard must still show the deque's real Day/Cum
         P&L, not 0."""
         from backend.api.routes import auth as auth_mod
+        from backend.shared.helpers.date_time_utils import timestamp_indian
 
         auth_mod._NAV_CACHE.update(ts=0.0, value=None)
 
@@ -267,6 +268,15 @@ class TestComputeFirmNavSurvivesPositionsOutage:
             patch("backend.api.background._fetch_positions_direct",
                   side_effect=RuntimeError("Broker (Kite) returned no positions data — outage")),
             patch("backend.api.background._intraday_equity", [deque_point]),
+            # 2026-12-02 stale-session guard (auth.py:_compute_firm_nav) —
+            # the deque is only trusted when its own marker date matches
+            # TODAY's real IST calendar date; this test's whole premise is
+            # "the deque IS current, a SEPARATE direct-fetch outage must
+            # not mask it", so the marker must be today's real date, not
+            # the point's own hardcoded 2026-09-25 literal (which is a
+            # fixed, unrelated-to-"today" fixture value).
+            patch("backend.api.background._intraday_equity_date",
+                  timestamp_indian().date()),
             patch("backend.api.algo.nav.compute_firm_nav", side_effect=_fake_compute_firm_nav),
         ):
             firm_nav, firm_day_pnl, firm_cum_pnl, as_of_iso, _stale = await auth_mod._compute_firm_nav()

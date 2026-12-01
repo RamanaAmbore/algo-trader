@@ -658,9 +658,11 @@ async def _compute_firm_nav() -> tuple[float, float, float, str, bool]:
     from backend.api.algo.nav import compute_firm_nav as _algo_compute_firm_nav
     from backend.api.background import (
         _intraday_equity,
+        _intraday_equity_date,
         _fetch_holdings_direct,
         _fetch_positions_direct,
     )
+    from backend.shared.helpers.date_time_utils import timestamp_indian
     from backend.api.helpers.snapshot_gate import _any_segment_open
     import asyncio as _asyncio
     from concurrent.futures import ThreadPoolExecutor as _TPE
@@ -718,7 +720,31 @@ async def _compute_firm_nav() -> tuple[float, float, float, str, bool]:
         # itself (both snapshot readers also unavailable). Never call
         # the broker when closed: operator: "it is not supposed to do
         # any broker activity ... during market close hours."
-        if _intraday_equity:
+        #
+        # Stale-session guard (2026-12-02 fix — operator: "I want the
+        # accurate timestamp when performance page and nav card
+        # timestamp when refresh"): `_intraday_equity` is only CLEARED
+        # lazily, on the next append after an IST calendar-date rollover
+        # (`_perf_append_intraday_equity` in background.py) — and no
+        # append happens at all while every segment stays closed (the
+        # performance-refresh cycle `continue`s before reaching the
+        # append call). So after market close, and all weekend, the
+        # deque keeps serving Friday's LAST tick — both its P&L numbers
+        # AND its `as_of_iso` timestamp — making NavCard's "as of" look
+        # frozen at last Friday evening while the PerformancePage
+        # timestamp row (a live fetch time) keeps advancing to "now"
+        # against the exact same underlying frozen data. Treat the deque
+        # as effectively empty once its own marker date no longer
+        # matches today's IST calendar date, so this falls through to
+        # the branches below exactly as if `_intraday_equity` were
+        # empty — reaching `_auth_nav_closed_hours_fallback()`, which
+        # reads the REAL current `daily_book` snapshot and its own
+        # accurate, non-stale `as_of`.
+        _intraday_is_today = (
+            _intraday_equity_date is not None
+            and _intraday_equity_date == timestamp_indian().date()
+        )
+        if _intraday_equity and _intraday_is_today:
             firm_day_pnl, firm_cum_pnl, as_of_iso = _auth_nav_pnl_from_intraday(
                 _intraday_equity
             )

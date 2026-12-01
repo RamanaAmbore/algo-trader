@@ -1331,7 +1331,7 @@ test.describe('PerformancePage — .perf-ts-row mobile wrap fix', () => {
       // must fail the test, never pass vacuously.
       const span = tsSpan(page);
       await expect(span).toBeVisible({ timeout: 10_000 });
-      await expect(span).toHaveText(REFRESHED_AT);
+      await expect(span).toHaveText('Refreshed ' + REFRESHED_AT);
       await expect(page.locator('.acct-multi')).toBeVisible();
       // The real AccountMultiSelect trigger, rendered with real options
       // (2 accounts) — not an empty/absent picker.
@@ -1376,7 +1376,7 @@ test.describe('PerformancePage — .perf-ts-row mobile wrap fix', () => {
 
     const span = tsSpan(page);
     await expect(span).toBeVisible({ timeout: 10_000 });
-    await expect(span).toHaveText(REFRESHED_AT);
+    await expect(span).toHaveText('Refreshed ' + REFRESHED_AT);
 
     const bandCount = await span.evaluate(lineBandCountScript());
     expect(bandCount).toBe(1);
@@ -1409,6 +1409,70 @@ test.describe('PerformancePage — .perf-ts-row mobile wrap fix', () => {
 
     const bandCount = await span.evaluate(lineBandCountScript());
     expect(bandCount).toBeGreaterThan(1);
+  });
+});
+
+// ── Accurate timestamp: real snapshot `as_of` vs live fetch time
+//    (2026-12-02) ────────────────────────────────────────────────────────
+// Operator: "I want the accurate timestamp when performance page and nav
+// card timestamp when refresh." Root cause this closes: the row used to
+// ALWAYS show `refreshed_at` (the live-fetch timestamp — advances to "now"
+// on every poll regardless of whether the underlying data is live or a
+// frozen closed-hours snapshot). `as_of` (non-null only when serving a
+// persisted off-hours snapshot, per PositionsResponse/HoldingsResponse's
+// own schema comment) is the REAL data timestamp and must now win,
+// labeled "As of" instead of "Refreshed" so it's never misread as a live
+// clock. During market hours (`as_of` null) the row is unaffected — same
+// `refreshed_at` value, same "Refreshed" label, covered by the mobile-wrap
+// suite above.
+test.describe('PerformancePage — timestamp row prefers the real snapshot as_of over the fetch time', () => {
+  test('a response carrying as_of (closed-hours snapshot) shows "As of", not "Refreshed"', async ({ page }) => {
+    await mockEverything(page);
+    await page.route('**/api/positions**', (route) => {
+      route.fulfill({
+        status: 200, contentType: 'application/json',
+        body: JSON.stringify({
+          rows: [{ account: 'Z1####' }, { account: 'Z2####' }],
+          summary: [],
+          refreshed_at: 'Tue 02 Dec 05:30 IST | Mon 01 Dec 19:00 EST',
+          as_of: '2026-11-28T23:45:00+00:00',
+        }),
+      });
+    });
+    await loginAsAdmin(page);
+    await navigateToPerformanceViaShortcut(page);
+
+    const span = page.locator('.perf-ts > span');
+    await expect(span).toBeVisible({ timeout: 10_000 });
+    const text = await span.innerText();
+    expect(text).toMatch(/^As of /);
+    expect(text).not.toContain('Refreshed');
+    // Must reflect the snapshot's OWN frozen time, not the live-fetch
+    // string the same response also carries — proves the override, not
+    // a coincidental match.
+    expect(text).not.toContain('Tue 02 Dec 05:30 IST');
+  });
+
+  test('a response with as_of null (live market hours) still shows "Refreshed" (unchanged behaviour)', async ({ page }) => {
+    await mockEverything(page);
+    const REFRESHED_AT_LIVE = 'Tue 02 Dec 11:15 IST | Tue 02 Dec 00:45 EST';
+    await page.route('**/api/positions**', (route) => {
+      route.fulfill({
+        status: 200, contentType: 'application/json',
+        body: JSON.stringify({
+          rows: [{ account: 'Z1####' }, { account: 'Z2####' }],
+          summary: [],
+          refreshed_at: REFRESHED_AT_LIVE,
+          as_of: null,
+        }),
+      });
+    });
+    await loginAsAdmin(page);
+    await navigateToPerformanceViaShortcut(page);
+
+    const span = page.locator('.perf-ts > span');
+    await expect(span).toBeVisible({ timeout: 10_000 });
+    await expect(span).toHaveText(`Refreshed ${REFRESHED_AT_LIVE}`);
   });
 });
 

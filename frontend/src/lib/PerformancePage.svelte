@@ -17,7 +17,7 @@
   import { fetchHoldings, fetchPositions, fetchFunds, fetchNavByAccount } from '$lib/api';
   import { createPerformanceSocket } from '$lib/ws';
   import { bookChanged } from '$lib/data/bookChanged';
-  import { authStore, visibleInterval } from '$lib/stores';
+  import { authStore, visibleInterval, formatDualTz } from '$lib/stores';
   import {
     positionsStore, holdingsStore, pulseHoldingsStore, fundsStore, getFillWatchIntervalMs,
   } from '$lib/data/marketDataStores.svelte.js';
@@ -277,6 +277,17 @@
   }
 
   let lastRefresh = $state('');
+  // True when `lastRefresh` is the response's real snapshot/data
+  // timestamp (`as_of`, non-null only for an off-hours snapshot read —
+  // see PositionsResponse/HoldingsResponse schema comments), false when
+  // it's merely the live-fetch timestamp (`refreshed_at`). Drives the
+  // "As of"/"Refreshed" label prefix below so the row never implies a
+  // freshness the underlying data doesn't have (operator, 2026-12-02:
+  // "I want the accurate timestamp when performance page and nav card
+  // timestamp when refresh" — the row used to always show `refreshed_at`,
+  // which keeps advancing to "now" every poll even while every grid is
+  // showing frozen closed-hours snapshot data).
+  let _lastRefreshIsSnapshot = $state(false);
   let loading     = $state(false);
   let error       = $state('');
 
@@ -1444,7 +1455,27 @@
     // Symbol-list derivation + reconcileSymbols() retired alongside
     // the dropdown — CardHeader's Search control handles filtering
     // with no pre-computed picker scope.
-    lastRefresh = h?.refreshed_at ?? p?.refreshed_at ?? f?.refreshed_at ?? lastRefresh ?? '';
+    // Prefer the response's own `as_of` (the REAL snapshot/data
+    // timestamp — non-null only when serving a persisted off-hours
+    // snapshot, per PositionsResponse/HoldingsResponse's own schema
+    // comment) over `refreshed_at` (merely the live-fetch timestamp,
+    // which keeps advancing to "now" every poll regardless of whether
+    // the underlying data is live or frozen). During market hours
+    // `as_of` is null on both, so this falls through to `refreshed_at`
+    // exactly as before — no change to the live-hours case, which was
+    // already accurate. `as_of` is a raw ISO-8601 string (unlike
+    // `refreshed_at`, which the backend pre-formats via
+    // `timestamp_display()`), so it's run through the same
+    // `formatDualTz()` NavCard's own "as of" line uses, for the
+    // identical dual-timezone display format everywhere.
+    const _snapshotAsOf = h?.as_of ?? p?.as_of ?? null;
+    if (_snapshotAsOf) {
+      lastRefresh = formatDualTz(new Date(_snapshotAsOf));
+      _lastRefreshIsSnapshot = true;
+    } else {
+      lastRefresh = h?.refreshed_at ?? p?.refreshed_at ?? f?.refreshed_at ?? lastRefresh ?? '';
+      _lastRefreshIsSnapshot = false;
+    }
     applyAccountFilter();
   }
 
@@ -1605,7 +1636,12 @@
     _loadRealizedSinceInception();
 
     unsub = createPerformanceSocket((msg) => {
+      // A performance-socket event (e.g. a fill postback) is always a
+      // genuinely live occurrence happening right now — never a
+      // snapshot read — so this always wins over whatever `as_of`
+      // state the last poll left behind.
       lastRefresh = msg.refreshed_at ?? lastRefresh;
+      _lastRefreshIsSnapshot = false;
       if (msg.event === 'position_filled') {
         // Kite postback says an order JUST filled — patch the local
         // positions table in place so the operator sees the new qty
@@ -2196,7 +2232,11 @@
       {#if loading && !lastRefresh}
         <span class="animate-pulse">Loading…</span>
       {:else if lastRefresh}
-        <span>{lastRefresh}</span>
+        <!-- Label makes explicit which timestamp this is — "As of" for
+             the response's own frozen-snapshot time (closed hours),
+             "Refreshed" for a genuinely live fetch (market hours) — so
+             it's never misread as a live clock when it isn't. -->
+        <span>{_lastRefreshIsSnapshot ? 'As of' : 'Refreshed'} {lastRefresh}</span>
       {/if}
     </div>
     <span class="ml-auto"></span>
