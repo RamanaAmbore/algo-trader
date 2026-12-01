@@ -8522,6 +8522,52 @@
     scrollbar-color: auto;
     scrollbar-width: auto;
   }
+  /* Scrollbar THUMB styling (2026-11-30) — `.byund-scroll` neutralized the
+     ambient `scrollbar-color`/`-width: thin` above (so Chromium stops
+     substituting its own scrollbar), but never got its own
+     `::-webkit-scrollbar*` pseudo-element rules, so the thumb it actually
+     painted fell through to the admin shell's ambient default
+     (`(algo)/+layout.svelte`'s `:global(.algo-content ::-webkit-scrollbar-
+     thumb)`: `rgba(251,191,36,0.45)` with a 2px `background-clip: padding-
+     box` inset border) — a dimmer, thinner-looking thumb than the Legs
+     grid's own `.cand-scroll`, which already carries its own opaque,
+     border-free thumb rule below this comment. Confirmed by pixel
+     sampling (2026-11-29 audit finding #7 follow-up): the two grids'
+     thumbs painted visibly differently even though both reserve the same
+     ~11px gutter. Fix: give `.byund-scroll` the EXACT same
+     track/thumb/hover values `.cand-scroll` uses (below), as a separate,
+     duplicate rule block — not a combined selector list — because
+     derivatives_legs_scrollbar_overlap_regression.spec.js pins
+     `.cand-scroll`'s base rule, its `@supports` fallback block and its
+     `::-webkit-scrollbar` size rule via regexes anchored on `.cand-scroll`
+     appearing immediately before `{` with no combinator; widening any of
+     those three selectors to `.cand-scroll, .byund-scroll` would silently
+     fail that pinned shape. Per the same gotcha documented on
+     `.cand-scroll` below and in app.css (~line 1677): never declare
+     `scrollbar-color`/`scrollbar-width` on this same selector alongside
+     these `::-webkit-scrollbar` rules — Chromium silently drops the
+     pseudo-element sizing when both are present. The Firefox-only
+     standards-track colour stays confined to the `@supports not
+     selector(::-webkit-scrollbar)` fallback, matching `.cand-scroll`'s own
+     pattern. */
+  @supports not selector(::-webkit-scrollbar) {
+    .byund-scroll {
+      scrollbar-width: auto;
+      scrollbar-color: var(--algo-amber-border) rgba(15, 25, 45, 0.6);
+    }
+  }
+  .byund-scroll::-webkit-scrollbar { height: 10px; width: 10px; }
+  .byund-scroll::-webkit-scrollbar-track {
+    background: rgba(15, 25, 45, 0.6);
+    border-radius: 4px;
+  }
+  .byund-scroll::-webkit-scrollbar-thumb {
+    background: var(--algo-amber-border);
+    border-radius: 4px;
+  }
+  .byund-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--algo-amber-85);
+  }
   .byund-grid {
     display: grid;
     grid-template-columns:

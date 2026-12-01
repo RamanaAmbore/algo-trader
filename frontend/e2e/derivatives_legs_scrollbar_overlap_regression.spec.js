@@ -264,6 +264,68 @@ test.describe('Derivatives Legs grid — scrollbar never overlaps row content', 
     expect(src).toMatch(/\.cand-scroll::-webkit-scrollbar\s*\{\s*height:\s*10px;\s*width:\s*10px;\s*\}/);
   });
 
+  // Added 2026-11-30 — follow-up to a confirmed cosmetic inconsistency:
+  // `.byund-scroll` (Snapshot grid) had no `::-webkit-scrollbar-thumb` rule
+  // of its own, so it fell through to the admin shell's ambient default
+  // (`rgba(251,191,36,0.45)` thumb with a 2px padding-box inset border —
+  // see `(algo)/+layout.svelte`), rendering dimmer/thinner than the Legs
+  // grid's own opaque, border-free `.cand-scroll` thumb. Asserts
+  // `.byund-scroll` now carries the IDENTICAL track/thumb/hover values as
+  // `.cand-scroll`, via a separate duplicate rule block (never a combined
+  // selector list, which would break the `.cand-scroll`-anchored regexes
+  // in the test above), and that it keeps the same @supports-gated shape.
+  test('source: .byund-scroll now carries the same scrollbar-thumb styling as .cand-scroll', () => {
+    const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+
+    const byundScrollBlockMatch = src.match(/\.byund-scroll\s*\{[^}]*\}/);
+    expect(byundScrollBlockMatch, '.byund-scroll base rule block not found').toBeTruthy();
+    // Every scrollbar-color/scrollbar-width declaration in the base block
+    // must resolve to the literal value `auto` (the deliberate ambient-
+    // rule neutralizer, see the comment above it) — never a real Firefox
+    // colour pair declared unconditionally alongside the ::-webkit-
+    // scrollbar rules below, which is the Chromium bypass risk.
+    const allDeclarations = byundScrollBlockMatch[0].match(/scrollbar-(?:color|width)\s*:\s*[^;]+;/g) || [];
+    const autoOnlyDeclarations = byundScrollBlockMatch[0].match(/scrollbar-(?:color|width)\s*:\s*auto\s*;/g) || [];
+    expect(
+      allDeclarations.length,
+      `.byund-scroll base rule must only declare scrollbar-color/-width as literal "auto" — found: ${JSON.stringify(allDeclarations)}`
+    ).toBe(autoOnlyDeclarations.length);
+
+    expect(
+      src,
+      'scrollbar-color/scrollbar-width (Firefox fallback colour) for .byund-scroll must be ' +
+        'declared only inside @supports not selector(::-webkit-scrollbar)'
+    ).toMatch(/@supports not selector\(::-webkit-scrollbar\)\s*\{\s*\.byund-scroll\s*\{[^}]*scrollbar-color/);
+
+    // Pseudo-element rules must exist and match .cand-scroll's values
+    // exactly (same gutter size, same track/thumb colour tokens, same
+    // hover tint) — this IS the fix: the two grids' thumbs must no
+    // longer be able to drift apart cosmetically.
+    expect(src).toMatch(/\.byund-scroll::-webkit-scrollbar\s*\{\s*height:\s*10px;\s*width:\s*10px;\s*\}/);
+
+    const candTrack = src.match(/\.cand-scroll::-webkit-scrollbar-track\s*\{([^}]*)\}/);
+    const byundTrack = src.match(/\.byund-scroll::-webkit-scrollbar-track\s*\{([^}]*)\}/);
+    expect(candTrack, '.cand-scroll track rule not found').toBeTruthy();
+    expect(byundTrack, '.byund-scroll track rule not found').toBeTruthy();
+    expect(byundTrack[1].replace(/\s+/g, ' ').trim()).toBe(candTrack[1].replace(/\s+/g, ' ').trim());
+
+    const candThumb = src.match(/\.cand-scroll::-webkit-scrollbar-thumb\s*\{([^}]*)\}/);
+    const byundThumb = src.match(/\.byund-scroll::-webkit-scrollbar-thumb\s*\{([^}]*)\}/);
+    expect(candThumb, '.cand-scroll thumb rule not found').toBeTruthy();
+    expect(byundThumb, '.byund-scroll thumb rule not found').toBeTruthy();
+    expect(byundThumb[1].replace(/\s+/g, ' ').trim()).toBe(candThumb[1].replace(/\s+/g, ' ').trim());
+    // Explicitly must NOT reintroduce the ambient rule's inset
+    // background-clip: padding-box border — that's the exact dimmer-
+    // looking defect this fix removes.
+    expect(byundThumb[1]).not.toMatch(/background-clip\s*:\s*padding-box/);
+
+    const candHover = src.match(/\.cand-scroll::-webkit-scrollbar-thumb:hover\s*\{([^}]*)\}/);
+    const byundHover = src.match(/\.byund-scroll::-webkit-scrollbar-thumb:hover\s*\{([^}]*)\}/);
+    expect(candHover, '.cand-scroll thumb:hover rule not found').toBeTruthy();
+    expect(byundHover, '.byund-scroll thumb:hover rule not found').toBeTruthy();
+    expect(byundHover[1].replace(/\s+/g, ' ').trim()).toBe(candHover[1].replace(/\s+/g, ' ').trim());
+  });
+
   for (const mode of ['legs', 'paired', 'expiry']) {
     test(`${mode} view: no row/cell content escapes the grid's track bounds, at scroll start/mid/end`, async ({ page }) => {
       await setupAndSwitch(page, mode);
