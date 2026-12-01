@@ -8589,6 +8589,17 @@
     }
   }
   .byund-scroll::-webkit-scrollbar { height: 10px; width: 10px; }
+  /* Operator (2026-12-02): "the horizontal scroll bar width can be lower
+     on mobile consistently" — `height` is the thickness of a horizontal
+     `::-webkit-scrollbar` (not `width`, which governs a vertical one;
+     `.byund-scroll` only ever scrolls horizontally, so `width` is unused
+     here regardless). Same 4px value as the admin-shell ambient rule
+     ((algo)/+layout.svelte) and `.ag-theme-ramboq`'s horizontal spacers
+     (app.css) at this same breakpoint, so every horizontal scrollbar in
+     the app reads at one consistent mobile thickness. */
+  @media (max-width: 640px) {
+    .byund-scroll::-webkit-scrollbar { height: 4px; }
+  }
   .byund-scroll::-webkit-scrollbar-track {
     background: rgba(15, 25, 45, 0.6);
     border-radius: 4px;
@@ -9093,6 +9104,16 @@
     }
   }
   .cand-scroll::-webkit-scrollbar { height: 10px; width: 10px; }
+  /* Operator (2026-12-02): "the horizontal scroll bar width can be lower
+     on mobile consistently" — `height` only (horizontal thickness);
+     `.cand-scroll` also scrolls vertically (`overflow-y: auto` above),
+     so `width` (vertical thickness) is deliberately left untouched here.
+     Same 4px value as `.byund-scroll` above, the admin-shell ambient
+     rule ((algo)/+layout.svelte) and `.ag-theme-ramboq`'s horizontal
+     spacers (app.css) at this same breakpoint. */
+  @media (max-width: 640px) {
+    .cand-scroll::-webkit-scrollbar { height: 4px; }
+  }
   .cand-scroll::-webkit-scrollbar-track {
     background: rgba(15, 25, 45, 0.6);
     border-radius: 4px;

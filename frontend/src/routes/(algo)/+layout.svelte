@@ -2290,6 +2290,19 @@
   :global(.algo-content ::-webkit-scrollbar-thumb:hover) {
     background: var(--algo-amber-85);
   }
+  /* Operator (2026-12-02): "the horizontal scroll bar width can be lower
+     on mobile consistently" — `height` is the thickness of a horizontal
+     `::-webkit-scrollbar` (`width` governs the vertical one, left
+     unchanged at 10px above). Same 4px value as `.ag-theme-ramboq`'s
+     horizontal spacers (app.css) and derivatives' `.byund-scroll`/
+     `.cand-scroll` at this same breakpoint, so every horizontal
+     scrollbar app-wide reads at one consistent mobile thickness. */
+  @media (max-width: 640px) {
+    :global(.algo-viewport ::-webkit-scrollbar),
+    :global(.algo-content ::-webkit-scrollbar) {
+      height: 4px;
+    }
+  }
 
   /* Page-top header row — H1 on the left, timestamp right-aligned on
      the same line to conserve vertical space. Used by every admin page

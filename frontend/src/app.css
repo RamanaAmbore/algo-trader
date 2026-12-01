@@ -1712,6 +1712,19 @@
     scrollbar-color: #b8ac90 #efebdf;
   }
 }
+/* Operator (2026-12-02): "the horizontal scroll bar width can be lower
+   on mobile consistently" — all three spacers are horizontal-only (see
+   this block's own header comment), so only `height` (the thickness of
+   a horizontal `::-webkit-scrollbar`) needs a mobile value. Same 4px as
+   the admin-shell ambient rule ((algo)/+layout.svelte) and derivatives'
+   `.byund-scroll`/`.cand-scroll` at this same breakpoint. */
+@media (max-width: 640px) {
+  .ag-theme-ramboq .ag-horizontal-left-spacer::-webkit-scrollbar,
+  .ag-theme-ramboq .ag-body-horizontal-scroll-viewport::-webkit-scrollbar,
+  .ag-theme-ramboq .ag-horizontal-right-spacer::-webkit-scrollbar {
+    height: 4px;
+  }
+}
 
 /* ── AG Grid — Algo theme (dark amber terminal) ───────────────────────────── */
 /*
