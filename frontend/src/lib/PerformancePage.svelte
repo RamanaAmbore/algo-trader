@@ -1842,12 +1842,19 @@
   // any failure — never a fabricated 0 for "genuinely unknown" (same
   // missing-vs-zero convention this codebase uses everywhere else).
   let _realizedSinceInception = $state(/** @type {number|null} */ (null));
+  // 2026-12-01 (NavCard breakdown-popup feature) — the per-account NET
+  // breakdown behind `_realizedSinceInception` itself
+  // (`net_account_totals`, same unfiltered fetch below), passed straight
+  // through to NavCard's Realized-breakdown popup. `{}` default (never
+  // null) so a cold/failed fetch degrades to "no rows yet", never throws.
+  let _realizedNetAccountTotals = $state(/** @type {Record<string, number>} */ ({}));
 
   async function _loadRealizedSinceInception() {
     try {
       const resp = await fetchHistoryPnlByAccountMonth({});
       const norm = normalizePnlByAccountMonthResponse(resp);
       _realizedSinceInception = norm.grand_net_total;
+      _realizedNetAccountTotals = norm.net_account_totals;
     } catch (_e) {
       // Keep the last good value — a transient failure must not blank
       // an already-shown figure (Staleness indicator freeze rule).
@@ -2161,7 +2168,8 @@
        the visitor is authenticated as partner, designated, or admin. Hidden
        silently for anonymous / demo sessions (fetchMyNav → 401 → swallowed).
        Not rendered on the algo dashboard (compactHeader=true). -->
-  <NavCard realizedSinceInception={_realizedTotal} unrealizedTotal={portfolioAggregates.unrealizedTotal} />
+  <NavCard realizedSinceInception={_realizedTotal} unrealizedTotal={portfolioAggregates.unrealizedTotal}
+           realizedNetAccountTotals={_realizedNetAccountTotals} />
 {/if}
 
 {#if !compactHeader}

@@ -833,25 +833,58 @@ const _livePositionsPnl = $derived.by(() => {
   return s;
 });
 
-// Live holdings total P&L: (liveHold − avg) × qty using symbolStore LTP.
-// Matches MarketPulse mergeHoldingRows which uses live-LTP when available.
-// Falls back to broker h.pnl when no live LTP is present.
-const _liveHoldingsTotal = $derived.by(() => {
+// 2026-12-01 (NavCard breakdown-popup feature, advisor-reviewed fix) —
+// per-account live-holdings map, keyed by account. A holding row with
+// no `account` field buckets under the literal `''` key, so the map's
+// own full sum NEVER drops a rupee the old inline scalar loop below
+// used to count — see `_liveHoldingsTotal`'s own comment for why this
+// map now feeds the scalar (not the other way around).
+let _lastLiveHoldingsTotalByAccount = /** @type {Record<string, number>|null} */ (null);
+const _liveHoldingsTotalByAccount = $derived.by(() => {
   // Tracked read — see _livePositionsPnl's comment above.
   const holdRows = pulseHoldingsStore.value;
-  if (!holdRows || pulseHoldingsStore.meta?.degraded) return _lastLiveHoldingsTotal;
-  let s = 0;
+  if (!holdRows || pulseHoldingsStore.meta?.degraded) return _lastLiveHoldingsTotalByAccount;
+  /** @type {Record<string, number>} */
+  const by = {};
   for (const h of holdRows) {
+    const acct     = String(h?.account || '').toUpperCase();
     const sym      = String(h?.tradingsymbol || '').toUpperCase();
     const liveHold = untrack(() => getSnapshot(sym)?.ltp);
     const avgCost  = Number(h?.average_price || 0);
     const qty      = Number(h?.quantity || 0);
-    if (liveHold != null && liveHold > 0 && avgCost > 0 && qty !== 0) {
-      s += (liveHold - avgCost) * qty;
-    } else {
-      s += Number(h?.pnl || 0);
-    }
+    const v = (liveHold != null && liveHold > 0 && avgCost > 0 && qty !== 0)
+      ? (liveHold - avgCost) * qty
+      : Number(h?.pnl || 0);
+    by[acct] = (by[acct] ?? 0) + v;
   }
+  _lastLiveHoldingsTotalByAccount = by;
+  return by;
+});
+
+// Live holdings total P&L: (liveHold − avg) × qty using symbolStore LTP.
+// Matches MarketPulse mergeHoldingRows which uses live-LTP when available.
+// Falls back to broker h.pnl when no live LTP is present.
+//
+// 2026-12-01 fix (advisor-reviewed) — sums from `_liveHoldingsTotalByAccount`
+// rather than re-looping `holdRows` independently. Two independent loops
+// each calling `untrack(() => getSnapshot(sym)?.ltp)` at a DIFFERENT point
+// in Svelte's reactive graph (this scalar on every render that reads it;
+// the by-account map only when the NavCard Unrealized-breakdown popup is
+// opened) could sample a different live tick for the same symbol between
+// the two reads — producing a spurious "Unattributed" residual row in the
+// popup even when nothing was genuinely unattributed. Reading the map
+// here makes this scalar and the popup's own per-account rows read the
+// EXACT SAME single per-row computation, every time, by construction.
+const _liveHoldingsTotal = $derived.by(() => {
+  // Tracked read — see _livePositionsPnl's comment above. Kept here
+  // (duplicating the map's own identical guard) so this scalar's
+  // null/degraded freeze semantics stay self-contained and readable
+  // without having to trace into the map's body to understand them.
+  const holdRows = pulseHoldingsStore.value;
+  if (!holdRows || pulseHoldingsStore.meta?.degraded) return _lastLiveHoldingsTotal;
+  const by = _liveHoldingsTotalByAccount;
+  let s = 0;
+  for (const k of Object.keys(by)) s += by[k];
   _lastLiveHoldingsTotal = s;
   return s;
 });
@@ -953,12 +986,41 @@ const _longOptionsCashPaid = $derived.by(() => {
 // while EITHER leg has never loaded even once, so a consumer never
 // silently reads a positions-only (or holdings-only) partial sum as if
 // it were the whole figure.
-const _positionsUnrealizedLeg = $derived.by(() => {
+//
+// 2026-12-01 (NavCard breakdown-popup feature, advisor-reviewed fix) —
+// `_positionsUnrealizedByAccount` is the per-account map this scalar
+// now sums from (same "map feeds scalar" shape as `_liveHoldingsTotal`/
+// `_liveHoldingsTotalByAccount` above — see that pair's own comment for
+// why). A row with no `account` field buckets under the literal `''`
+// key, so the map's own full sum never drops a rupee the old inline
+// loop used to count. `$lib/data/navCardBreakdown.js:buildBreakdownRows`
+// excludes that `''` key from display and folds it into its own
+// "Unattributed" reconciliation row instead.
+let _lastPositionsUnrealizedByAccount = /** @type {Record<string, number>|null} */ (null);
+const _positionsUnrealizedByAccount = $derived.by(() => {
   // Tracked read — see _livePositionsPnl's comment above.
   const posRows = positionsStore.value;
+  if (!posRows || positionsStore.meta?.degraded) return _lastPositionsUnrealizedByAccount;
+  /** @type {Record<string, number>} */
+  const by = {};
+  for (const p of posRows) {
+    const acct = String(p?.account || '').toUpperCase();
+    by[acct] = (by[acct] ?? 0) + positionUnrealizedOnly(p);
+  }
+  _lastPositionsUnrealizedByAccount = by;
+  return by;
+});
+
+const _positionsUnrealizedLeg = $derived.by(() => {
+  // Tracked read — see _livePositionsPnl's comment above. Kept here
+  // (duplicating the map's own identical guard) so this scalar's
+  // null/degraded freeze semantics stay self-contained — see
+  // `_liveHoldingsTotal`'s matching comment above for the full reasoning.
+  const posRows = positionsStore.value;
   if (!posRows || positionsStore.meta?.degraded) return _lastPositionsUnrealizedLeg;
+  const by = _positionsUnrealizedByAccount;
   let s = 0;
-  for (const p of posRows) s += positionUnrealizedOnly(p);
+  for (const k of Object.keys(by)) s += by[k];
   _lastPositionsUnrealizedLeg = s;
   return s;
 });
@@ -977,14 +1039,33 @@ const _unrealizedTotal = $derived.by(() => {
 // Realized and Unrealized until tomorrow's sync. Operator-accepted
 // tradeoff: this can briefly double-count against tomorrow's sync for
 // the same trade (one day's overlap window, not avoided on purpose).
+//
+// 2026-12-01 — same "map feeds scalar" shape as the two pairs above;
+// `_todaysClosedRealizedByAccount` is the NavCard Realized-breakdown
+// popup's own today-closed leg.
+let _lastTodaysClosedRealizedByAccount = /** @type {Record<string, number>|null} */ (null);
+const _todaysClosedRealizedByAccount = $derived.by(() => {
+  // Tracked read — see _livePositionsPnl's comment above.
+  const posRows = positionsStore.value;
+  if (!posRows || positionsStore.meta?.degraded) return _lastTodaysClosedRealizedByAccount;
+  /** @type {Record<string, number>} */
+  const by = {};
+  for (const p of posRows) {
+    if (Number(p?.quantity ?? 0) !== 0) continue;
+    const acct = String(p?.account || '').toUpperCase();
+    by[acct] = (by[acct] ?? 0) + (Number(p?.realised) || Number(p?.pnl) || 0);
+  }
+  _lastTodaysClosedRealizedByAccount = by;
+  return by;
+});
+
 const _todaysClosedRealized = $derived.by(() => {
   // Tracked read — see _livePositionsPnl's comment above.
   const posRows = positionsStore.value;
   if (!posRows || positionsStore.meta?.degraded) return _lastTodaysClosedRealized;
+  const by = _todaysClosedRealizedByAccount;
   let s = 0;
-  for (const p of posRows) {
-    if (Number(p?.quantity ?? 0) === 0) s += (Number(p?.realised) || Number(p?.pnl) || 0);
-  }
+  for (const k of Object.keys(by)) s += by[k];
   _lastTodaysClosedRealized = s;
   return s;
 });
@@ -1053,6 +1134,19 @@ export const portfolioAggregates = {
    *  getter's own `$derived` definition above for the accepted overlap
    *  tradeoff. */
   get todaysClosedRealized(){ return _todaysClosedRealized; },
+  /** Per-account mirror of `unrealizedTotal`'s positions leg — Σ
+   *  `positionUnrealizedOnly(p)` bucketed by account (uppercased). null
+   *  until the first positions poll lands this session; `{}` on a
+   *  confirmed-flat book. Feeds NavCard's Unrealized breakdown popup —
+   *  see `$lib/data/navCardBreakdown.js`. */
+  get positionsUnrealizedByAccount(){ return _positionsUnrealizedByAccount; },
+  /** Per-account mirror of `liveHoldingsTotal` — identical live-LTP
+   *  formula, bucketed by account. null until the first holdings poll
+   *  lands this session. */
+  get liveHoldingsTotalByAccount()  { return _liveHoldingsTotalByAccount; },
+  /** Per-account mirror of `todaysClosedRealized`. null until the first
+   *  positions poll lands this session. */
+  get todaysClosedRealizedByAccount(){ return _todaysClosedRealizedByAccount; },
   /** Portfolio-wide theoretical Day P&L move (frozen-vol Black-Scholes/
    *  Black-76 reprice since this morning's baseline) — `PositionsResponse.
    *  theoretical_daily_loss`, published from the last successful

@@ -66,7 +66,10 @@ describe('buildPnlByAccountMonthParams', () => {
 });
 
 describe('normalizePnlByAccountMonthResponse', () => {
-  const EMPTY_SHAPE = { cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: null };
+  const EMPTY_SHAPE = {
+    cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: null,
+    net_account_totals: {},
+  };
 
   it('degrades to the empty shape for null/undefined input', () => {
     expect(normalizePnlByAccountMonthResponse(null)).toEqual(EMPTY_SHAPE);
@@ -96,6 +99,7 @@ describe('normalizePnlByAccountMonthResponse', () => {
       segment_cells: [{ account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 50000 }],
       segment_net_cells: [{ account: 'Z1####', month: '2026-10', segment: 'commodities', realized_pnl: 48500 }],
       grand_net_total: 48500,
+      net_account_totals: { 'Z1####': 48500 },
     };
     expect(normalizePnlByAccountMonthResponse(resp)).toEqual(resp);
   });
@@ -108,7 +112,10 @@ describe('normalizePnlByAccountMonthResponse', () => {
       month_totals: { '2026-10': 1 }, grand_total: 1,
       net_month_totals: { '2026-10': 1 },
     });
-    expect(out).toEqual({ cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: null });
+    expect(out).toEqual({
+      cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: null,
+      net_account_totals: {},
+    });
   });
 
   // 2026-11-29 — grand_net_total (the server-computed firm-wide realized
@@ -134,6 +141,25 @@ describe('normalizePnlByAccountMonthResponse', () => {
     expect(normalizePnlByAccountMonthResponse({ cells: [] }).grand_net_total).toBeNull();
     expect(normalizePnlByAccountMonthResponse({ cells: [], grand_net_total: 'nope' }).grand_net_total).toBeNull();
     expect(normalizePnlByAccountMonthResponse({ cells: [], grand_net_total: null }).grand_net_total).toBeNull();
+  });
+
+  // 2026-12-01 — net_account_totals (backend/api/routes/history.py:
+  // PnlByAccountMonthResponse.net_account_totals) now survives
+  // normalization. NavCard's Realized-breakdown popup depends on this
+  // field for its per-account rows — see $lib/data/navCardBreakdown.js.
+  it('keeps a well-formed net_account_totals object, including a genuine zero entry', () => {
+    const out = normalizePnlByAccountMonthResponse({
+      cells: [], segment_cells: [], segment_net_cells: [],
+      net_account_totals: { 'Z1####': 12345.6, 'Z2####': 0 },
+    });
+    expect(out.net_account_totals).toEqual({ 'Z1####': 12345.6, 'Z2####': 0 });
+  });
+
+  it('degrades a missing/malformed net_account_totals to {}, never throws', () => {
+    expect(normalizePnlByAccountMonthResponse({ cells: [] }).net_account_totals).toEqual({});
+    expect(normalizePnlByAccountMonthResponse({ cells: [], net_account_totals: 'nope' }).net_account_totals).toEqual({});
+    expect(normalizePnlByAccountMonthResponse({ cells: [], net_account_totals: [] }).net_account_totals).toEqual({});
+    expect(normalizePnlByAccountMonthResponse({ cells: [], net_account_totals: null }).net_account_totals).toEqual({});
   });
 });
 

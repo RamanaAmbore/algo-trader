@@ -278,6 +278,80 @@ function makeFreezeToLastGoodMirror() {
   };
 }
 
+// ── NavCard breakdown-popup per-account maps (2026-12-01) ────────────────
+//
+// `_positionsUnrealizedByAccount` / `_liveHoldingsTotalByAccount` /
+// `_todaysClosedRealizedByAccount` feed their OWN scalar siblings
+// (`_positionsUnrealizedLeg` / `_liveHoldingsTotal` / `_todaysClosedRealized`)
+// — "map feeds scalar", not two independent computations — so the two
+// can never read a different live-tick snapshot of the same symbol at a
+// different point in time (the advisor-reviewed fix for a spurious
+// "Unattributed" row the original lazy-map design could have produced).
+// This file verifies that wiring structurally, the same `?raw` source-scan
+// technique the rest of this file already uses.
+describe('portfolioStore.svelte.js — NavCard breakdown-popup per-account maps feed their scalar siblings (2026-12-01)', () => {
+  /** @type {Record<string, { store: string, varName: string, lastVar: string }>} */
+  const MAP_NAMES = {
+    _positionsUnrealizedByAccount:    { store: 'positionsStore',     varName: 'posRows',  lastVar: '_lastPositionsUnrealizedByAccount' },
+    _liveHoldingsTotalByAccount:      { store: 'pulseHoldingsStore', varName: 'holdRows', lastVar: '_lastLiveHoldingsTotalByAccount' },
+    _todaysClosedRealizedByAccount:   { store: 'positionsStore',     varName: 'posRows',  lastVar: '_lastTodaysClosedRealizedByAccount' },
+  };
+
+  /** Mirrors extractDerivedBody above but tolerant of either `const` or
+   *  pre-existing declaration; brace-matched from the declaration site. */
+  function extractBody(name) {
+    const start = src.indexOf(`const ${name} = $derived.by(() => {`);
+    expect(start, `declaration for ${name} not found`).toBeGreaterThan(-1);
+    const bodyStart = src.indexOf('{', start);
+    let depth = 0;
+    for (let i = bodyStart; i < src.length; i++) {
+      if (src[i] === '{') depth++;
+      else if (src[i] === '}') {
+        depth--;
+        if (depth === 0) return src.slice(bodyStart, i + 1);
+      }
+    }
+    throw new Error(`unterminated block for ${name}`);
+  }
+
+  for (const [name, { store, varName, lastVar }] of Object.entries(MAP_NAMES)) {
+    it(`${name} does a TRACKED read of ${store}.value and freezes to ${lastVar} on null/degraded`, () => {
+      const body = extractBody(name);
+      expect(body, `${name} must read ${store}.value directly (tracked)`)
+        .toMatch(new RegExp(`const ${varName} = ${store}\\.value;`));
+      expect(body, `${name} must freeze to ${lastVar} on null/degraded`)
+        .toMatch(new RegExp(`if \\(!${varName} \\|\\| ${store}\\.meta\\?\\.degraded\\) return ${lastVar};`));
+    });
+
+    it(`${name}'s own _last* sentinel initializes to null, not {}`, () => {
+      expect(src).toMatch(new RegExp(`let ${lastVar} = /\\*\\* @type \\{Record<string, number>\\|null\\} \\*/ \\(null\\);`));
+    });
+  }
+
+  it('_liveHoldingsTotal sums from _liveHoldingsTotalByAccount, never re-looping holdRows with its own untrack(getSnapshot(...)) call', () => {
+    const body = extractBody('_liveHoldingsTotal');
+    expect(body).toMatch(/const by = _liveHoldingsTotalByAccount;/);
+    expect(body).not.toMatch(/untrack\(/);
+  });
+
+  it('_positionsUnrealizedLeg sums from _positionsUnrealizedByAccount', () => {
+    const body = extractBody('_positionsUnrealizedLeg');
+    expect(body).toMatch(/const by = _positionsUnrealizedByAccount;/);
+  });
+
+  it('_todaysClosedRealized sums from _todaysClosedRealizedByAccount', () => {
+    const body = extractBody('_todaysClosedRealized');
+    expect(body).toMatch(/const by = _todaysClosedRealizedByAccount;/);
+  });
+
+  it('none of the three per-account maps skip a row with an empty/missing account — every row must contribute to the map\'s own full sum (buildBreakdownRows relies on this to never under-count the card total)', () => {
+    for (const name of Object.keys(MAP_NAMES)) {
+      const body = extractBody(name);
+      expect(body, `${name} must not skip accountless rows via an early continue`).not.toMatch(/if \(!acct\) continue;/);
+    }
+  });
+});
+
 describe('freeze-to-last-good sentinel (mirror) — null before first poll, frozen real number after', () => {
   it('returns null before any successful read', () => {
     const agg = makeFreezeToLastGoodMirror();

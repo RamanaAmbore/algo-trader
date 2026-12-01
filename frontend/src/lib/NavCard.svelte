@@ -19,6 +19,10 @@
   import { positionsDayPnlStore } from '$lib/data/positionsDayPnlStore.svelte.js';
   import { holdingsDayPnlStore } from '$lib/data/holdingsDayPnlStore.svelte.js';
   import { combineFirmDayPnlLegs } from '$lib/data/nav.js';
+  import { portfolioAggregates } from '$lib/data/portfolioStore.svelte.js';
+  import { buildBreakdownRows, uppercaseKeys } from '$lib/data/navCardBreakdown.js';
+  import { agAggFmt, NUMERIC_HDR, agDirCellText, mkDirCellText } from '$lib/data/algoGridUtils.js';
+  import { acctStyleVars } from '$lib/account';
 
   /**
    * 2026-11-29 (operator: "divide [cumulative] into realized and
@@ -30,9 +34,17 @@
    * Both `null` means "not yet available" — render the single legacy
    * "Cumulative" line in that case rather than a confusing two-line
    * split with half-unknown numbers.
-   * @type {{ realizedSinceInception?: number|null, unrealizedTotal?: number|null }}
+   *
+   * `realizedNetAccountTotals` (2026-12-01, NavCard breakdown-popup
+   * feature) — the per-account NET breakdown behind `realizedSinceInception`
+   * itself (`backend/api/routes/history.py:PnlByAccountMonthResponse.
+   * net_account_totals`, same unfiltered fetch `realizedSinceInception`
+   * comes from — see PerformancePage.svelte's `_loadRealizedSinceInception()`).
+   * Default `{}` (never null) so the breakdown popup's outer-join never
+   * needs a null-guard.
+   * @type {{ realizedSinceInception?: number|null, unrealizedTotal?: number|null, realizedNetAccountTotals?: Record<string, number> }}
    */
-  let { realizedSinceInception = null, unrealizedTotal = null } = $props();
+  let { realizedSinceInception = null, unrealizedTotal = null, realizedNetAccountTotals = {} } = $props();
 
   // Reactive auth state — bridged through $state so reactivity is stable
   // across CSR hydration (avoids the stale-derived $store.x pattern).
@@ -184,6 +196,151 @@
     if (val < 0) return 'nav-loss';
     return 'nav-zero';
   }
+
+  // ── Click-to-explain breakdown popups (2026-12-01) ────────────────────
+  //
+  // Each FIRM NAV value shown on this card opens a per-account breakdown
+  // + formula caption, matching NavStrip's own pill-click popup format
+  // (see NavCardBreakdown.svelte's own header for the exact precedent).
+  // Lazy-loaded on first click so ag-Grid never lands in the public
+  // page's initial bundle.
+  /** @type {any} */
+  let BreakdownComponent = $state(null);
+  let _bdOpen = $state(false);
+  /** @type {'daypnl'|'realized'|'unrealized'|null} */
+  let _bdKind = $state(null);
+
+  async function _openBreakdown(/** @type {'daypnl'|'realized'|'unrealized'} */ kind) {
+    _bdKind = kind;
+    _bdOpen = true;
+    if (!BreakdownComponent) {
+      const mod = await import('$lib/NavCardBreakdown.svelte');
+      BreakdownComponent = mod.default;
+    }
+  }
+  function _closeBreakdown() { _bdOpen = false; }
+  /** @param {KeyboardEvent} e */
+  function _bdKeyHandler(e, kind) {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); _openBreakdown(kind); }
+  }
+
+  /** cellStyle — account-colour stripe, same helper every other
+   *  per-account grid in the app uses (NavBreakdown, PerformancePage,
+   *  BrokerHealthBadge). */
+  function _bdAcctCellStyle(p) { return acctStyleVars(p.data?.account); }
+  const _bdLossRed = mkDirCellText({ lossRed: true });
+
+  /**
+   * Builds the 4-column ag-Grid colDefs for a breakdown popup:
+   * Account | legAHeader | legBHeader | combinedHeader.
+   * @param {string} legAHeader
+   * @param {string} legBHeader
+   * @param {string} combinedHeader
+   */
+  function _bdColumns(legAHeader, legBHeader, combinedHeader) {
+    return [
+      { field: 'account', headerName: 'Account', width: 90, minWidth: 70, maxWidth: 110,
+        cellClass: 'ag-col-fill ag-col-acct', cellStyle: _bdAcctCellStyle },
+      { field: 'legA', headerName: legAHeader, minWidth: 70, flex: 1,
+        type: 'numericColumn', headerClass: NUMERIC_HDR,
+        cellClass: agDirCellText, valueFormatter: agAggFmt },
+      { field: 'legB', headerName: legBHeader, minWidth: 70, flex: 1,
+        type: 'numericColumn', headerClass: NUMERIC_HDR,
+        cellClass: agDirCellText, valueFormatter: agAggFmt },
+      { field: 'combined', headerName: combinedHeader, minWidth: 70, flex: 1,
+        type: 'numericColumn', headerClass: NUMERIC_HDR,
+        cellClass: _bdLossRed, valueFormatter: agAggFmt },
+    ];
+  }
+
+  /**
+   * @param {string} legAHeader
+   * @param {string} legBHeader
+   * @param {string} combinedHeader
+   */
+  function _bdCsvColumns(legAHeader, legBHeader, combinedHeader) {
+    const fmt = (v) => (v == null ? '' : String(v));
+    return [
+      { header: 'Account', key: 'account' },
+      { header: legAHeader, key: 'legA', format: fmt },
+      { header: legBHeader, key: 'legB', format: fmt },
+      { header: combinedHeader, key: 'combined', format: fmt },
+    ];
+  }
+
+  // Day P&L — Positions leg (positionsDayPnlStore.byAccount) + Holdings
+  // leg (holdingsDayPnlStore.byAccount), reconciled to `firmDayPnl` (the
+  // SAME combineFirmDayPnlLegs(...) call this card's own Day P&L
+  // sub-line already uses) — never a second, independently re-derived
+  // total.
+  const _dayPnlBreakdown = $derived.by(() =>
+    buildBreakdownRows(positionsDayPnlStore.byAccount, holdingsDayPnlStore.byAccount, firmDayPnl));
+
+  // Realized — Historical net leg (server-computed, per-account,
+  // `realizedNetAccountTotals` prop) + today's-already-closed leg
+  // (`portfolioAggregates.todaysClosedRealizedByAccount`), reconciled to
+  // `realizedSinceInception` (= grand_net_total + todaysClosedRealized,
+  // the exact figure this card's own Realized span already shows).
+  //
+  // `uppercaseKeys()` on the historical leg only — it's the one map here
+  // NOT already built with `.toUpperCase()` account keys at its own
+  // source (an admin-unmasked real broker code's casing isn't
+  // guaranteed); without it, the SAME account could silently split into
+  // two rows purely from a casing mismatch against the today-closed leg.
+  const _realizedBreakdown = $derived.by(() =>
+    buildBreakdownRows(uppercaseKeys(realizedNetAccountTotals), portfolioAggregates.todaysClosedRealizedByAccount, realizedSinceInception));
+
+  // Unrealized — positions unrealized leg + live holdings MTM leg (both
+  // per-account siblings of the SAME two getters `unrealizedTotal` sums
+  // in portfolioStore.svelte.js), reconciled to `unrealizedTotal` itself.
+  const _unrealizedBreakdown = $derived.by(() =>
+    buildBreakdownRows(portfolioAggregates.positionsUnrealizedByAccount, portfolioAggregates.liveHoldingsTotalByAccount, unrealizedTotal));
+
+  /** Popup chrome (title/caption/columns/csv) selected by `_bdKind`. */
+  const _bdView = $derived.by(() => {
+    if (_bdKind === 'daypnl') return {
+      title: 'DAY P&L BREAKDOWN',
+      caption: 'Day P&L = Σ Positions Day P&L (baseline-diff vs last session close) + Holdings Day P&L (live LTP × qty vs prev close)',
+      columns: _bdColumns('Positions', 'Holdings', 'Day P&L'),
+      csvColumns: _bdCsvColumns('Positions', 'Holdings', 'Day P&L'),
+      csvFilename: 'nav-card-day-pnl-breakdown.csv',
+      data: _dayPnlBreakdown,
+    };
+    if (_bdKind === 'realized') return {
+      title: 'REALIZED BREAKDOWN',
+      caption: 'Realized = Historical net P&L (Historical Performance, since inception) + today’s already-closed positions (not yet synced to Historical Performance)',
+      columns: _bdColumns('Historical', 'Today', 'Realized'),
+      csvColumns: _bdCsvColumns('Historical', 'Today', 'Realized'),
+      csvFilename: 'nav-card-realized-breakdown.csv',
+      data: _realizedBreakdown,
+    };
+    if (_bdKind === 'unrealized') return {
+      title: 'UNREALIZED BREAKDOWN',
+      caption: 'Unrealized = Σ positions.unrealised (open legs only) + Holdings MTM (live LTP × qty − avg cost)',
+      columns: _bdColumns('Positions', 'Holdings', 'Unrealized'),
+      csvColumns: _bdCsvColumns('Positions', 'Holdings', 'Unrealized'),
+      csvFilename: 'nav-card-unrealized-breakdown.csv',
+      data: _unrealizedBreakdown,
+    };
+    return null;
+  });
+
+  /** Pinned TOTAL row for the active popup — account:'TOTAL' so the grid's
+   *  own getRowClass/stripe treats it like every other pinned total row.
+   *  `legA`/`legB` are a display-only sum of the already-reconciled rows
+   *  (never a second source of truth for `combined`, which is always the
+   *  authoritative card total passed straight through from `buildBreakdownRows`). */
+  const _bdTotalRow = $derived.by(() => {
+    const d = _bdView?.data;
+    if (!d || d.total == null) return null;
+    let legASum = /** @type {number|null} */ (null);
+    let legBSum = /** @type {number|null} */ (null);
+    for (const r of d.rows) {
+      if (r.legA != null) legASum = (legASum ?? 0) + r.legA;
+      if (r.legB != null) legBSum = (legBSum ?? 0) + r.legB;
+    }
+    return { account: 'TOTAL', legA: legASum, legB: legBSum, combined: d.total };
+  });
 </script>
 
 {#if status === 'loading' && isLoggedIn}
@@ -255,19 +412,35 @@
              between sub and cum) so the two lines this fix targets are
              adjacent flex children. -->
         <div class="nav-subcum-row">
-          <div class="nav-sub {pnlClass(firmDayPnl)} tabular-nums {flash.classOf('firmDayPnl')}">
-            <!-- 2026-12-01 (operator) — see YOUR SHARE panel's identical
-                 comment above: "Day P&L" (leading, short) replaces the
-                 bare trailing "today", making explicit that this figure
-                 already combines positions + holdings Day P&L -- correct,
-                 confirmed behavior, not something this rename changes. -->
-            {#if firmDayPnl == null}
+          <!-- 2026-12-01 (operator: "clicking on nav card values should
+               show the formula with values for traceability... the split
+               with accounts and formula components") — Day P&L opens a
+               per-account breakdown popup (NavCardBreakdown.svelte),
+               matching NavStrip's own pill-click popup format. Only
+               clickable once a real value is showing (firmDayPnl != null);
+               the "—" placeholder render has no breakdown to show — split
+               into two branches (rather than a conditional role/tabindex
+               on one element) so a non-clickable "—" render is never
+               marked up as an interactive control with no real target. -->
+          {#if firmDayPnl == null}
+            <div class="nav-sub {pnlClass(firmDayPnl)} tabular-nums {flash.classOf('firmDayPnl')}">
               Day P&L: —
-            {:else}
+            </div>
+          {:else}
+            <div class="nav-sub nav-clickable {pnlClass(firmDayPnl)} tabular-nums {flash.classOf('firmDayPnl')}"
+                 role="button" tabindex="0"
+                 onclick={() => _openBreakdown('daypnl')}
+                 onkeydown={(e) => _bdKeyHandler(e, 'daypnl')}>
+              <!-- 2026-12-01 (operator) — see YOUR SHARE panel's
+                   identical comment above: "Day P&L" (leading, short)
+                   replaces the bare trailing "today", making explicit
+                   that this figure already combines positions +
+                   holdings Day P&L -- correct, confirmed behavior, not
+                   something this rename changes. -->
               Day P&L: {signLabel(firmDayPnl)}₹{aggCompact(Math.abs(firmDayPnl))}
               ({signLabel(firmDayPct)}{pctFmt(Math.abs(firmDayPct ?? 0))}%)
-            {/if}
-          </div>
+            </div>
+          {/if}
           {#if _hasRealizedSplit}
             <!-- 2026-11-29 — "Cumulative" split into Realized (Historical
                  Performance's own firm-wide grand total, since inception)
@@ -282,12 +455,21 @@
                  each keeping its OWN sign-based color (a profitable
                  realized total sitting next to a losing unrealized one,
                  or vice versa, must still read as two distinct figures,
-                 not one blended color). -->
+                 not one blended color).
+                 2026-12-01 — both spans are independently clickable; the
+                 `_hasRealizedSplit` guard above already guarantees both
+                 values are non-null whenever this branch renders. -->
             <div class="nav-cum tabular-nums">
-              <span class={pnlClass(realizedSinceInception)}
+              <span class="nav-clickable {pnlClass(realizedSinceInception)}"
+                    role="button" tabindex="0"
+                    onclick={() => _openBreakdown('realized')}
+                    onkeydown={(e) => _bdKeyHandler(e, 'realized')}
               >Realized: {signLabel(realizedSinceInception)}₹{aggCompact(Math.abs(realizedSinceInception))}</span>
               <span class="nav-cum-sep">&nbsp;&middot;&nbsp;</span>
-              <span class={pnlClass(unrealizedTotal)}
+              <span class="nav-clickable {pnlClass(unrealizedTotal)}"
+                    role="button" tabindex="0"
+                    onclick={() => _openBreakdown('unrealized')}
+                    onkeydown={(e) => _bdKeyHandler(e, 'unrealized')}
               >Unrealized: {signLabel(unrealizedTotal)}₹{aggCompact(Math.abs(unrealizedTotal))}</span>
             </div>
           {:else if firmCumPnl !== 0}
@@ -312,6 +494,20 @@
     {/if}
 
   </div>
+{/if}
+
+{#if BreakdownComponent}
+  <BreakdownComponent
+    open={_bdOpen}
+    onClose={_closeBreakdown}
+    title={_bdView?.title ?? ''}
+    caption={_bdView?.caption ?? ''}
+    columns={_bdView?.columns ?? []}
+    rows={_bdView?.data?.rows ?? []}
+    total={_bdTotalRow}
+    csvColumns={_bdView?.csvColumns ?? []}
+    csvFilename={_bdView?.csvFilename ?? 'nav-breakdown.csv'}
+  />
 {/if}
 
 <style>
@@ -566,4 +762,21 @@
 
   /* tabular-nums helper class applied via inline class on elements */
   .tabular-nums { font-variant-numeric: tabular-nums; }
+
+  /* ── Click-to-explain affordance (2026-12-01) ──────────────────────
+     Subtle hover/focus cue on the three FIRM NAV values that open a
+     breakdown popup — dotted underline on hover/focus (not a solid
+     link underline, so it doesn't read as a navigable hyperlink),
+     same `cursor:pointer` convention PositionStrip's own NavStrip
+     pills use for their click-to-explain affordance. */
+  .nav-clickable {
+    cursor: pointer;
+    border-radius: 3px;
+  }
+  .nav-clickable:hover,
+  .nav-clickable:focus-visible {
+    text-decoration: underline;
+    text-decoration-style: dotted;
+    text-underline-offset: 3px;
+  }
 </style>

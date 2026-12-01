@@ -95,6 +95,7 @@
  *   segment_cells: PnlBySegmentCell[],
  *   segment_net_cells: PnlBySegmentCell[],
  *   grand_net_total: number|null,
+ *   net_account_totals: Record<string, number>,
  * }} PnlByAccountMonthResponse
  */
 
@@ -109,7 +110,17 @@ export const HIST_PNL_SEGMENTS = ['commodities', 'derivatives', 'equity'];
  *  missing, malformed, or hasn't landed yet. Every array field is
  *  present (never undefined) so a caller never has to null-guard twice. */
 function _emptyResponse() {
-  return { cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: null };
+  return {
+    cells: [], segment_cells: [], segment_net_cells: [], grand_net_total: null,
+    // 2026-12-01 (NavCard Realized-breakdown popup) — per-account NET
+    // total, keyed by account, same `backend/api/routes/history.py:
+    // PnlByAccountMonthResponse.net_account_totals` field `grand_net_total`
+    // is derived from (all-or-nothing — see that field's own backend
+    // docstring). Object, never array; empty object (never undefined)
+    // so a caller never has to null-guard twice, same convention as
+    // every other field here.
+    net_account_totals: {},
+  };
 }
 
 /**
@@ -157,6 +168,11 @@ export function normalizePnlByAccountMonthResponse(response) {
     // own figure. `null` (not 0) when absent/malformed — this is the
     // "genuinely unknown" case, never a confirmed-zero realized total.
     grand_net_total: typeof r.grand_net_total === 'number' ? r.grand_net_total : empty.grand_net_total,
+    // Passthrough, defensive — degrades to {} on a malformed/absent
+    // field rather than throwing. See `_emptyResponse()`'s own comment
+    // for the backend field this mirrors.
+    net_account_totals: (r.net_account_totals && typeof r.net_account_totals === 'object' && !Array.isArray(r.net_account_totals))
+      ? r.net_account_totals : empty.net_account_totals,
   };
 }
 
