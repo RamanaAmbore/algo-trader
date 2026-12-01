@@ -158,6 +158,10 @@ async function expectClosingLongLabel(page, caseName) {
 
   const pill = page.locator('.oes-margin-pill').first();
   if (await pill.count()) {
+    // The pill first renders a transient "computing…" placeholder while the
+    // margin preflight is in flight; wait for the settled wording instead of
+    // reading the placeholder (race fixed 2026-12-01).
+    await expect(pill, `${caseName}: pill settles to its release wording`).toContainText(/releases cash|margin required/i, { timeout: 15_000 });
     const title = (await pill.getAttribute('title')) || '';
     const text = (await pill.textContent()) || '';
     console.log(`[${caseName}] margin pill title: "${title}" · text: "${text}"`);

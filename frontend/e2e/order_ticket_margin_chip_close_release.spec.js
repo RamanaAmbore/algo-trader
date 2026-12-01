@@ -120,7 +120,7 @@ test.describe('Margin/cash chip — close-long releases cash, close-short releas
       ...BASE_PREFILL,
       symbol: 'NIFTY25DEC24000CE',
       side: 'SELL',
-      currentQty: 20,
+      currentQty: 50, // one held lot (lotSize 50); a 1-lot close must fit within it
       action: 'close',
       price: 500,
     });
@@ -157,7 +157,7 @@ test.describe('Margin/cash chip — close-long releases cash, close-short releas
       ...BASE_PREFILL,
       symbol: 'NIFTY25DEC24000CE',
       side: 'SELL',
-      currentQty: 20,
+      currentQty: 50, // one held lot (lotSize 50); a 1-lot close must fit within it
       action: 'close',
       // price deliberately omitted — no estimate possible yet.
     });
@@ -196,7 +196,7 @@ test.describe('Margin/cash chip — close-long releases cash, close-short releas
       ...BASE_PREFILL,
       symbol: 'NIFTY25DEC24000PE',
       side: 'BUY',
-      currentQty: -20,
+      currentQty: -50, // one held short lot
       action: 'close',
     });
     if (!opened) return;

@@ -148,7 +148,18 @@ test.describe('Dropdown visual consistency — amber hover + ✓ checkmark', () 
         return;
       }
       const restColor = await optionsTierLabel.evaluate((el) => getComputedStyle(el).color);
-      expect(restColor).not.toBe(ref.hover.labelColor);
+      // 2026-11-30 (8d8579409): the panel's keyboard-highlighted row
+      // (`.rbq-select-option-hl`) also carries the amber text, by design, so
+      // when the options-tier row is the highlighted one on open, its
+      // "rest" colour is already the hover amber. Assert that exact state;
+      // otherwise a plain resting row must stay the cyan tier colour.
+      const optionRow = optionsTierLabel.locator('xpath=ancestor::li[1]');
+      const isHighlighted = await optionRow.evaluate((el) => el.classList.contains('rbq-select-option-hl'));
+      if (isHighlighted) {
+        expect(restColor).toBe(ref.hover.labelColor);
+      } else {
+        expect(restColor).not.toBe(ref.hover.labelColor);
+      }
 
       const row = optionsTierLabel.locator('xpath=ancestor::li[1]');
       await row.hover();

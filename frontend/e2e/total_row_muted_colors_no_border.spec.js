@@ -247,19 +247,17 @@ test.describe('/pulse — MarketPulse mp-total-row no cell border-right', () => 
 // treatment as the numeric columns beside it.
 
 test.describe("/admin/derivatives — Snapshot TOTAL row's label cell has no right divider", () => {
-  test('SSOT+Stale (source): .byund-und-total sets box-shadow: none, winning over .byund-und by source order', () => {
+  test('SSOT+Stale (source): the Snapshot TOTAL label carries the shared grid-pin-divider (2026-11-29 parity with Legs), no box-shadow override', () => {
+    // SUPERSEDED 2026-11-29 (f7d463668, audit finding #8): the old
+    // `.byund-und-total { box-shadow: none }` override was removed on purpose;
+    // the TOTAL label now carries the shared `grid-pin-divider` class, the same
+    // as the Legs grid's own TOTAL row. This static test pins the current rule.
     const src = readFileSync(DERIV_PAGE_PATH, 'utf8');
     const ruleIdx = src.indexOf('.byund-und-total {');
     expect(ruleIdx, '.byund-und-total rule not found').toBeGreaterThan(-1);
     const rule = src.slice(ruleIdx, src.indexOf('}', ruleIdx));
-    expect(rule).toMatch(/box-shadow:\s*none/);
-
-    // Same specificity as `.byund-und` (one class each) — this rule must
-    // come AFTER `.byund-und`'s own box-shadow declaration in source
-    // order to actually win the cascade.
-    const byundUndIdx = src.indexOf('.byund-und {');
-    expect(byundUndIdx).toBeGreaterThan(-1);
-    expect(byundUndIdx).toBeLessThan(ruleIdx);
+    expect(rule).not.toMatch(/box-shadow:\s*none/);
+    expect(src).toMatch(/<span class="byund-und byund-und-total grid-pin-sticky grid-pin-divider"/);
   });
 
   test('UX (live): the TOTAL row label cell renders with no right-edge box-shadow, when the grid has data', async ({ page }) => {

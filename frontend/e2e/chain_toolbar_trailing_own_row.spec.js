@@ -105,18 +105,19 @@ test.describe('Toolbar row 1 gains DTE/Spread%; row 2 keeps CHASE/DRAFT/HEDGE, s
     expect(hedgeIdx).toBeGreaterThan(draftIdx);
   });
 
-  test('DRAFT still renders unconditionally (never the old empty-row bug) and is never disabled by Hedge', () => {
+  test('DRAFT still renders unconditionally (never the old empty-row bug); it is disabled while HEDGE is on (2026-11-28 mutual exclusivity, both ways)', () => {
     const toolbarIdx = src.indexOf('<div class="oct-toolbar">');
     const draftIdx = src.indexOf('class="ot-draft-toggle"', toolbarIdx);
     const toolbarCloseIdx = src.indexOf('\n    </div>', toolbarIdx);
     expect(draftIdx).toBeGreaterThan(toolbarIdx);
     expect(draftIdx).toBeLessThan(toolbarCloseIdx);
 
-    // The DRAFT <label>'s own markup block must never carry a `disabled`
-    // binding — only HEDGE does, per the asymmetric mutual-exclusivity
-    // rule (Draft always wins; Draft is never disabled by Hedge).
+    // Updated 2026-11-28 (commit 188a950b9, CLAUDE.md "Chase, Draft and Hedge
+    // are disabled, never hidden"): DRAFT is `disabled={hedgeOn}`, so the
+    // mutual exclusivity is symmetric. The old asymmetric "Draft is never
+    // disabled" rule is superseded; the element still renders unconditionally.
     const draftLabelBlock = src.slice(draftIdx, src.indexOf('</label>', draftIdx));
-    expect(draftLabelBlock).not.toMatch(/disabled=/);
+    expect(draftLabelBlock).toMatch(/disabled=\{hedgeOn\}/);
   });
 });
 

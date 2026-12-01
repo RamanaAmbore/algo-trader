@@ -81,7 +81,11 @@ const LEG_ROW_SOURCE_PATH = join(
 
 const UNDERLYING = 'GOLD';
 const ACCOUNT = 'ZG0790';
-const FUTURE_EXPIRY = '2026-11-27';
+// Fixture expiry must stay in the future: a hard-coded past date (the old
+// '2026-11-27') made the GOLD future read as expired on/after 2026-11-28,
+// which switches the Legs grid onto its expired-leg branch and drops the
+// bare-GOLD anchor label these tests count. Derive it ~3 weeks ahead.
+const FUTURE_EXPIRY = new Date(Date.now() + 21 * 86_400_000).toISOString().slice(0, 10);
 
 function _ceRow(sym, qty, strike, account) {
   return {

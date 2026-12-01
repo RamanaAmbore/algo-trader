@@ -1411,3 +1411,93 @@ test.describe('PerformancePage — .perf-ts-row mobile wrap fix', () => {
     expect(bandCount).toBeGreaterThan(1);
   });
 });
+
+// ── Account + Month pinned pair — stripe, divider, pin (2026-11-29) ──────
+// Covers the four 2026-11-29 PerformancePage commits that changed the
+// Historical grid's pinning and decoration without a matching test:
+//   - Month pinned alongside Account (pinColumnsThrough(..., 'month'))
+//   - Account keeps the per-account colour stripe (ag-col-acct); Month
+//     must NOT carry it (a Month cell has no account to stripe)
+//   - the two vertical lines at the Account/Month seam are gone: neither
+//     column carries ag-col-sym (the direction-tint border class)
+test.describe('PerformancePage — Historical Account + Month pinned pair (2026-11-29)', () => {
+  test.beforeEach(async ({ page }) => {
+    await mockEverything(page);
+    await loginAsAdmin(page);
+  });
+
+  test('Account and Month are both pinned left: Month is offset by exactly the Account width', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid.locator('.ag-header-cell[col-id="month"]')).toBeVisible({ timeout: 10_000 });
+
+    const acctCell = grid.locator('.ag-cell[col-id="account"]').first();
+    const monthCell = grid.locator('.ag-cell[col-id="month"]').first();
+    const [acctBox, monthStyle] = await Promise.all([
+      acctCell.boundingBox(),
+      monthCell.getAttribute('style'),
+    ]);
+    // A left-pinned cell is positioned with an explicit `left:` offset.
+    // Month's offset must equal Account's rendered width, proving Month
+    // sits directly against the pinned Account column (not scrolled).
+    const leftPx = Number((monthStyle || '').match(/left:\s*(-?\d+(?:\.\d+)?)px/)?.[1]);
+    expect(Number.isNaN(leftPx), `month style=${monthStyle}`).toBe(false);
+    expect(leftPx).toBeGreaterThanOrEqual(acctBox.width - 1);
+    expect(leftPx).toBeLessThanOrEqual(acctBox.width + 1);
+  });
+
+  test('the Total column is NOT pinned — Month carries the last-left-pinned marker, Total carries none', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid.locator('.ag-header-cell[col-id="month"]')).toBeVisible({ timeout: 10_000 });
+    // AG Grid tags the final pinned-left column with ag-cell-last-left-pinned.
+    // Only Account..Month sit in the pinned block (pinColumnsThrough through
+    // 'month'), so that marker belongs to Month and never to Total.
+    await expect(grid.locator('.ag-cell[col-id="month"]').first()).toHaveClass(/ag-cell-last-left-pinned/);
+    await expect(grid.locator('.ag-cell[col-id="total"]').first()).not.toHaveClass(/left-pinned/);
+  });
+
+  test('trailing (unpinned) Account columns on the Breakdown grids carry the fill and per-account stripe classes (cbf3beb6f)', async ({ page, isMobile }) => {
+    // The Positions Breakdown grid is not mounted at 360px (same reason the
+    // 'rendered: the two TRAILING' test below fails only on mobile-portrait).
+    test.skip(isMobile, 'Breakdown grid not rendered at mobile viewport');
+    await navigateToPerformanceViaShortcut(page);
+    const reference = referenceBreakdownGrid(page);
+    await expect(reference).toBeVisible({ timeout: 10_000 });
+    const acctHdr = reference.locator('.ag-header-cell[col-id="account"]').last();
+    await expect(acctHdr).toHaveClass(/ag-col-fill/);
+    await expect(acctHdr).toHaveClass(/ag-col-acct/);
+  });
+
+  test('no vertical divider at the Account/Month seam: neither header carries ag-col-sym, and Month paints no left border', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid.locator('.ag-header-cell[col-id="month"]')).toBeVisible({ timeout: 10_000 });
+
+    const acctHdr = grid.locator('.ag-header-cell[col-id="account"]').first();
+    const monthHdr = grid.locator('.ag-header-cell[col-id="month"]').first();
+    await expect(acctHdr).not.toHaveClass(/ag-col-sym/);
+    await expect(monthHdr).not.toHaveClass(/ag-col-sym/);
+
+    const monthCell = grid.locator('.ag-cell[col-id="month"]').first();
+    const borderLeftColor = await monthCell.evaluate((el) => getComputedStyle(el).borderLeftColor);
+    // The Month body cell paints no visible left border: its border colour
+    // is transparent (rgba(0, 0, 0, 0)), not the ag-col-sym tint.
+    expect(borderLeftColor).toMatch(/^rgba\(0,\s*0,\s*0,\s*0\)$|^transparent$/);
+  });
+
+  test('per-account colour stripe lives on Account only: Account cells carry ag-col-acct, Month cells do not', async ({ page }) => {
+    await navigateToPerformanceViaShortcut(page);
+    const grid = histGrid(page);
+    await expect(grid.locator('.ag-header-cell[col-id="month"]')).toBeVisible({ timeout: 10_000 });
+
+    const acctCells = grid.locator('.ag-cell[col-id="account"]');
+    await expect(acctCells.first()).toHaveClass(/ag-col-acct/);
+    const monthCells = grid.locator('.ag-cell[col-id="month"]');
+    const monthClasses = await monthCells.evaluateAll((els) => els.map((e) => e.className));
+    expect(monthClasses.length).toBeGreaterThan(0);
+    for (const cls of monthClasses) {
+      expect(cls).not.toMatch(/ag-col-acct/);
+    }
+  });
+});

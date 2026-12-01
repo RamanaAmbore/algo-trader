@@ -120,7 +120,9 @@ test.describe('Static — Issue 1: --grid-row-alt-bg is the sole canonical odd-r
 
   test('derivatives +page.svelte: both .opt-kv-risk --risk-stripe and .byund-row odd fallback use the token', () => {
     expect(DERIV_SRC).toMatch(/--risk-stripe:\s*var\(--ag-odd-row-background-color,\s*var\(--grid-row-alt-bg\)\);/);
-    expect(DERIV_SRC).toMatch(/\.byund-row:nth-of-type\(odd\) > span \{\s*\n\s*background-color:\s*var\(--ag-odd-row-background-color,\s*var\(--grid-row-alt-bg\)\);/);
+    // Updated 2026-11-30/12-01 (2ab78f75f, 2fb67c05c): the Snapshot odd stripe
+    // now flows through the shared --row-bg custom property, not a per-span rule.
+    expect(DERIV_SRC).toMatch(/\.byund-row:nth-of-type\(odd\) \{ --row-bg: var\(--ag-odd-row-background-color,\s*var\(--grid-row-alt-bg\)\); \}/);
   });
 
   test('no bare rgba(13,22,42,...) literal survives anywhere outside the two canonical app.css definitions', () => {

@@ -158,13 +158,14 @@ test.describe('Symbol+Expiry merge reverted — OptionChainTab.svelte structure'
   // merge and must survive this revert untouched.
   test('_daysToExpiry() still resolves the real per-exchange close time (DST-aware), not a flat NSE 15:30', () => {
     expect(chainSrc).not.toMatch(/T15:30:00\+05:30/);
-    expect(chainSrc).toMatch(/import \{ KITE_INDEX_QUOTE_KEY_TO_ROOT as _KITE_IDX_TO_ROOT, MCX_COMMODITIES \} from '\$lib\/data\/resolveUnderlying\.js';/);
+    expect(chainSrc).toMatch(/import \{ KITE_INDEX_QUOTE_KEY_TO_ROOT as _KITE_IDX_TO_ROOT, MCX_COMMODITIES, MCX_AGRI_COMMODITIES \} from '\$lib\/data\/resolveUnderlying\.js';/);
     expect(chainSrc).toMatch(/import \{ resolveExpiryCloseDateTime \} from '\$lib\/data\/mcxCloseTime\.js';/);
     const fnIdx = chainSrc.indexOf('function _daysToExpiry(');
     expect(fnIdx, '_daysToExpiry function not found').toBeGreaterThan(-1);
     const fnBody = chainSrc.slice(fnIdx, chainSrc.indexOf('\n  }', fnIdx));
     expect(fnBody).toMatch(/MCX_COMMODITIES\.has\(/);
-    expect(fnBody).toMatch(/resolveExpiryCloseDateTime\(iso, isMcx\)/);
+    // Agri branch added 2026-11-28 (6bd728b84): third arg carries isAgri.
+    expect(fnBody).toMatch(/resolveExpiryCloseDateTime\(iso, isMcx, isAgri\)/);
   });
 
   test('.oct-toolbar still scopes --ctl-h and the same 0.4rem left-padding convention (pre-existing invariants preserved)', () => {

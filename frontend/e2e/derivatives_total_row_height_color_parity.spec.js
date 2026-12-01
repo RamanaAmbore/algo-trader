@@ -111,7 +111,9 @@ test.describe('derivatives TOTAL row — height + color parity (source)', () => 
     expect(ruleMatch[1]).toMatch(/font-weight:\s*800/);
     // .cand-total-label (Legs grid) already asserts font-weight: 800 — this
     // is the OTHER half of the parity the fix establishes.
-    const candLabelMatch = PAGE_SRC.match(/\.cand-total-label\s*\{([^}]*)\}/);
+    // The Legs TOTAL label's 800 weight lives in a selector LIST
+    // (`.cand-total-label, ...  { font-weight: 800 }`), not a standalone rule.
+    const candLabelMatch = PAGE_SRC.match(/\.cand-total-label,[^{]*\{([^}]*)\}/);
     expect(candLabelMatch).toBeTruthy();
     expect(candLabelMatch[1]).toMatch(/font-weight:\s*800/);
   });
@@ -120,7 +122,7 @@ test.describe('derivatives TOTAL row — height + color parity (source)', () => 
     // Guard against an over-broad fix accidentally changing the ordinary
     // per-underlying row's own markup too.
     const regularRowMatch = PAGE_SRC.match(
-      /<span class="byund-und">\{g\.underlying\}<\/span>/
+      /<span class="byund-und grid-pin-sticky grid-pin-divider">\{g\.underlying\}<\/span>/
     );
     expect(regularRowMatch, 'regular byund row underlying cell must be unchanged').toBeTruthy();
   });

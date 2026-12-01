@@ -69,7 +69,8 @@ test.describe('Chase/Draft click-to-help tooltips', () => {
     expect(symbolPanel).toMatch(/<InfoHint popup hideButton id="chase-info-hint" anchor=\{_chaseInfoAnchor\} bind:open=\{_chaseInfoOpen\}/);
     // The CHASE label span itself carries the click/keydown trigger and
     // is the bind:this anchor target.
-    const labelIdx = symbolPanel.indexOf('class="oes-common-chase-label on"');
+    // `on` is now a class: directive (class:on={!_sharedDraftMode}), not a literal.
+    const labelIdx = symbolPanel.indexOf('class="oes-common-chase-label"');
     expect(labelIdx, 'CHASE label span not found').toBeGreaterThan(-1);
     const labelEnd = symbolPanel.indexOf('>CHASE</span>', labelIdx);
     expect(labelEnd, 'CHASE label closing tag not found').toBeGreaterThan(labelIdx);

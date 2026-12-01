@@ -875,12 +875,19 @@ test.describe('Static source checks — price chart / payoff chart background (r
     expect(rule).not.toMatch(/background:\s*var\(--chain-depth-bg\)/);
   });
 
-  test('.payoff-chart (payoff chart) references bare --card-bg-gradient, not --chain-depth-bg', () => {
+  // 2026-10 CardHeader sweep (Part C): the plain background/border/radius now
+  // live in the shared .algo-chart-frame class (app.css), so .payoff-chart
+  // itself no longer sets a background. The intent is unchanged: the payoff
+  // chart uses the bare --card-bg-gradient, never --chain-depth-bg.
+  test('.payoff-chart (payoff chart) uses the shared .algo-chart-frame, whose background is bare --card-bg-gradient, not --chain-depth-bg', () => {
     const content = readFile('src/lib/OptionsPayoff.svelte');
     const rule = ruleBody(content, '.payoff-chart') ?? '';
     expect(rule, '.payoff-chart rule').not.toBe('');
-    expect(rule).toMatch(/background:\s*var\(--card-bg-gradient\)/);
     expect(rule).not.toMatch(/background:\s*var\(--chain-depth-bg\)/);
+    const appCss = readFile('src/app.css');
+    const frame = ruleBody(appCss, '.algo-chart-frame') ?? '';
+    expect(frame, '.algo-chart-frame rule').toMatch(/background:\s*var\(--card-bg-gradient\)/);
+    expect(frame).not.toMatch(/background:\s*var\(--chain-depth-bg\)/);
   });
 });
 
@@ -946,10 +953,12 @@ test.describe('Static source checks — Chain body background synced with price 
     const peItmCall = content.match(/\.chain-row-itm-call \.chain-td-pe\s*\{[^}]*\}/)?.[0] ?? '';
     const peItmPut = content.match(/\.chain-row-itm-put\s+\.chain-td-pe\s*\{[^}]*\}/)?.[0] ?? '';
     const ceItmPut = content.match(/\.chain-row-itm-put\s+\.chain-td-ce\s*\{[^}]*\}/)?.[0] ?? '';
-    expect(ceItmCall).toMatch(/rgba\(74,\s*222,\s*128,\s*0\.05\)/);
-    expect(peItmCall).toMatch(/rgba\(248,\s*113,\s*113,\s*0\.015\)/);
-    expect(peItmPut).toMatch(/rgba\(248,\s*113,\s*113,\s*0\.05\)/);
-    expect(ceItmPut).toMatch(/rgba\(74,\s*222,\s*128,\s*0\.015\)/);
+    // Hue per operator 2026-10-25 (commit 14e64d68, CLAUDE.md "do not revert"):
+    // ITM calls wash orange on CE, ITM puts wash green on PE.
+    expect(ceItmCall).toMatch(/rgba\(251,\s*146,\s*60,\s*0\.05\)/);
+    expect(peItmCall).toMatch(/rgba\(74,\s*222,\s*128,\s*0\.03\)/);
+    expect(peItmPut).toMatch(/rgba\(74,\s*222,\s*128,\s*0\.05\)/);
+    expect(ceItmPut).toMatch(/rgba\(251,\s*146,\s*60,\s*0\.03\)/);
   });
 });
 
@@ -968,8 +977,9 @@ test.describe('Static source checks — Chain ITM/OTM per-side background (2026-
     const peRule = content.match(/\.chain-row-itm-call \.chain-td-pe\s*\{[^}]*\}/)?.[0] ?? '';
     expect(ceRule, '.chain-row-itm-call .chain-td-ce rule').not.toBe('');
     expect(peRule, '.chain-row-itm-call .chain-td-pe rule').not.toBe('');
-    expect(ceRule).toMatch(/rgba\(74,\s*222,\s*128,\s*0\.05\)/);
-    expect(peRule).toMatch(/rgba\(248,\s*113,\s*113,\s*0\.015\)/);
+    // Hue reversed by operator 2026-10-25 (14e64d68): CE is orange, PE green.
+    expect(ceRule).toMatch(/rgba\(251,\s*146,\s*60,\s*0\.05\)/);
+    expect(peRule).toMatch(/rgba\(74,\s*222,\s*128,\s*0\.03\)/);
   });
 
   test('.chain-row-itm-put: PE cell is the stronger (ITM) red, CE cell is the weaker (OTM) green', () => {
@@ -978,8 +988,8 @@ test.describe('Static source checks — Chain ITM/OTM per-side background (2026-
     const ceRule = content.match(/\.chain-row-itm-put\s+\.chain-td-ce\s*\{[^}]*\}/)?.[0] ?? '';
     expect(peRule, '.chain-row-itm-put .chain-td-pe rule').not.toBe('');
     expect(ceRule, '.chain-row-itm-put .chain-td-ce rule').not.toBe('');
-    expect(peRule).toMatch(/rgba\(248,\s*113,\s*113,\s*0\.05\)/);
-    expect(ceRule).toMatch(/rgba\(74,\s*222,\s*128,\s*0\.015\)/);
+    expect(peRule).toMatch(/rgba\(74,\s*222,\s*128,\s*0\.05\)/);
+    expect(ceRule).toMatch(/rgba\(251,\s*146,\s*60,\s*0\.03\)/);
   });
 
   test('every ITM/OTM wash stays below the 0.06 "very subtle" ceiling this file already uses elsewhere (ATM row, DTE-warn chip)', () => {

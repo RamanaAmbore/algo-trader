@@ -188,7 +188,12 @@ test.describe('Derivatives Legs grid — Account column, pinned next to Symbol',
     // long enough to cover the full track list.
     const gridStart = src.indexOf('.cand-grid {\n    display: grid;');
     expect(gridStart, '.cand-grid { display: grid; ... } rule not found').toBeGreaterThan(-1);
-    const gridSlice = src.slice(gridStart, gridStart + 3000);
+    // The rule's own comment block now runs ~2.5k chars before its track list
+    // (2026-12-01 width-fill comments), so anchor on the track list itself
+    // rather than a fixed-width window from the selector.
+    const tplStart = src.indexOf('grid-template-columns:', gridStart);
+    expect(tplStart, '.cand-grid grid-template-columns not found').toBeGreaterThan(-1);
+    const gridSlice = src.slice(tplStart, tplStart + 2000);
     const symbolIdx = gridSlice.indexOf('/* symbol');
     const accountIdx = gridSlice.indexOf('/* account');
     const ltpIdx = gridSlice.indexOf('/* ltp */');

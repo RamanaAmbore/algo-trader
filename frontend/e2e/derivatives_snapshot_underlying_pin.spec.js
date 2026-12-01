@@ -296,41 +296,44 @@ test.describe('Derivatives Snapshot grid — Underlying column pinned (shared pr
   });
 
   test('live: Underlying column stays visually fixed on further horizontal scroll; a numeric cell does not', async ({ page }) => {
-    // `.byund-scroll` spans the Snapshot card's full width, which is the
-    // whole page width at a desktop viewport (confirmed: scrollWidth ==
-    // clientWidth at 1400px, i.e. genuinely no overflow to scroll there).
-    // `.byund-grid`'s own `min-width: 990px` only forces real horizontal
-    // overflow once the viewport/card is narrower than that — pin it to
-    // a sub-990px width so this test exercises real scroll regardless of
-    // which project (desktop/mobile) runs it.
-    await page.setViewportSize({ width: 700, height: 800 });
+    // 2026-12-01 (12d059824): the Snapshot grid now fills the card width on
+    // desktop, so the 700px-wide overflow this test used to rely on is only
+    // ~40px and a 220px scroll clamps. Use a phone-width viewport, where the
+    // grid's content floor (`min-width: max-content`) overflows by far more,
+    // and assert against the ACTUALLY applied scrollLeft delta, not a fixed px.
+    await page.setViewportSize({ width: 360, height: 800 });
     await setup(page);
 
     const firstRow = page.locator('.byund-row:not(.byund-row-total)').first();
     const undCell = firstRow.locator('.byund-und');
     const ltpCell = firstRow.locator('.num').first();
+    const scroller = page.locator('.byund-scroll');
 
     // Scroll once first and let the grid settle, same precedent as the
     // Legs-grid pin spec (avoids a one-time Chromium track-remeasure
     // artifact on the very first transition away from scrollLeft=0).
-    await page.locator('.byund-scroll').evaluate((el) => { el.scrollLeft = 80; });
+    await scroller.evaluate((el) => { el.scrollLeft = 40; });
     await page.waitForTimeout(200);
 
     const before = {
       und: (await undCell.boundingBox()).x,
       ltp: (await ltpCell.boundingBox()).x,
+      scroll: await scroller.evaluate((el) => el.scrollLeft),
     };
 
-    await page.locator('.byund-scroll').evaluate((el) => { el.scrollLeft = 220; });
+    await scroller.evaluate((el) => { el.scrollLeft = 220; });
     await page.waitForTimeout(200);
 
     const after = {
       und: (await undCell.boundingBox()).x,
       ltp: (await ltpCell.boundingBox()).x,
+      scroll: await scroller.evaluate((el) => el.scrollLeft),
     };
 
+    const applied = after.scroll - before.scroll;
+    expect(applied, 'the Snapshot grid must actually be horizontally scrollable at 360px').toBeGreaterThan(50);
     expect(Math.abs(after.und - before.und), 'Underlying cell must not move on further horizontal scroll (pinned)').toBeLessThan(1);
-    expect(before.ltp - after.ltp, 'LTP (non-pinned) must have scrolled left by roughly the scroll delta').toBeGreaterThan(100);
+    expect(Math.abs((before.ltp - after.ltp) - applied), 'LTP (non-pinned) must move by the applied scroll delta').toBeLessThan(2);
   });
 
   test('mobile viewport (360px): Underlying column renders and stays pinned', async ({ page }) => {
