@@ -119,4 +119,45 @@ test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
     const captionText = await caption.innerText();
     expect(captionText).toContain('Theoretical Day P&L');
   });
+
+  test('no stray ">" character before the Theoretical Day P&L slot, and no dashed underline', async ({ page }) => {
+    // Regression test for a whitespace-control artifact (2026-12-02):
+    // a multi-line HTML comment inserted between two Svelte
+    // dangling-bracket elements left an orphaned `>` that rendered as a
+    // literal text node right before the .ps-theo span. Operator: "the
+    // 2nd node of position in navstrip shows > symbol. it should be
+    // removed... there is also dotted bar below the field. remove that
+    // too" (the dashed underline, .ps-theo's own text-decoration).
+    test.setTimeout(60000);
+    await loginAsAdmin(page);
+    await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
+    await page.waitForTimeout(1500);
+
+    const strip = page.locator('.ps-strip');
+    const stripVisible = await strip.isVisible({ timeout: 3000 }).catch(() => false);
+    if (!stripVisible) {
+      test.info().annotations.push({ type: 'skip', description: 'PositionStrip not visible (market closed or no data)' });
+      return;
+    }
+
+    const pPill = page.locator('.ps-strip .ps-agg').first();
+    const pPillVisible = await pPill.isVisible({ timeout: 3000 }).catch(() => false);
+    if (!pPillVisible) {
+      test.info().annotations.push({ type: 'skip', description: 'P pill not visible' });
+      return;
+    }
+
+    // The full pill's own text content must contain no literal ">" —
+    // the only legitimate uses of ">" anywhere in this strip are inside
+    // attribute values (title text), never as visible text content.
+    const pillText = await pPill.innerText();
+    expect(pillText).not.toContain('>');
+
+    const theoSlot = pPill.locator('.ps-theo');
+    const theoVisible = await theoSlot.isVisible({ timeout: 3000 }).catch(() => false);
+    if (theoVisible) {
+      const textDecoration = await theoSlot.evaluate((el) => getComputedStyle(el).textDecorationLine);
+      expect(textDecoration).not.toContain('underline');
+    }
+  });
 });

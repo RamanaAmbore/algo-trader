@@ -1375,8 +1375,13 @@
        control AND reads as "a button" (a real inside fill, not just an
        outline like the Guide link's own transparent/border-only style).
        2026-10-31: kept unchanged — this round's ask is height/alignment
-       only, not color (see comment above). */
-    background: rgba(255,255,255,0.10);
+       only, not color (see comment above).
+       2026-12-02 — moved to the shared `--select-trigger-fill-dark`
+       token (app.css) so this exact fill can be reused by other
+       dropdowns needing the same treatment, instead of re-deriving it
+       locally (operator: "design using common css as much as
+       possible"). Same literal value, no visual change here. */
+    background: var(--select-trigger-fill-dark);
   }
   /* 2026-10-15 — operator: "I want trader guide and dropdown control in
      console/agents tab header to be aligned with tab text, increasing

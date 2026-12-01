@@ -826,8 +826,7 @@
          same metric). Wired to `portfolioAggregates.theoreticalDailyLoss`
          — null (never a fabricated 0) whenever no live tick has published
          this process, the cached tick is from a prior session, or the
-         book holds no F&O underlying. -->
-    ><span class={'ps-agg-v ps-theo ' + (_theoDayPnl > 0 ? 'ps-pos' : _theoDayPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pt')}
+         book holds no F&O underlying. --><span class={'ps-agg-v ps-theo ' + (_theoDayPnl > 0 ? 'ps-pos' : _theoDayPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pt')}
       style="cursor:pointer" role="button" tabindex="0"
       title="Theoretical Day P&L — theoretical, F&O only"
       onclick={(e) => _openBreakdown(e, 'P')}
@@ -1132,10 +1131,12 @@
      without borrowing another pill's hue (amber/violet/sky/cyan are all
      already spoken for). Sign-aware color (ps-pos/ps-neg/ps-flat). */
   .ps-theo {
+    /* Operator (2026-12-02): "there is also dotted bar below the
+       field. remove that too." — the dashed underline this used to
+       signal "model estimate" is removed; italic + reduced opacity
+       alone still read as distinct from the raw/actual Day P&L slot
+       beside it. */
     font-style: italic;
-    text-decoration: underline dashed;
-    text-decoration-color: currentColor;
-    text-underline-offset: 2px;
     opacity: 0.85;
   }
 

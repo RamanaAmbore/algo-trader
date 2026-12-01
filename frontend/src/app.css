@@ -65,6 +65,18 @@
   --algo-bg-elev2:     #0d1829;  /* card wrapper / .algo-card */
   --algo-page-bg:      var(--algo-bg-elev1);  /* legacy alias */
   --algo-card-border:  rgba(255, 255, 255, 0.10);
+  /* Shared "button-like" fill for a dark-theme dropdown trigger
+     (Select.svelte's `.rbq-select-trigger`) sitting on a card whose own
+     background is close enough in tone to the trigger's base navy
+     gradient to read as flush/invisible — a lighter fill differentiates
+     it as a real control. Originally a one-off on automation's
+     `.aw-kind-select` (2026-10-17, operator: "dropdown box needs a
+     shaded background to differentiate it from trade guide"); promoted
+     to a shared token 2026-12-02 (operator: "keep similar elements to
+     similar colors, design using common css as much as possible") so
+     every dropdown needing this treatment references the SAME value
+     instead of each page re-deriving its own. */
+  --select-trigger-fill-dark: rgba(255, 255, 255, 0.10);
 
   /* Amber alpha variants */
   --algo-amber-bg-soft:    rgba(251, 191, 36, 0.08);

@@ -9183,14 +9183,15 @@
   }
   .cand-scroll::-webkit-scrollbar { height: 10px; width: 10px; }
   /* Operator (2026-12-02): "the horizontal scroll bar width can be lower
-     on mobile consistently" — `height` only (horizontal thickness);
-     `.cand-scroll` also scrolls vertically (`overflow-y: auto` above),
-     so `width` (vertical thickness) is deliberately left untouched here.
-     Same 4px value as `.byund-scroll` above, the admin-shell ambient
-     rule ((algo)/+layout.svelte) and `.ag-theme-ramboq`'s horizontal
+     on mobile consistently", followed up same day with "the vertical
+     scrollbar width should be in sync with horizontal scroll bar" —
+     `.cand-scroll` scrolls both directions (`overflow-y: auto` above),
+     so both dimensions now match at 4px on mobile. Same value as
+     `.byund-scroll` above, the admin-shell ambient rule
+     ((algo)/+layout.svelte) and `.ag-theme-ramboq`'s horizontal
      spacers (app.css) at this same breakpoint. */
   @media (max-width: 640px) {
-    .cand-scroll::-webkit-scrollbar { height: 4px; }
+    .cand-scroll::-webkit-scrollbar { height: 4px; width: 4px; }
   }
   .cand-scroll::-webkit-scrollbar-track {
     background: rgba(15, 25, 45, 0.6);
@@ -9240,6 +9241,17 @@
   .cand-view-select {
     flex: 0 1 7.7rem;
     min-width: 4.5rem;
+  }
+  /* Operator (2026-12-02): "the dropdown field background color is not
+     similar to automation dropdown background... keep similar elements
+     to similar colors, design using common css as much as possible" —
+     this picker was rendering Select.svelte's bare default trigger
+     background (the navy gradient), while automation's `.aw-kind-select`
+     uses the lighter `--select-trigger-fill-dark` token so its control
+     reads as a distinct "button" against its own card. Same shared
+     token here, so both dropdowns match exactly. */
+  .cand-view-select :global(.rbq-select-trigger) {
+    background: var(--select-trigger-fill-dark);
   }
 
   /* Expiry tab band tints, expiry-band-header, expiry-id-chip, and

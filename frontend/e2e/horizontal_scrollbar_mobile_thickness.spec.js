@@ -2,18 +2,20 @@
  * horizontal_scrollbar_mobile_thickness.spec.js
  *
  * Operator (2026-12-02): "the horizontal scroll bar width can be lower
- * on mobile consistently."
+ * on mobile consistently", followed up same day with "the vertical
+ * scrollbar width should be in sync with horizontal scroll bar."
  *
- * Every app-wide horizontal `::-webkit-scrollbar` thickness rule (the
- * `height` property — `width` governs a VERTICAL scrollbar's thickness,
- * which this fix deliberately leaves untouched) gets a `@media
- * (max-width: 640px)` override to the SAME 4px value, so every
- * horizontal scroller in the app is consistently thinner on mobile:
+ * Every app-wide `::-webkit-scrollbar` thickness rule gets a `@media
+ * (max-width: 640px)` override to the SAME 4px value for BOTH
+ * dimensions (`height` = horizontal scrollbar thickness, `width` =
+ * vertical), so every scroller in the app is consistently thinner on
+ * mobile, in both directions:
  *   - the admin-shell ambient rule ((algo)/+layout.svelte,
- *     `.algo-viewport`/`.algo-content ::-webkit-scrollbar`)
+ *     `.algo-viewport`/`.algo-content ::-webkit-scrollbar`) — both dims
  *   - the public /performance page's `.ag-theme-ramboq` pinned-column
- *     horizontal spacers (app.css)
- *   - the derivatives page's `.byund-scroll` and `.cand-scroll`
+ *     horizontal spacers (app.css) — horizontal-only elements, `height` only
+ *   - the derivatives page's `.byund-scroll` (horizontal-only, `height`
+ *     only) and `.cand-scroll` (scrolls both directions, both dims)
  *     (`+page.svelte`)
  *
  * Pure source-regex checks (same technique the sibling specs this file
@@ -44,12 +46,14 @@ const ALGO_LAYOUT_PATH = join(__dirname, '..', 'src', 'routes', '(algo)', '+layo
 const DERIVATIVES_PAGE_PATH = join(__dirname, '..', 'src', 'routes', '(algo)', 'admin', 'derivatives', '+page.svelte');
 
 test.describe('Horizontal scrollbar — consistent thinner mobile thickness', () => {
-  test('admin-shell ambient rule: height 4px under @media (max-width: 640px)', () => {
+  test('admin-shell ambient rule: width+height 4px under @media (max-width: 640px)', () => {
     const src = readFileSync(ALGO_LAYOUT_PATH, 'utf-8');
     const mobileBlock = src.match(
-      /@media \(max-width:\s*640px\)\s*\{\s*:global\(\.algo-viewport ::-webkit-scrollbar\),\s*\n\s*:global\(\.algo-content ::-webkit-scrollbar\)\s*\{\s*height:\s*4px;\s*\}\s*\}/
+      /@media \(max-width:\s*640px\)\s*\{\s*:global\(\.algo-viewport ::-webkit-scrollbar\),\s*\n\s*:global\(\.algo-content ::-webkit-scrollbar\)\s*\{([^}]*)\}\s*\}/
     );
-    expect(mobileBlock, 'mobile height:4px override not found for the ambient .algo-viewport/.algo-content rule').toBeTruthy();
+    expect(mobileBlock, 'mobile override not found for the ambient .algo-viewport/.algo-content rule').toBeTruthy();
+    expect(mobileBlock[1], 'mobile vertical (width) thickness not synced to 4px').toMatch(/width:\s*4px/);
+    expect(mobileBlock[1], 'mobile horizontal (height) thickness not 4px').toMatch(/height:\s*4px/);
 
     // The desktop rule's `width` (vertical scrollbar thickness) stays
     // unchanged at 10px — only the horizontal (`height`) dimension is
@@ -77,20 +81,32 @@ test.describe('Horizontal scrollbar — consistent thinner mobile thickness', ()
     expect(desktopBlock[1]).toMatch(/height:\s*8px/);
   });
 
-  test('derivatives .byund-scroll / .cand-scroll: height 4px under @media (max-width: 640px), width untouched', () => {
+  test('derivatives .byund-scroll (horizontal-only) / .cand-scroll (both directions): mobile overrides', () => {
     const src = readFileSync(DERIVATIVES_PAGE_PATH, 'utf-8');
 
+    // Desktop rule is untouched — still exactly `height: 10px; width: 10px;`
+    // (pinned by derivatives_legs_scrollbar_overlap_regression.spec.js
+    // too — this re-confirms it from this fix's own perspective).
     for (const cls of ['byund-scroll', 'cand-scroll']) {
-      // Desktop rule is untouched — still exactly `height: 10px; width: 10px;`
-      // (pinned by derivatives_legs_scrollbar_overlap_regression.spec.js
-      // too — this re-confirms it from this fix's own perspective).
       const desktopRegex = new RegExp(`\\.${cls}::-webkit-scrollbar\\s*\\{\\s*height:\\s*10px;\\s*width:\\s*10px;\\s*\\}`);
       expect(src, `.${cls} desktop rule changed unexpectedly`).toMatch(desktopRegex);
-
-      const mobileRegex = new RegExp(
-        `@media \\(max-width:\\s*640px\\)\\s*\\{\\s*\\.${cls}::-webkit-scrollbar\\s*\\{\\s*height:\\s*4px;\\s*\\}\\s*\\}`
-      );
-      expect(src, `.${cls} mobile height:4px override not found`).toMatch(mobileRegex);
     }
+
+    // .byund-scroll only ever scrolls horizontally — mobile override is
+    // height-only.
+    const byundMobile = new RegExp(
+      `@media \\(max-width:\\s*640px\\)\\s*\\{\\s*\\.byund-scroll::-webkit-scrollbar\\s*\\{\\s*height:\\s*4px;\\s*\\}\\s*\\}`
+    );
+    expect(src, '.byund-scroll mobile height:4px override not found').toMatch(byundMobile);
+
+    // .cand-scroll scrolls both directions — mobile override syncs both
+    // dimensions to 4px (operator: "the vertical scrollbar width should
+    // be in sync with horizontal scroll bar").
+    const candMobile = src.match(
+      /@media \(max-width:\s*640px\)\s*\{\s*\.cand-scroll::-webkit-scrollbar\s*\{([^}]*)\}\s*\}/
+    );
+    expect(candMobile, '.cand-scroll mobile override not found').toBeTruthy();
+    expect(candMobile[1], '.cand-scroll mobile vertical (width) thickness not synced to 4px').toMatch(/width:\s*4px/);
+    expect(candMobile[1], '.cand-scroll mobile horizontal (height) thickness not 4px').toMatch(/height:\s*4px/);
   });
 });

@@ -2292,14 +2292,18 @@
   }
   /* Operator (2026-12-02): "the horizontal scroll bar width can be lower
      on mobile consistently" — `height` is the thickness of a horizontal
-     `::-webkit-scrollbar` (`width` governs the vertical one, left
-     unchanged at 10px above). Same 4px value as `.ag-theme-ramboq`'s
+     `::-webkit-scrollbar`. Same 4px value as `.ag-theme-ramboq`'s
      horizontal spacers (app.css) and derivatives' `.byund-scroll`/
      `.cand-scroll` at this same breakpoint, so every horizontal
-     scrollbar app-wide reads at one consistent mobile thickness. */
+     scrollbar app-wide reads at one consistent mobile thickness.
+     Follow-up (2026-12-02, same day): "the vertical scrollbar width
+     should be in sync with horizontal scroll bar" — `width` (the
+     vertical scrollbar's thickness) now matches at the same 4px,
+     same breakpoint, instead of staying at the desktop 10px. */
   @media (max-width: 640px) {
     :global(.algo-viewport ::-webkit-scrollbar),
     :global(.algo-content ::-webkit-scrollbar) {
+      width: 4px;
       height: 4px;
     }
   }
