@@ -126,6 +126,23 @@ terms that still apply:
     shares, so the full mark-to-market value is your wealth. Pledged
     shares are already counted via funds.net (haircut collateral), so
     non-pledged holdings are what fetch_holdings returns.
+  • Option premium cash flow is NAV-neutral; M2M gain/loss on the
+    position is what actually moves NAV (operator principle,
+    2026-12-01). Selling an option credits cash with the premium
+    received, but that premium is not new wealth — it is cash taken
+    in exchange for the position's own liability, which is marked to
+    market via `unrealised`/`pos_m2m`, not via the cash itself. So the
+    premium received must NOT inflate NAV. Symmetrically, buying an
+    option debits cash by the premium paid, but that cash was simply
+    converted into a position of equal value at that instant, so the
+    premium paid must NOT deflate NAV either. `util option_premium`
+    (`_funds_from_df` above) is the mechanism that neutralizes this:
+    confirmed live to go NEGATIVE on a net-short book and (by the same
+    logic) positive on a net-long book, so adding it to
+    `avail_opening_balance` cancels the premium cash flow back out
+    before `cash` ever reaches a `nav` formula. Only the position's
+    own M2M move from here — a real price change, not the premium
+    transfer at entry — is what should change NAV.
 
 LTPs come from the same fallback chain the strategy unrealised
 calc uses: KiteTicker tick_map (zero broker quota for subscribed
