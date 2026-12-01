@@ -550,6 +550,45 @@
   // Y position of zero P&L line — the breakeven horizontal.
   const zeroY = $derived(yOf(0));
 
+  // Smooth-redraw guard (operator: "make payoff transition smooth" on a
+  // routine value update — a 5s poll landing new curve/spot values, or a
+  // live tick moving the spot — covered by `.data-path`'s `d` transition
+  // and the today/expiry/actual dart circles' `cy` transition, both in the
+  // style rules below). Those same CSS properties are ALSO driven by the
+  // plotted DOMAIN (`sMin`/`sMax`/`yDomain`), which moves on wheel-zoom,
+  // drag-pan, the B2 x/y rescale hysteresis, or a genuine leg-signature
+  // switch — none of those are "a value changed", they're "the axes
+  // themselves moved", and every other geometry on this chart that shares
+  // that same domain (grid lines, σ ticks, the zero line, breakeven
+  // verticals) is drawn with SVG `<line>`/`<text>` elements, whose x1/x2/
+  // x/y attributes are NOT CSS-animatable (confirmed empirically — see
+  // this commit's own handback notes) and therefore always snap instantly
+  // regardless of what triggers the change. If the curve/dart were left to
+  // glide smoothly through a domain change while the grid/zero-line/σ-ticks
+  // snap under it, the curve would visibly detach from its own axis for the
+  // transition's duration. `_snapTransition` forces the smoothed elements
+  // to snap too, for a short window, whenever the DOMAIN itself moves —
+  // armed by this effect, which watches only domain-shaping values (never
+  // the plotted curve/spot/dayPnl values themselves) — so a routine poll
+  // that leaves the domain untouched (the common case; see the B2 pinning
+  // comments on `_autoXDomain`/`yDomain` above) still gets the smooth
+  // transition, while any domain-moving event snaps everything together
+  // coherently. `untrack()` because this effect's own job is to react to
+  // domain changes, not to re-arm itself on reading `_snapTransition`.
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let _snapTimer = null;
+  let _snapTransition = $state(false);
+  $effect(() => {
+    // Read every domain-shaping value so the effect reruns exactly when
+    // one of them changes — never on a routine curve/spot/dayPnl update.
+    void sMin; void sMax; void yDomain.lo; void yDomain.hi; void legSignature; void pan;
+    untrack(() => {
+      _snapTransition = true;
+      if (_snapTimer) clearTimeout(_snapTimer);
+      _snapTimer = setTimeout(() => { _snapTransition = false; }, 350);
+    });
+  });
+
   // Net strategy cost annotation — Y position of the cost/credit level.
   // For a net debit (paid premium), the break-even-at-expiry line sits at
   //   y = −netCost (the P&L when intrinsic = cost, i.e. exactly breaks even).
@@ -1270,7 +1309,7 @@
       different effective widths — the garble the operator was
       seeing was the fg curve drifting off the bg coordinate grid.
     -->
-    <div class="payoff-svg-stack {_pulse.classOf('payoff')}">
+    <div class="payoff-svg-stack {_pulse.classOf('payoff')}" class:payoff-snap={_snapTransition}>
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <!-- Payoff SVG: wheel-zoom + drag-pan + click-pin are pointer-native.
@@ -1481,11 +1520,11 @@
            marker ties to its curve. Filled inner + outer ring; halo
            dropped per "outer circle close to inner". -->
       {#if currentPnl != null && spot >= sMin && spot <= sMax}
-        <circle cx={spotX} cy={yOf(currentPnl)} r="6"
+        <circle cx={spotX} cy={yOf(currentPnl)} r="6" class="payoff-dart-today"
                 fill="none" stroke="#fbbf24" stroke-width="1.25"
                 stroke-opacity="0.55"
                 pointer-events="none"/>
-        <circle cx={spotX} cy={yOf(currentPnl)} r="3"
+        <circle cx={spotX} cy={yOf(currentPnl)} r="3" class="payoff-dart-today"
                 fill="#fbbf24" fill-opacity="0.85"
                 stroke="#0c1830" stroke-width="1"
                 pointer-events="none"/>
@@ -1497,11 +1536,11 @@
            (operator: "Similarly the spot price line and expiry curve
            intersection point"). -->
       {#if curveAtSpot != null && spot >= sMin && spot <= sMax}
-        <circle cx={spotX} cy={yOf(curveAtSpot.expiry_value)} r="6"
+        <circle cx={spotX} cy={yOf(curveAtSpot.expiry_value)} r="6" class="payoff-dart-expiry"
                 fill="none" stroke="#7dd3fc" stroke-width="1.25"
                 stroke-opacity="0.55"
                 pointer-events="none"/>
-        <circle cx={spotX} cy={yOf(curveAtSpot.expiry_value)} r="3"
+        <circle cx={spotX} cy={yOf(curveAtSpot.expiry_value)} r="3" class="payoff-dart-expiry"
                 fill="#7dd3fc" fill-opacity="0.85"
                 stroke="#0c1830" stroke-width="1"
                 pointer-events="none"/>
@@ -1644,22 +1683,22 @@
            Re-painted on the fg layer so the marker sits cleanly on
            top of the curves regardless of paint order. -->
       {#if currentPnl != null && spot >= sMin && spot <= sMax}
-        <circle cx={spotX} cy={yOf(currentPnl)} r="6"
+        <circle cx={spotX} cy={yOf(currentPnl)} r="6" class="payoff-dart-today"
                 fill="none" stroke="#fbbf24" stroke-width="1.25"
                 stroke-opacity="0.55"
                 pointer-events="none"/>
-        <circle cx={spotX} cy={yOf(currentPnl)} r="3"
+        <circle cx={spotX} cy={yOf(currentPnl)} r="3" class="payoff-dart-today"
                 fill="#fbbf24" fill-opacity="0.85"
                 stroke="#0c1830" stroke-width="1"
                 pointer-events="none"/>
       {/if}
       <!-- Foreground spot × expiry-curve dart — sky-blue (expiry hue). -->
       {#if curveAtSpot != null && spot >= sMin && spot <= sMax}
-        <circle cx={spotX} cy={yOf(curveAtSpot.expiry_value)} r="6"
+        <circle cx={spotX} cy={yOf(curveAtSpot.expiry_value)} r="6" class="payoff-dart-expiry"
                 fill="none" stroke="#7dd3fc" stroke-width="1.25"
                 stroke-opacity="0.55"
                 pointer-events="none"/>
-        <circle cx={spotX} cy={yOf(curveAtSpot.expiry_value)} r="3"
+        <circle cx={spotX} cy={yOf(curveAtSpot.expiry_value)} r="3" class="payoff-dart-expiry"
                 fill="#7dd3fc" fill-opacity="0.85"
                 stroke="#0c1830" stroke-width="1"
                 pointer-events="none"/>
@@ -2463,6 +2502,55 @@
     z-index: 1;
   }
   .payoff-svg.payoff-panning { cursor: grabbing; }
+  /* Smooth-redraw polish (operator: "make payoff transition smooth" —
+     the chart "looks good", this is purely cosmetic, no values/math
+     touched). Transitions `d` on the curve/fill/intermediate-DTE paths
+     (all `.data-path`) and `cy` on the today/expiry/actual dart circles,
+     so a routine ~5s poll or a live spot tick glides the curve and its
+     darts into place instead of an abrupt snap.
+     Gated behind `@supports (d: path("M0 0"))` — confirmed empirically
+     (`CSS.supports('d', 'path("M0 0")')`) that Chromium/Firefox support
+     animating the SVG `d` property but WebKit/Safari does NOT. Both the
+     curve's `d` transition and the darts' `cy` transition are gated by
+     the SAME feature query so they can only ever run together: a dart
+     riding a curve that's morphing smoothly while the curve itself snaps
+     (or vice versa) would visibly detach from it for the transition's
+     duration. On Safari this entire block is inert — the chart repaints
+     exactly as it did before this change, with no behaviour change and
+     no regression, just no added smoothing (see this commit's own
+     handback notes for the cross-browser follow-up option).
+     `cx` is deliberately NOT transitioned on any dart — it tracks
+     `spotX`, the same horizontal position the spot vertical reference
+     line (an SVG `<line>`, whose `x1`/`x2` are not CSS-animatable in any
+     browser — also confirmed empirically) always snaps to. Transitioning
+     `cx` alone would make a dart visibly drift sideways off that line on
+     every tick.
+     `.payoff-snap` (applied to `.payoff-svg-stack`, see the script's
+     `_snapTransition` effect) forces `transition: none` back on for a
+     short window whenever the plotted DOMAIN itself moves — wheel-zoom,
+     drag-pan, the B2 x/y-domain rescale hysteresis, or a genuine
+     leg-signature switch. Every other geometry sharing that domain
+     (grid lines, σ ticks, the zero line, breakeven verticals) is drawn
+     with `<line>`/`<text>` and always snaps regardless of cause, so a
+     domain move must snap the curve/darts too or they'd visibly slide
+     out of alignment with their own axes. A routine value-only update
+     (the common case — see `_autoXDomain`/`yDomain`'s own pinning/
+     hysteresis comments) never touches the domain, so it keeps the
+     smooth transition. */
+  @supports (d: path("M0 0")) {
+    .data-path,
+    .payoff-dart-today,
+    .payoff-dart-expiry,
+    .payoff-dart-actual {
+      transition: d 0.3s ease, cy 0.3s ease;
+    }
+    .payoff-snap .data-path,
+    .payoff-snap .payoff-dart-today,
+    .payoff-snap .payoff-dart-expiry,
+    .payoff-snap .payoff-dart-actual {
+      transition: none;
+    }
+  }
   /* Foreground layer — curves only, redrawn on top of the
      overlay so the chart line stays readable across the stats
      panel. Same absolute box as the bg SVG via inset:0. */
@@ -2770,5 +2858,11 @@
     color: #7dd3fc;
   }
   @media (prefers-reduced-motion: reduce) {
+    .data-path,
+    .payoff-dart-today,
+    .payoff-dart-expiry,
+    .payoff-dart-actual {
+      transition: none;
+    }
   }
 </style>
