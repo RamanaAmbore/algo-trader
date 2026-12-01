@@ -1119,6 +1119,153 @@ def _spawn_daily_content_refresh() -> None:
     _DAILY_CONTENT_TASK = asyncio.create_task(_guarded())
 
 
+# ═════════════════════════════════════════════════════════════════════════
+#  Daily P&L/tradebook/ledger incremental sync (2026-12-01)
+# ═════════════════════════════════════════════════════════════════════════
+#
+# Operator instruction: "there is a 5:30 event, you can add refresh to it
+# with no negative consequence to existing 5:30 event" — piggybacks on the
+# SAME 05:30 IST wake-up `_task_holiday_refresh` already uses, via the
+# identical fire-and-forget spawn shape `_spawn_daily_content_refresh`
+# (above) already established: a module-level task handle guards against
+# a double-spawn race, the spawned task is NEVER awaited inline (a slow or
+# hung sync run must never delay `_task_holiday_refresh`'s own
+# retry-until-08:00 loop, and vice versa — the only thing shared is the
+# wake-up MOMENT, not either task's outcome), and its own body is wrapped
+# in try/except since it isn't `_supervised`.
+#
+# Unlike the content-refresh cycle (a Gemini/RSS call made directly from
+# this process), the actual sync work is a SEPARATE OS SUBPROCESS per step
+# (`asyncio.create_subprocess_exec`, the same pattern `_task_perf_snapshot`
+# already uses for `perf_baseline.py`/`perf_capture_run.sh`) — never an
+# in-process import of `scripts.kite_console_pnl_sync`/`scripts.dhan_pnl_sync`.
+# `kite_console_pnl_sync.py` drives a real Playwright browser; running
+# browser automation inside `ramboq_api`'s own event loop/process is the
+# same OOM/blocking risk class as the Aug 11-12 2026 incident documented
+# elsewhere in CLAUDE.md — this module's whole design, right down to the
+# perf-snapshot precedent it borrows from, exists to avoid repeating it.
+#
+# Prod-only (same gate `_daily_content_generation_enabled()` uses, same
+# reasoning): both scripts hit real, shared-budget/rate-limited external
+# resources (a real Kite Console browser session, Dhan's REST API) tied to
+# the SAME real broker accounts regardless of which environment's process
+# triggers them — running this on both dev and prod would double real
+# external traffic against those accounts for no benefit, the exact
+# problem that gate already exists to prevent for Gemini/RSS. Dev's own
+# `broker_pnl_history` copy (in `ramboq_dev`) simply does not get a daily
+# automated refresh today; an operator-triggered manual run (backfill or
+# otherwise) against dev remains unaffected by this gate.
+#
+# Each of the three steps below reconciles against `daily_book` and alerts
+# on a genuine disagreement ENTIRELY INSIDE the script itself (see
+# `_run_reconciliation_and_alert()` in kite_console_pnl_sync.py and the
+# mirrored Dhan call) — this wrapper's own job is only to launch each
+# step, give it a generous timeout, and make sure a LAUNCH failure or a
+# timeout (a failure mode the script's own alerting never gets a chance to
+# see, since it never got to run) is never silent. One step's failure
+# never blocks the next — e.g. a Dhan outage must not skip Kite's sync,
+# and a tradebook/ledger sync failure must still let `derive-pnl` attempt
+# a best-effort run against whatever tradebook data already exists.
+
+_PNL_SYNC_TASK: "asyncio.Task | None" = None
+
+# Generous but bounded — a real Kite Console Playwright session across
+# several accounts can legitimately take minutes; this runs once a day in
+# the background, never time-critical to the second. `_task_holiday_refresh`
+# is never blocked waiting on this (see module comment above), so a long
+# step here has no knock-on effect on anything else.
+_PNL_SYNC_STEP_TIMEOUT_S = 900
+
+
+async def _run_pnl_sync_step(label: str, argv: "list[str]", *, root) -> None:
+    """One subprocess step — launches `argv` (already including the
+    venv python path), waits up to `_PNL_SYNC_STEP_TIMEOUT_S`, logs the
+    outcome. Never raises — a launch failure, a timeout, or a non-zero
+    exit are all logged (CRITICAL, so the existing ERROR_AGENT catch-all
+    alert pipeline picks it up — see CLAUDE.md's alert-pipeline entries
+    for why a bare `logger.critical` is the correct, minimal way to
+    guarantee a failure here is never silent, with no account identity of
+    its own to mask at this level)."""
+    logger.info("[PNL-SYNC] %s: %s", label, " ".join(argv))
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=_PNL_SYNC_STEP_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            logger.critical(
+                "[PNL-SYNC] %s timed out after %ds — killed",
+                label, _PNL_SYNC_STEP_TIMEOUT_S,
+            )
+            return
+    except Exception as exc:
+        logger.critical("[PNL-SYNC] %s failed to launch: %s", label, exc)
+        return
+
+    if proc.returncode != 0:
+        logger.critical(
+            "[PNL-SYNC] %s exited %d — stderr: %s",
+            label, proc.returncode, (stderr or b"").decode("utf-8", "replace")[:500],
+        )
+    else:
+        logger.info("[PNL-SYNC] %s completed ok", label)
+
+
+async def _daily_pnl_sync_cycle() -> None:
+    """The three incremental steps, in order, each independent — see the
+    module comment above for why subprocess (never in-process import) and
+    why one step's failure never blocks the next."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent.parent
+    venv_py = root / "venv" / "bin" / "python"
+    python = str(venv_py) if venv_py.exists() else "python"
+
+    # Ordered list, not three hardcoded calls — adding a future Groww
+    # sync script (operator: "in future for Groww too") is a one-line
+    # addition here once that script exists, not a redesign.
+    steps = [
+        ("kite sync (P&L + tradebook + ledger)",
+         [python, "-m", "scripts.kite_console_pnl_sync", "--mode", "sync"]),
+        ("dhan sync (tradebook + ledger, incremental default)",
+         [python, "-m", "scripts.dhan_pnl_sync"]),
+        ("dhan derive-pnl (FIFO P&L from the tradebook just synced)",
+         [python, "-m", "scripts.dhan_pnl_sync", "--mode", "derive-pnl", "--write"]),
+    ]
+    for label, argv in steps:
+        await _run_pnl_sync_step(label, argv, root=root)
+
+
+def _spawn_daily_pnl_sync() -> None:
+    """Fire-and-forget spawn of `_daily_pnl_sync_cycle`, guarded against
+    double-spawn — byte-identical shape to `_spawn_daily_content_refresh`
+    above. Prod-only; see the module comment for why."""
+    from backend.shared.helpers.utils import is_prod_branch
+
+    if not is_prod_branch():
+        return
+
+    global _PNL_SYNC_TASK
+    if _PNL_SYNC_TASK is not None and not _PNL_SYNC_TASK.done():
+        logger.info("[PNL-SYNC] cycle already in flight — skip spawn")
+        return
+
+    async def _guarded() -> None:
+        try:
+            await _daily_pnl_sync_cycle()
+        except Exception as e:
+            logger.error(f"[PNL-SYNC] cycle crashed: {e}")
+
+    _PNL_SYNC_TASK = asyncio.create_task(_guarded())
+
+
 async def _perform_market_refresh_once() -> bool:
     """One market-refresh attempt: Gemini fetch (offloaded to executor) +
     cache prime + best-effort DB persist. Returns True on success, False
@@ -5900,6 +6047,12 @@ async def _task_holiday_refresh() -> None:
         # delay spawning market/news, and vice versa — the only thing
         # shared is this wake-up moment, not either task's outcome.
         _spawn_daily_content_refresh()
+
+        # Same shared-clock piggyback (2026-12-01, operator instruction —
+        # see `_spawn_daily_pnl_sync`'s own module comment above) — the
+        # daily Kite/Dhan P&L+tradebook+ledger incremental sync. Also a
+        # fully independent fire-and-forget task, for the identical reason.
+        _spawn_daily_pnl_sync()
 
         try:
             await exchange_clock.load_today_open_time()
