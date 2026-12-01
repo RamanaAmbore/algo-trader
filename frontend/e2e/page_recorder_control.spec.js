@@ -1,0 +1,322 @@
+/**
+ * page_recorder_control.spec.js
+ *
+ * Playwright coverage for the Record/Pause/Stop control added to
+ * `AlgoTimestamp.svelte` (mounted via `PageRecorder.svelte`) — VISIBLE UI
+ * behaviour only (button swaps Record -> Pause+Stop -> Resume+Stop,
+ * elapsed-time display, feature-detect/mobile hide). The actual recording
+ * state machine (mic-muted blocks start, 2-minute active-time cap,
+ * pause/resume accounting, MIME fallback, cleanup-on-cancel) is covered
+ * by `frontend/src/lib/__tests__/data/pageRecorder.test.js` (36 Vitest
+ * unit tests against the pure `pageRecorder.js` module with fully
+ * injected dependencies) — real `getUserMedia`/`getDisplayMedia`/
+ * `MediaRecorder` are not reliably drivable in a headless browser
+ * regardless of test runner, so this file does not attempt to.
+ *
+ * Media API mocking pattern (new precedent — no prior e2e spec in this
+ * repo stubs `navigator.mediaDevices`/`MediaRecorder`; grepped for
+ * `getUserMedia`/`getDisplayMedia`/`MediaRecorder` across `frontend/e2e`
+ * before writing this, found none):
+ *   - `getUserMedia`/`getDisplayMedia` are replaced (via `addInitScript`,
+ *     so the stub exists before any page script runs) with functions
+ *     that build REAL `MediaStreamTrack`s from `canvas.captureStream()`
+ *     (video) and an `AudioContext` destination stream (audio) — real
+ *     tracks, so the real `MediaStream` constructor and the real
+ *     `MediaStreamTrack` event/property surface (`.muted`, `ended`, etc.)
+ *     all work exactly as in production; only the PROMPT itself (the
+ *     part that needs a human / is unreliable headless) is stubbed out.
+ *   - `window.MediaRecorder` is replaced with a tiny synchronous fake —
+ *     real codec encoding isn't the point of this spec and isn't
+ *     reliably available headless; `isTypeSupported('video/webm')` is
+ *     the only MIME this fake reports as supported, so
+ *     `pickRecorderMime()` deterministically picks the plain `video/webm`
+ *     candidate (3rd in `RECORDER_MIME_CANDIDATES`), giving every
+ *     download in this file a `.webm` extension to assert on.
+ */
+
+import { test, expect } from '@playwright/test';
+import { loginAsAdmin } from './fixtures/auth.js';
+
+const BASE = process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:5174';
+const DESKTOP_VIEWPORT = { width: 1400, height: 900 };
+
+/**
+ * @param {import('@playwright/test').Page} page
+ * @param {{ denyDisplay?: boolean, noDisplaySupport?: boolean }} [opts]
+ */
+async function installMediaStubs(page, opts = {}) {
+  const { denyDisplay = false, noDisplaySupport = false } = opts;
+  await page.addInitScript(({ denyDisplay, noDisplaySupport }) => {
+    function fakeAudioTrack() {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new Ctx();
+      const dest = ctx.createMediaStreamDestination();
+      return dest.stream.getAudioTracks()[0];
+    }
+    function fakeVideoTrack() {
+      const canvas = document.createElement('canvas');
+      canvas.width = 2;
+      canvas.height = 2;
+      const stream = canvas.captureStream(5);
+      return stream.getVideoTracks()[0];
+    }
+
+    if (!navigator.mediaDevices) {
+      // @ts-ignore — test-only shim
+      navigator.mediaDevices = {};
+    }
+    navigator.mediaDevices.getUserMedia = async () => new MediaStream([fakeAudioTrack()]);
+
+    if (noDisplaySupport) {
+      // `delete` on an own-instance property that merely shadows an
+      // INHERITED prototype method (MediaDevices.prototype.getDisplayMedia)
+      // leaves the inherited method reachable again — assign `undefined`
+      // instead, which creates/overwrites an own property that actually
+      // shadows the prototype for every subsequent read.
+      // @ts-ignore — simulate iOS Safari / unsupported browser
+      navigator.mediaDevices.getDisplayMedia = undefined;
+    } else {
+      navigator.mediaDevices.getDisplayMedia = async () => {
+        if (denyDisplay) {
+          const e = new Error('cancelled');
+          e.name = 'NotAllowedError';
+          throw e;
+        }
+        return new MediaStream([fakeVideoTrack()]);
+      };
+    }
+
+    class FakeMediaRecorder {
+      constructor(stream, options) {
+        this.stream = stream;
+        this.options = options;
+        this.state = 'inactive';
+        this.ondataavailable = null;
+        this.onstop = null;
+      }
+      start() { this.state = 'recording'; }
+      pause() { this.state = 'paused'; }
+      resume() { this.state = 'recording'; }
+      stop() {
+        this.state = 'inactive';
+        this.ondataavailable?.({ data: new Blob(['rec'], { type: 'video/webm' }) });
+        this.onstop?.();
+      }
+      static isTypeSupported(mime) { return mime === 'video/webm'; }
+    }
+    // @ts-ignore — test-only global replacement
+    window.MediaRecorder = FakeMediaRecorder;
+  }, { denyDisplay, noDisplaySupport });
+}
+
+test.describe('PageRecorder — idle state renders on AlgoTimestamp', () => {
+  test('Record control is visible on a representative page at desktop width', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    const start = page.locator('[data-testid="algo-ts-record-start"]').first();
+    await expect(start).toBeVisible({ timeout: 15_000 });
+    await expect(start).toContainText('Rec');
+  });
+
+  test('sits inside .ats-scroll, alongside the market badge and clock', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await expect(page.locator('[data-testid="algo-ts-recorder"]').first()).toBeVisible({ timeout: 15_000 });
+
+    const inScroll = await page.evaluate(() => {
+      const rec = document.querySelector('[data-testid="algo-ts-recorder"]');
+      return !!rec?.closest('.ats-scroll');
+    });
+    expect(inScroll).toBe(true);
+  });
+});
+
+test.describe('PageRecorder — feature-detect hide', () => {
+  test('hidden entirely when getDisplayMedia is unsupported (e.g. iOS Safari)', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page, { noDisplaySupport: true });
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    // The rest of the header still renders fine.
+    await expect(page.locator('[data-testid="algo-ts-market-badge"]').first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('[data-testid="algo-ts-recorder"]')).toHaveCount(0);
+  });
+});
+
+test.describe('PageRecorder — mobile hide', () => {
+  test('idle Record button hidden at/below the 640px breakpoint even when the browser DOES support it', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 800 });
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    // Support exists (stubs installed) but CSS hides the idle ENTRY
+    // POINT below the mobile breakpoint — a broken control is worse
+    // than no control. The wrapper itself is still present in the DOM
+    // (`toHaveCount(1)`) — it's `display:none` via `.ats-rec-idle`, not
+    // feature-detected away — proving this is the CSS path, not
+    // `isRecordingSupported()` returning false.
+    await expect(page.locator('[data-testid="algo-ts-market-badge"]').first()).toBeVisible({ timeout: 15_000 });
+    const rec = page.locator('[data-testid="algo-ts-recorder"]');
+    await expect(rec).toHaveCount(1);
+    await expect(rec).toBeHidden();
+  });
+
+  test('an IN-PROGRESS recording (started at desktop width) keeps Stop reachable after the window narrows below 640px', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    await page.locator('[data-testid="algo-ts-record-start"]').first().click();
+    await expect(page.locator('[data-testid="algo-ts-record-stop"]').first()).toBeVisible({ timeout: 10_000 });
+
+    // Narrow below the mobile breakpoint mid-recording — the 2-minute
+    // cap and the browser's own "stop sharing" control are backstops,
+    // not the only way out; the operator must still be able to press
+    // Stop from the page itself.
+    await page.setViewportSize({ width: 375, height: 800 });
+    await expect(page.locator('[data-testid="algo-ts-record-stop"]').first()).toBeVisible();
+    await expect(page.locator('[data-testid="algo-ts-record-pause"]').first()).toBeVisible();
+  });
+});
+
+test.describe('PageRecorder — Record -> Pause/Stop -> Resume -> Stop flow', () => {
+  test('Record swaps to Pause+Stop with a live elapsed-time indicator', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    await page.locator('[data-testid="algo-ts-record-start"]').first().click();
+
+    const pauseBtn = page.locator('[data-testid="algo-ts-record-pause"]').first();
+    const stopBtn = page.locator('[data-testid="algo-ts-record-stop"]').first();
+    await expect(pauseBtn).toBeVisible({ timeout: 10_000 });
+    await expect(stopBtn).toBeVisible();
+    await expect(page.locator('[data-testid="algo-ts-record-start"]')).toHaveCount(0);
+
+    const elapsed = page.locator('[data-testid="algo-ts-record-elapsed"]').first();
+    await expect(elapsed).toBeVisible();
+    await expect(elapsed).toContainText(/\d:\d{2}/);
+  });
+
+  test('Pause swaps Pause -> Resume IN PLACE (no third button); Stop stays available', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    await page.locator('[data-testid="algo-ts-record-start"]').first().click();
+    await expect(page.locator('[data-testid="algo-ts-record-pause"]').first()).toBeVisible({ timeout: 10_000 });
+
+    await page.locator('[data-testid="algo-ts-record-pause"]').first().click();
+    const resumeBtn = page.locator('[data-testid="algo-ts-record-resume"]').first();
+    await expect(resumeBtn).toBeVisible();
+    await expect(page.locator('[data-testid="algo-ts-record-pause"]')).toHaveCount(0);
+    // Exactly one of Pause/Resume is ever rendered — never both.
+    await expect(page.locator('[data-testid="algo-ts-record-stop"]').first()).toBeVisible();
+
+    await resumeBtn.click();
+    await expect(page.locator('[data-testid="algo-ts-record-pause"]').first()).toBeVisible();
+    await expect(page.locator('[data-testid="algo-ts-record-resume"]')).toHaveCount(0);
+  });
+
+  test('Stop triggers a download and reverts to the plain Record button', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/admin/derivatives`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    await page.locator('[data-testid="algo-ts-record-start"]').first().click();
+    await expect(page.locator('[data-testid="algo-ts-record-stop"]').first()).toBeVisible({ timeout: 10_000 });
+
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 10_000 }),
+      page.locator('[data-testid="algo-ts-record-stop"]').first().click(),
+    ]);
+
+    expect(download.suggestedFilename()).toMatch(/^admin-derivatives-\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
+
+    await expect(page.locator('[data-testid="algo-ts-record-start"]').first()).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('[data-testid="algo-ts-record-elapsed"]')).toHaveCount(0);
+  });
+
+  test('Stop while paused still finalizes and downloads (Stop remains available while paused)', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    await page.locator('[data-testid="algo-ts-record-start"]').first().click();
+    await expect(page.locator('[data-testid="algo-ts-record-pause"]').first()).toBeVisible({ timeout: 10_000 });
+    await page.locator('[data-testid="algo-ts-record-pause"]').first().click();
+    await expect(page.locator('[data-testid="algo-ts-record-resume"]').first()).toBeVisible();
+
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 10_000 }),
+      page.locator('[data-testid="algo-ts-record-stop"]').first().click(),
+    ]);
+    expect(download.suggestedFilename()).toMatch(/\.webm$/);
+    await expect(page.locator('[data-testid="algo-ts-record-start"]').first()).toBeVisible({ timeout: 10_000 });
+  });
+});
+
+test.describe('PageRecorder — module-level singleton survives a client-side route nav', () => {
+  test('an in-progress recording (and its captured page-slug) survives navigating via the in-app navbar, not a full reload', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    await page.locator('[data-testid="algo-ts-record-start"]').first().click();
+    await expect(page.locator('[data-testid="algo-ts-record-pause"]').first()).toBeVisible({ timeout: 10_000 });
+
+    // Client-side nav via the in-app navbar button (`onclick={() =>
+    // goto(link.href)}` — SvelteKit's client-side router, NOT a full
+    // page.goto()/reload, which would reset the module just like any
+    // other reload and prove nothing about the singleton).
+    await page.locator('.algo-nav-btn', { hasText: 'Dashboard' }).first().click();
+    await page.waitForURL('**/dashboard', { timeout: 15_000 });
+
+    // AlgoTimestamp (and the PageRecorder child it mounts) remounted on
+    // the new page, but the module-level singleton controller is the
+    // SAME object — the in-progress recording must still show as
+    // Pause+Stop with its elapsed clock intact, not revert to idle.
+    await expect(page.locator('[data-testid="algo-ts-record-pause"]').first()).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('[data-testid="algo-ts-record-stop"]').first()).toBeVisible();
+    await expect(page.locator('[data-testid="algo-ts-record-elapsed"]').first()).toContainText(/\d:\d{2}/);
+
+    // The filename slug was captured from `/pulse` at Record-click time
+    // — it must stay "pulse-..." even though Stop is pressed from
+    // /dashboard.
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 10_000 }),
+      page.locator('[data-testid="algo-ts-record-stop"]').first().click(),
+    ]);
+    expect(download.suggestedFilename()).toMatch(/^pulse-\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
+  });
+});
+
+test.describe('PageRecorder — display-share cancel', () => {
+  test('cancelling the screen-share prompt shows an error toast and reverts to the plain Record button', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page, { denyDisplay: true });
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    await page.locator('[data-testid="algo-ts-record-start"]').first().click();
+
+    // Toast system renders error toasts as `.rbq-toast` (sticky by
+    // default — see `toastStore.svelte.js`'s DEFAULT_TIMEOUT, error: 0).
+    await expect(page.locator('.rbq-toast').first()).toBeVisible({ timeout: 10_000 });
+
+    await expect(page.locator('[data-testid="algo-ts-record-start"]').first()).toBeVisible({ timeout: 10_000 });
+  });
+});

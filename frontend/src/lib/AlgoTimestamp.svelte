@@ -5,6 +5,7 @@
   import { lastRefreshAt, formatDualTz } from '$lib/stores';
   import { isNseOpen, isMcxOpen, onMarketStatusChange } from '$lib/marketHours';
   import InfoHint from '$lib/InfoHint.svelte';
+  import PageRecorder from '$lib/PageRecorder.svelte';
 
   let _lastRefresh = $state(browser ? get(lastRefreshAt) : 0);
   let _showRefresh = $state(false);
@@ -187,6 +188,18 @@
         {/if}
       </span>
     </button>
+
+    <!-- Page-recording control (2026-12-01) — mounted as a SIBLING after
+         the clock button, same reasoning the market-status badge's own
+         comment above gives for living in THIS component: it's the one
+         shared header every algo page already renders, so adding it
+         here gets every page the control for free with zero per-page
+         wiring. Lives in its own child component (not inlined here)
+         because the actual recording state machine needs its own
+         module-level singleton so an in-progress recording survives a
+         client-side route nav that would otherwise remount this whole
+         component tree — see PageRecorder.svelte's own header comment. -->
+    <PageRecorder />
   </div>
 </div>
 
