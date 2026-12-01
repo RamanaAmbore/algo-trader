@@ -1163,6 +1163,16 @@
   let _navDeltaPct  = $state(/** @type {number|null} */ (null));
   /** @type {string|null} */
   let _navFetchError = $state(null);
+  // Degraded-but-served signal from the backend (`compute_firm_nav()`'s
+  // own `errors`/`understated` legs — see nav.py). 2026-12-01 fix: this
+  // used to be silently dropped — the chip rendered the SAME number
+  // whether `stale` was true or false, with zero visual difference, in
+  // violation of CLAUDE.md's "Staleness indicator freeze rule" ("any
+  // degraded/failed fetch must freeze to LKG ... with explicit staleness
+  // marking, never silent"). The NUMBER itself still renders (this is
+  // not an error — the backend already decided it's safe to serve,
+  // possibly frozen to last-known-good) — only the visual marker is new.
+  let _navStale = $state(false);
   const _canViewNav = $derived(hasCap('view_nav', $userCaps, $userRole));
   async function _fetchNav() {
     if (!_canViewNav) return;
@@ -1178,6 +1188,7 @@
       // NavTab renders this via fmtPctFraction (expects a FRACTION, e.g.
       // 0.012 for +1.2% — NOT ×100 like NavCard's own firmDayPct).
       _navDeltaPct = (Number.isFinite(dayPnl) && nav > 0) ? dayPnl / nav : null;
+      _navStale    = r?.stale === true;
     } catch (err) {
       // Surface the error so the operator can act (check broker
       // connections, etc). Leave _navLatest at last-good so the chip
@@ -1667,6 +1678,7 @@
         chipLatest={_canViewNav ? _navLatest : null}
         chipDelta={_navDelta}
         chipDeltaPct={_navDeltaPct}
+        chipStale={_navStale}
       />
     </div>
 

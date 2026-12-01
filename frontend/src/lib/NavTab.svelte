@@ -41,12 +41,21 @@
    * @property {number|null} [chipDeltaPct]
    *   Day Δ in pct (fraction, e.g. 0.012 for +1.2%) — rendered as the
    *   second line of the chip when present.
+   * @property {boolean} [chipStale]
+   *   True when the backend's `compute_firm_nav()` reported `stale`
+   *   (a degraded/frozen leg — see `GET /api/auth/firm-nav`'s own
+   *   `stale` field, backend/api/algo/nav.py). The number itself is
+   *   still safe to show (the backend already decided that); this only
+   *   adds a visual marker so a degraded figure is never silently
+   *   indistinguishable from a healthy one (CLAUDE.md "Staleness
+   *   indicator freeze rule" — 2026-12-01 fix).
    */
   /** @type {Props} */
   let {
     chipLatest   = null,
     chipDelta    = null,
     chipDeltaPct = null,
+    chipStale    = false,
   } = $props();
 
   /** @typedef {{ as_of_date: string, nav: number }} NavPoint */
@@ -184,13 +193,23 @@
     <div class="nav-chip-overlay"
          class:nav-chip-pos={(chipDelta ?? 0) > 0}
          class:nav-chip-neg={(chipDelta ?? 0) < 0}
-         title={`NAV ${_fmtChipInr(chipLatest.nav)} as of ${chipLatest.as_of_date}`}>
+         title={chipStale
+           ? `NAV ${_fmtChipInr(chipLatest.nav)} as of ${chipLatest.as_of_date} — degraded (last-known-good)`
+           : `NAV ${_fmtChipInr(chipLatest.nav)} as of ${chipLatest.as_of_date}`}>
       <span class="nav-chip-lbl">NAV</span>
       <span class="nav-chip-val">{_fmtChipInr(chipLatest.nav)}</span>
       {#if chipDeltaPct != null}
         <span class="nav-chip-delta">
           {fmtPctFraction(chipDeltaPct, 2, true)}
         </span>
+      {/if}
+      {#if chipStale}
+        <!-- Degraded-but-served marker — see CLAUDE.md "Staleness
+             indicator freeze rule". Short, matches the project's
+             ~25-35 char UI-banner convention via a tooltip, not an
+             inline sentence. -->
+        <span class="nav-chip-stale" data-testid="nav-chip-stale"
+              title="NAV degraded — showing last-known-good value">STALE</span>
       {/if}
     </div>
   {/if}
@@ -469,4 +488,24 @@
   }
   .nav-chip-overlay.nav-chip-neg .nav-chip-val,
   .nav-chip-overlay.nav-chip-neg .nav-chip-delta { color: var(--c-short); }
+
+  /* Degraded-but-served marker (2026-12-01) — amber, matching the
+     project's algo-action palette and the EOD badge's own visual
+     weight (same padding/radius/border recipe as .nav-tab-eod-badge
+     above), so an operator reads this as "pay attention" without a
+     new color vocabulary. */
+  .nav-chip-stale {
+    display: inline-block;
+    margin-left: 0.1rem;
+    padding: 0.05rem 0.35rem;
+    border-radius: 3px;
+    font-size: 0.6rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: var(--c-action);
+    background: rgba(251, 191, 36, 0.14);
+    border: 1px solid rgba(251, 191, 36, 0.40);
+    cursor: default;
+    pointer-events: auto;
+  }
 </style>

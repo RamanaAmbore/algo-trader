@@ -226,48 +226,71 @@
         <div class="nav-big tabular-nums {flash.classOf('firmNav')}">
           <span class="nav-currency">₹</span>{aggCompact(firmNav)}
         </div>
-        <div class="nav-sub {pnlClass(firmDayPnl)} tabular-nums {flash.classOf('firmDayPnl')}">
-          {#if firmDayPnl == null}
-            — today
-          {:else}
-            {signLabel(firmDayPnl)}₹{aggCompact(Math.abs(firmDayPnl))} today
-            ({signLabel(firmDayPct)}{pctFmt(Math.abs(firmDayPct ?? 0))}%)
+        <!-- 2026-12-01 (operator: "these two lines can be in one row
+             if space is available on desktop or mobile") — the
+             today-P&L sub-line and the Realized/Unrealized (or
+             Portfolio Gain fallback) line share one row whenever this
+             panel's own rendered width has room for both; a plain
+             `flex-wrap` row does this based on actual available width
+             (not a viewport breakpoint — this same card renders at a
+             narrower single-panel cap on /performance, `max-width:
+             28rem`, see `:not(.nav-two-panels) > .nav-panel` above,
+             and would render even narrower inside a /dashboard sidebar
+             slot if ever embedded there), falling back to a wrapped
+             second line whenever the combined text is too wide for
+             the available space — on any viewport, including mobile.
+             (A self-querying CSS container query was tried first and
+             reverted — an element cannot read its OWN size via
+             `@container`; only a DESCENDANT of the sized container
+             can, so the rule silently never matched and every line
+             stayed stacked. Plain flex-wrap needs no such ancestor.)
+             Partner-count meta moved below the row (was previously
+             between sub and cum) so the two lines this fix targets are
+             adjacent flex children. -->
+        <div class="nav-subcum-row">
+          <div class="nav-sub {pnlClass(firmDayPnl)} tabular-nums {flash.classOf('firmDayPnl')}">
+            {#if firmDayPnl == null}
+              — today
+            {:else}
+              {signLabel(firmDayPnl)}₹{aggCompact(Math.abs(firmDayPnl))} today
+              ({signLabel(firmDayPct)}{pctFmt(Math.abs(firmDayPct ?? 0))}%)
+            {/if}
+          </div>
+          {#if _hasRealizedSplit}
+            <!-- 2026-11-29 — "Cumulative" split into Realized (Historical
+                 Performance's own firm-wide grand total, since inception)
+                 and Unrealized (today's live mark-to-market on everything
+                 still open). Both firm-wide, never scoped by the page's
+                 account-filter picker — see PerformancePage.svelte's own
+                 comment on `_realizedSinceInception`/`_unrealizedTotal`
+                 for why.
+                 2026-11-30 (operator: "you can show realized and
+                 unrealized in the same row... realized first and then
+                 unrealized next") — one row, Realized then Unrealized,
+                 each keeping its OWN sign-based color (a profitable
+                 realized total sitting next to a losing unrealized one,
+                 or vice versa, must still read as two distinct figures,
+                 not one blended color). -->
+            <div class="nav-cum tabular-nums">
+              <span class={pnlClass(realizedSinceInception)}
+              >Realized: {signLabel(realizedSinceInception)}₹{aggCompact(Math.abs(realizedSinceInception))}</span>
+              <span class="nav-cum-sep">&nbsp;&middot;&nbsp;</span>
+              <span class={pnlClass(unrealizedTotal)}
+              >Unrealized: {signLabel(unrealizedTotal)}₹{aggCompact(Math.abs(unrealizedTotal))}</span>
+            </div>
+          {:else if firmCumPnl !== 0}
+            <!-- Fallback while the Realized/Unrealized split hasn't loaded
+                 yet (or failed) — the combined figure, relabelled from
+                 "Cumulative" to "Portfolio Gain" since it already
+                 genuinely combines positions + holdings (per auth.py's
+                 own firm_cum_pnl computation), not holdings alone. -->
+            <div class="nav-cum {pnlClass(firmCumPnl)} tabular-nums">
+              Portfolio Gain: {signLabel(firmCumPnl)}₹{aggCompact(Math.abs(firmCumPnl))}
+            </div>
           {/if}
         </div>
         {#if partnerCount > 0}
           <div class="nav-meta">{partnerCount} partner{partnerCount === 1 ? '' : 's'}</div>
-        {/if}
-        {#if _hasRealizedSplit}
-          <!-- 2026-11-29 — "Cumulative" split into Realized (Historical
-               Performance's own firm-wide grand total, since inception)
-               and Unrealized (today's live mark-to-market on everything
-               still open). Both firm-wide, never scoped by the page's
-               account-filter picker — see PerformancePage.svelte's own
-               comment on `_realizedSinceInception`/`_unrealizedTotal`
-               for why.
-               2026-11-30 (operator: "you can show realized and
-               unrealized in the same row... realized first and then
-               unrealized next") — one row, Realized then Unrealized,
-               each keeping its OWN sign-based color (a profitable
-               realized total sitting next to a losing unrealized one,
-               or vice versa, must still read as two distinct figures,
-               not one blended color). -->
-          <div class="nav-cum tabular-nums">
-            <span class={pnlClass(realizedSinceInception)}
-            >Realized: {signLabel(realizedSinceInception)}₹{aggCompact(Math.abs(realizedSinceInception))}</span>
-            <span class="nav-cum-sep">&nbsp;&middot;&nbsp;</span>
-            <span class={pnlClass(unrealizedTotal)}
-            >Unrealized: {signLabel(unrealizedTotal)}₹{aggCompact(Math.abs(unrealizedTotal))}</span>
-          </div>
-        {:else if firmCumPnl !== 0}
-          <!-- Fallback while the Realized/Unrealized split hasn't loaded
-               yet (or failed) — the combined figure, relabelled from
-               "Cumulative" to "Portfolio Gain" since it already
-               genuinely combines positions + holdings (per auth.py's
-               own firm_cum_pnl computation), not holdings alone. -->
-          <div class="nav-cum {pnlClass(firmCumPnl)} tabular-nums">
-            Portfolio Gain: {signLabel(firmCumPnl)}₹{aggCompact(Math.abs(firmCumPnl))}
-          </div>
         {/if}
       </div>
     {/if}
@@ -399,6 +422,32 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* ── Sub + Cumulative row — responsive combine (2026-12-01) ──────
+     Operator (FIRM NAV panel only): "these two lines can be in one
+     row if space is available on desktop or mobile." Plain
+     `flex-wrap` — NOT a CSS container query: an element cannot read
+     its OWN size via `@container` (only a DESCENDANT of the sized
+     container can), so a self-querying attempt here silently never
+     matches and the row never combines. `flex-wrap` needs no such
+     ancestor — it wraps the second child to its own line purely from
+     actual available inline space, which is exactly "one row if it
+     fits, else stack", on any viewport including mobile (where the
+     panel is often still wide enough once the card goes
+     single-column). `width: 100%` makes that available space the
+     panel's own already-definite width (`max-width: 28rem` in single-
+     panel mode, see `:not(.nav-two-panels) > .nav-panel` above) rather
+     than a shrink-to-fit size derived from `.nav-panel-firm`'s
+     `align-items: center`. */
+  .nav-subcum-row {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: baseline;
+    column-gap: 0.7rem;
+    row-gap: 0.05rem;
+  }
+
   /* ── Meta row (contribution · share%) ──────────────────────────── */
   .nav-meta {
     font-size: var(--fs-sm);
@@ -413,6 +462,14 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     margin-top: 0.05rem;
+  }
+  /* Inside the combined row, the per-line top margin above would add
+     uneven baseline offset between the two flex children when they
+     sit side by side — zeroed there; the column (stacked) fallback
+     doesn't need it either since `.nav-subcum-row`'s own `gap` already
+     spaces the two lines. */
+  .nav-subcum-row .nav-cum {
+    margin-top: 0;
   }
   /* Neutral divider between the Realized/Unrealized spans sharing one
      row — never the gain/loss color of either side. */

@@ -19,8 +19,14 @@
  *   - Retry clears error and re-invokes fetch.
  *
  * Dashboard _fetchNav axes:
- *   - 500 from /api/nav/latest → dash-nav-error strip above chart.
+ *   - 500 from /api/auth/firm-nav → dash-nav-error strip above chart
+ *     (2026-12-01: corrected from the stale `/api/nav/latest` mock —
+ *     `_fetchNav()` has called `fetchFirmNavPublic()` since the 2026-09
+ *     NAV SSOT fix and never hit `/api/nav/latest`; the old mock target
+ *     meant this test passed without ever exercising the real code path).
  *   - Retry re-invokes and clears error on success.
+ *   - stale:true from /api/auth/firm-nav → STALE badge on the chip,
+ *     NAV figure still renders (degraded, not hidden).
  *
  * Five quality dimensions per memory rule:
  *   SSOT     — single mock per endpoint, no inline hand-rolled data.
@@ -307,10 +313,16 @@ test.describe('Dashboard _fetchNav error strip', () => {
     }
   }
 
-  test('500 from /api/nav/latest shows dash-nav-error strip above NavTab', async ({ page }) => {
+  test('500 from /api/auth/firm-nav shows dash-nav-error strip above NavTab', async ({ page }) => {
+    // 2026-12-01 fix: `_fetchNav()` calls `fetchFirmNavPublic()` →
+    // `GET /api/auth/firm-nav`, never `/api/nav/latest` — this test
+    // previously mocked the wrong endpoint and so never actually
+    // exercised the function under test (it passed only because the
+    // REAL `/api/auth/firm-nav` call to dev.ramboq.com happened to
+    // succeed regardless of the stale mock).
     await withToken(page);
 
-    await page.route('**/api/nav/latest**', route =>
+    await page.route('**/api/auth/firm-nav**', route =>
       route.fulfill({ status: 500, contentType: 'application/json',
         body: JSON.stringify({ detail: 'NAV recompute failed' }) })
     );
@@ -323,14 +335,96 @@ test.describe('Dashboard _fetchNav error strip', () => {
     await expect(retryBtn).toBeVisible();
 
     // Retry — swap to success.
-    await page.unroute('**/api/nav/latest**');
-    await page.route('**/api/nav/latest**', route =>
+    await page.unroute('**/api/auth/firm-nav**');
+    await page.route('**/api/auth/firm-nav**', route =>
       route.fulfill({ status: 200, contentType: 'application/json',
-        body: JSON.stringify({ latest: { nav: 1000000, as_of_date: '2026-07-02' },
-          day_delta: 5000, day_delta_pct: 0.005 }) })
+        body: JSON.stringify({
+          firm_nav: 1000000, firm_day_pnl: 5000, firm_cum_pnl: 20000,
+          as_of: new Date().toISOString(), stale: false,
+        }) })
     );
     await retryBtn.click();
     // Error strip must disappear on success.
     await expect(errEl).not.toBeVisible({ timeout: 8_000 });
+  });
+});
+
+// ── Dashboard NAV chip — degraded/stale marker (2026-12-01 fix) ──────────────
+//
+// Regression guard for "dashboard nav chart is not consistent with
+// performance nav": the dashboard NAV chip (`_fetchNav()` → NavTab's
+// overlay) used to render the SAME number whether `GET /api/auth/firm-nav`
+// reported `stale: true` or `false` — a degraded/frozen-to-last-known-good
+// figure was visually indistinguishable from a fresh one, in violation of
+// CLAUDE.md's "Staleness indicator freeze rule". The NAV VALUE itself was
+// confirmed (via live dev + prod probes) to already agree exactly with
+// `GET /api/nav/by-account`'s TOTAL row — this fix only adds the missing
+// visual marker; it does not change which number is displayed.
+test.describe('Dashboard NAV chip — stale marker', () => {
+  let token = '';
+
+  test.beforeAll(async ({ browser }) => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(30_000);
+    await page.goto(BASE + '/signin', { waitUntil: 'domcontentloaded' });
+    const info = await loginAsAdmin(page).catch(() => null);
+    token = info?.token ?? '';
+    await page.close();
+  });
+
+  async function withToken(page) {
+    if (token) {
+      await page.addInitScript((t) => {
+        sessionStorage.setItem('ramboq_token', t);
+      }, token);
+    }
+  }
+
+  test('stale:true from /api/auth/firm-nav shows the STALE badge on the NAV chip', async ({ page }) => {
+    await withToken(page);
+
+    await page.route('**/api/auth/firm-nav**', route =>
+      route.fulfill({ status: 200, contentType: 'application/json',
+        body: JSON.stringify({
+          firm_nav: 24454428.92, firm_day_pnl: 63673.95, firm_cum_pnl: 4331207.4,
+          as_of: new Date().toISOString(), stale: true,
+        }) })
+    );
+
+    await page.goto(BASE + '/dashboard', { waitUntil: 'domcontentloaded' });
+    const navTabBtn = page.locator('button, [role="tab"]').filter({ hasText: /^NAV$/i }).first();
+    if (await navTabBtn.isVisible({ timeout: 5_000 }).catch(() => false)) {
+      await navTabBtn.click();
+    }
+
+    const staleBadge = page.locator('[data-testid="nav-chip-stale"]');
+    await expect(staleBadge).toBeVisible({ timeout: 15_000 });
+    await expect(staleBadge).toContainText(/stale/i);
+
+    // The chip's NAV figure must still render (degraded does not mean
+    // hidden) — `_fmtChipInr` renders a bare compact figure like "2.45Cr"
+    // with no currency symbol, so assert on its shape, not a literal '₹'.
+    await expect(page.locator('.nav-chip-val')).toContainText(/[\d.]+(cr|l|k)/i);
+  });
+
+  test('stale:false from /api/auth/firm-nav shows NO stale badge', async ({ page }) => {
+    await withToken(page);
+
+    await page.route('**/api/auth/firm-nav**', route =>
+      route.fulfill({ status: 200, contentType: 'application/json',
+        body: JSON.stringify({
+          firm_nav: 24454428.92, firm_day_pnl: 63673.95, firm_cum_pnl: 4331207.4,
+          as_of: new Date().toISOString(), stale: false,
+        }) })
+    );
+
+    await page.goto(BASE + '/dashboard', { waitUntil: 'domcontentloaded' });
+    const navTabBtn = page.locator('button, [role="tab"]').filter({ hasText: /^NAV$/i }).first();
+    if (await navTabBtn.isVisible({ timeout: 5_000 }).catch(() => false)) {
+      await navTabBtn.click();
+    }
+
+    await expect(page.locator('.nav-chip-val')).toContainText(/[\d.]+(cr|l|k)/i, { timeout: 15_000 });
+    await expect(page.locator('[data-testid="nav-chip-stale"]')).not.toBeVisible();
   });
 });
