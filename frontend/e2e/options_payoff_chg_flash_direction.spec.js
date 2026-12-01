@@ -70,9 +70,11 @@ test.describe('Source guard — CHG% chip flash direction comes from the real ti
     expect(src, '_tcFlashClass import must be removed (no remaining consumer in this file)').not.toContain(
       "import { _tcFlashClass } from '$lib/data/pulseColumns.js'"
     );
-    // The CHG% span must read _spotFlash.classOf('chg') directly — the
+    // The Chg % span must read _spotFlash.classOf('chg') directly — the
     // same background-flash primitive its own Spot value (LTP row) uses.
-    expect(src).toMatch(/CHG%[\s\S]{0,400}_spotFlash\.classOf\('chg'\)/);
+    // (2026-12-01: label renamed from ALL-CAPS "CHG%" to Title Case "Chg %"
+    // to match the app-wide convention — see other "Chg %" headers.)
+    expect(src).toMatch(/Chg %[\s\S]{0,400}_spotFlash\.classOf\('chg'\)/);
   });
 });
 
@@ -168,7 +170,7 @@ test.describe('Derivatives — Payoff CHG% chip flashes the real tick direction,
     await expect(legsGrid).toBeVisible({ timeout: 15_000 });
     await expect.poll(() => state.calls, { timeout: 15_000 }).toBeGreaterThan(0);
 
-    const chgRow  = page.locator('.payoff-stats .ps-row', { hasText: 'CHG%' });
+    const chgRow  = page.locator('.payoff-stats .ps-row', { hasText: 'Chg %' });
     const chgChip = chgRow.locator('.ps-v').first();
     await expect(chgChip).toBeVisible({ timeout: 5_000 });
     // Mount's initial SPOT can come from a persisted/real quote cache

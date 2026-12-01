@@ -1,8 +1,8 @@
 /**
  * optionsPayoffStatInfoHint.test.js
  *
- * OptionsPayoff.svelte's top-left stat overlay (LTP/CHG%/CLOSE/
- * DAY P&L/P&L/ADJ/Exp P&L/DTE/σ) used bare `title=` attributes on
+ * OptionsPayoff.svelte's top-left stat overlay (LTP/Chg %/Close/
+ * Day P&L/P&L/Adj/Exp P&L/DTE/σ) used bare `title=` attributes on
  * each `.ps-row` even though the file already imports InfoHint
  * elsewhere. Fix adds an `<InfoHint popup>` chip inside each row's
  * `.ps-k` label span, carrying the same wording, and removes the old
@@ -43,10 +43,14 @@ describe('OptionsPayoff.svelte — stat overlay rows wire InfoHint instead of ti
     }
   });
 
-  it('LTP, CHG%, CLOSE, DAY P&L, Mark P&L, MARK ADJ, Exp P&L, DTE, and IV rows each have an InfoHint popup (hideButton mode)', () => {
-    // "P&L" → "Mark P&L" and "ADJ" → "MARK ADJ" (2026-11-26 rename, operator
+  it('LTP, Chg %, Close, Day P&L, Mark P&L, Mark Adj, Exp P&L, DTE, and IV rows each have an InfoHint popup (hideButton mode)', () => {
+    // "P&L" → "Mark P&L" and "Adj" → "Mark Adj" (2026-11-26 rename, operator
     // request) — the amber today-value row and its realised-offset row.
-    const labels = ['LTP', 'CHG%', 'CLOSE', 'DAY P&amp;L', 'Mark P&amp;L', 'MARK ADJ', 'Exp P&amp;L', 'DTE'];
+    // Casing normalised to Title Case 2026-12-01 (audit fix) — CHG%/CLOSE/
+    // DAY P&L/MARK ADJ/LEGS used to be ALL CAPS while Mark P&L and Exp P&L
+    // were already Title Case in the same overlay; everything but the true
+    // acronyms (LTP, DTE, IV) now matches the app-wide Title Case convention.
+    const labels = ['LTP', 'Chg %', 'Close', 'Day P&amp;L', 'Mark P&amp;L', 'Mark Adj', 'Exp P&amp;L', 'DTE'];
     for (const label of labels) {
       // In hideButton mode, the .ps-k span has additional attributes (bind:this, role, tabindex, aria-expanded, onclick, onkeydown)
       // spread across multiple lines. Look for class="ps-k" followed by the closing > and label text, then InfoHint hideButton.

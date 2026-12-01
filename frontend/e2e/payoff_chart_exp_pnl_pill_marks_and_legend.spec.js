@@ -10,7 +10,10 @@
  *     figure) — so it can never disagree with the Exp P&L stat row or
  *     the expiry dart.
  *  b. Top-left overlay label renames: "P&L" → "Mark P&L",
- *     "ADJ" → "MARK ADJ". "DAY P&L" and "Exp P&L" are untouched.
+ *     "ADJ" → "Mark Adj". "Day P&L" and "Exp P&L" are untouched.
+ *     (2026-12-01 casing audit: "MARK ADJ" was later normalised to
+ *     "Mark Adj" and "DAY P&L"/"CHG%"/"CLOSE"/"LEGS" to Title Case,
+ *     to match the Mark P&L/Exp P&L siblings already in this overlay.)
  *  c. Legend gains dart-style (filled-circle + halo) markers for all
  *     three at-current-spot quantities: "Theoretical P&L" (amber,
  *     renamed from the old bare "P&L" line-swatch label), "Market P&L"
@@ -889,7 +892,7 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     expect(expPillFgIdx).toBeGreaterThan(lastCircleFgIdx);
   });
 
-  test('top-left overlay renames: "Mark P&L" and "MARK ADJ" render; "DAY P&L"/"Exp P&L" are untouched', async ({ page }) => {
+  test('top-left overlay renames: "Mark P&L" and "Mark Adj" render; "Day P&L"/"Exp P&L" are present', async ({ page }) => {
     const overlay = await gotoNiftyStrategy(page, { expPnl: 500, todayPnl: 1500 });
 
     await expect(overlay.locator('.ps-k', { hasText: 'Mark P&L' })).toBeVisible({ timeout: 10_000 });

@@ -1099,9 +1099,9 @@
             <span class="ps-k" bind:this={_psHintAnchor.chg} role="button" tabindex="0"
                   aria-expanded={_psHintOpen.chg}
                   onclick={() => { _psHintOpen.chg = !_psHintOpen.chg; }}
-                  onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.chg = !_psHintOpen.chg)}>CHG%
+                  onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.chg = !_psHintOpen.chg)}>Chg %
               <InfoHint popup hideButton id="ps-hint-chg" anchor={_psHintAnchor.chg} bind:open={_psHintOpen.chg}
-                panel title="CHG%" text="Spot % change from previous session close" />
+                panel title="Chg %" text="Spot % change from previous session close" />
             </span>
             <span class={'ps-v ' + ltpDayClass(spotPct) + ' ' + _spotFlash.classOf('chg')}>
               {spotPct >= 0 ? '+' : ''}{spotPct.toFixed(2)}%
@@ -1118,9 +1118,9 @@
           <span class="ps-k" bind:this={_psHintAnchor.close} role="button" tabindex="0"
                 aria-expanded={_psHintOpen.close}
                 onclick={() => { _psHintOpen.close = !_psHintOpen.close; }}
-                onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.close = !_psHintOpen.close)}>CLOSE
+                onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.close = !_psHintOpen.close)}>Close
             <InfoHint popup hideButton id="ps-hint-close" anchor={_psHintAnchor.close} bind:open={_psHintOpen.close}
-              panel title="CLOSE" text="Previous-session close for the underlying — anchor for today's spot drift" />
+              panel title="Close" text="Previous-session close for the underlying — anchor for today's spot drift" />
           </span>
           <span class="ps-v ps-flat">{fmtSpot(prevClose)}</span>
         </div>
@@ -1135,9 +1135,9 @@
           <span class="ps-k" bind:this={_psHintAnchor.dayPnl} role="button" tabindex="0"
                 aria-expanded={_psHintOpen.dayPnl}
                 onclick={() => { _psHintOpen.dayPnl = !_psHintOpen.dayPnl; }}
-                onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.dayPnl = !_psHintOpen.dayPnl)}>DAY P&amp;L
+                onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.dayPnl = !_psHintOpen.dayPnl)}>Day P&amp;L
             <InfoHint popup hideButton id="ps-hint-day-pnl" anchor={_psHintAnchor.dayPnl} bind:open={_psHintOpen.dayPnl}
-              panel title="DAY P&amp;L" text="Today's mark-to-market change on enabled basket positions (baseline-diff Day P&amp;L, live-tick-adjusted). Compare to the PositionStrip's P∆ chip — they match exactly when the basket covers every open position." />
+              panel title="Day P&amp;L" text="Today's mark-to-market change on enabled basket positions (baseline-diff Day P&amp;L, live-tick-adjusted). Compare to the PositionStrip's P∆ chip — they match exactly when the basket covers every open position." />
           </span>
           <span class={'ps-v ' + (dayPnl >= 0 ? 'ps-pos' : 'ps-neg')}>
             {fmtMoney(dayPnl)}
@@ -1145,7 +1145,7 @@
         </div>
       {/if}
       <!-- P2-B fix (2026-11-29 audit; corrected same day after an
-           operator-caught regression): Mark P&L / MARK ADJ / Exp P&L
+           operator-caught regression): Mark P&L / Mark Adj / Exp P&L
            now suppress when `spot` falls outside the curve's own DATA
            range (`_spotInDataRange`, declared with `curveAtSpot` above)
            — NOT `sMin`/`sMax` (the dart/pill's VISIBLE zoom/pan window;
@@ -1171,8 +1171,8 @@
                 onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.pnl = !_psHintOpen.pnl)}>Mark P&amp;L
             <InfoHint popup hideButton id="ps-hint-pnl" anchor={_psHintAnchor.pnl} bind:open={_psHintOpen.pnl}
               panel title="Mark P&amp;L" text={realizedPnl !== 0
-              ? `Position lifetime P&amp;L at the current spot (open + closed legs combined). Adjusted to match the dashboard's per-underlying ₹ exactly. MARK ADJ row shows the offset folded in.`
-              : "Position lifetime P&amp;L at the current spot — Black-Scholes value of all open legs minus entry cost. NOT today's intraday move — use the DAY P&amp;L row above for that."} />
+              ? `Position lifetime P&amp;L at the current spot (open + closed legs combined). Adjusted to match the dashboard's per-underlying ₹ exactly. Mark Adj row shows the offset folded in.`
+              : "Position lifetime P&amp;L at the current spot — Black-Scholes value of all open legs minus entry cost. NOT today's intraday move — use the Day P&amp;L row above for that."} />
           </span>
           <span class={'ps-v ' + ((curveAtSpot?.today_value ?? 0) >= 0 ? 'ps-pos' : 'ps-neg')}>
             {fmtMoney(curveAtSpot?.today_value)}
@@ -1190,9 +1190,9 @@
             <span class="ps-k" bind:this={_psHintAnchor.adj} role="button" tabindex="0"
                   aria-expanded={_psHintOpen.adj}
                   onclick={() => { _psHintOpen.adj = !_psHintOpen.adj; }}
-                  onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.adj = !_psHintOpen.adj)}>MARK ADJ
+                  onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.adj = !_psHintOpen.adj)}>Mark Adj
               <InfoHint popup hideButton id="ps-hint-adj" anchor={_psHintAnchor.adj} bind:open={_psHintOpen.adj}
-                panel title="MARK ADJ" text="Adjustment folded into TODAY so chart matches dashboard exactly. Includes realised P&amp;L from today's closed positions + theoretical-vs-LTP gap on open legs." />
+                panel title="Mark Adj" text="Adjustment folded into TODAY so chart matches dashboard exactly. Includes realised P&amp;L from today's closed positions + theoretical-vs-LTP gap on open legs." />
             </span>
             <span class={'ps-v ' + (realizedPnl >= 0 ? 'ps-pos' : 'ps-neg')}>
               {fmtMoney(realizedPnl)}
@@ -1253,7 +1253,7 @@
       {/if}
       {#if legCount != null}
         <div class="ps-row" title="Number of legs in the strategy basket">
-          <span class="ps-k">LEGS</span>
+          <span class="ps-k">Legs</span>
           <span class="ps-v">{legCount}</span>
         </div>
       {/if}
@@ -2273,7 +2273,7 @@
              }
            }}>
         <div class="chart-tooltip-row">
-          <span class="chart-tooltip-label">SPOT</span>
+          <span class="chart-tooltip-label">Spot</span>
           <span class="chart-tooltip-value payoff-tt-spot">{fmtSpot(hover?.spot)}</span>
         </div>
         {#if hover?.today != null}

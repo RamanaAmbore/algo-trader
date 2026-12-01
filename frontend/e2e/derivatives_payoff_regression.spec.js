@@ -660,39 +660,44 @@ test.describe('DAY P&L label: stat overlay rename', () => {
       'utf8',
     );
 
-  test('OptionsPayoff renders "DAY P&L" not bare "DAY" in the stat overlay', () => {
+  test('OptionsPayoff renders "Day P&L" not bare "DAY" in the stat overlay', () => {
     const src = readPayoffSrc();
 
-    // The renamed label must be present.
-    expect(src, 'Missing "DAY P&L" label in OptionsPayoff stat overlay').toContain(
-      '<span class="ps-k">DAY P&amp;L</span>',
+    // The renamed label must be present. The .ps-k span carries several
+    // bind/aria/on* attributes before the closing `>`, so match on the
+    // label text immediately following it rather than a bare `<span
+    // class="ps-k">...</span>` (2026-12-01: casing audit — renamed from
+    // the overlay's old ALL-CAPS "DAY P&L" to Title Case "Day P&L" to
+    // match the Exp P&L/Mark P&L siblings in the same overlay).
+    expect(src, 'Missing "Day P&L" label in OptionsPayoff stat overlay').toContain(
+      '>Day P&amp;L',
     );
 
     // The old bare "DAY" span must not survive (grep for exact ps-k markup).
-    expect(src, 'Found legacy bare "DAY" ps-k span — should be "DAY P&L"').not.toContain(
+    expect(src, 'Found legacy bare "DAY" ps-k span — should be "Day P&L"').not.toContain(
       '<span class="ps-k">DAY</span>',
     );
   });
 
-  test('TDAY tooltip references "DAY P&L" row, not legacy "DAY"', () => {
+  test('TDAY tooltip references "Day P&L" row, not legacy "DAY"', () => {
     const src = readPayoffSrc();
 
-    // The TDAY row tooltip redirects the operator to "DAY P&L row".
+    // The TDAY row tooltip redirects the operator to "Day P&L row".
     expect(
       src,
-      'TDAY tooltip must say "DAY P&L row" after rename',
-    ).toContain('use the DAY P&L row above for that');
+      'TDAY tooltip must say "Day P&L row" after rename',
+    ).toContain('use the Day P&amp;L row above for that');
 
     // The old "DAY row" phrasing must not remain in the TDAY tooltip.
     expect(
       src,
-      'Found legacy "DAY row" in TDAY tooltip — must be "DAY P&L row"',
+      'Found legacy "DAY row" in TDAY tooltip — must be "Day P&L row"',
     ).not.toContain('use the DAY row above for that');
 
     // The old delta label must not remain anywhere in the TDAY tooltip.
     expect(
       src,
-      'Found legacy "DAY Δ row" in TDAY tooltip — must be "DAY P&L row"',
+      'Found legacy "DAY Δ row" in TDAY tooltip — must be "Day P&L row"',
     ).not.toContain('use the DAY Δ row above for that');
   });
 });
