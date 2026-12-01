@@ -59,168 +59,89 @@ test.describe('EXP P&L edge cases — closed legs, partial closes, realised comp
 
   // ─────────────────────────────────────────────────────────────────
   // Group 1: NavStrip code-level assertions
+  //
+  // 2026-12-01 audit fix — 1.1/1.2/1.3 DELETED (not rewritten). The
+  // `_expiryProfit` function in PositionStrip.svelte they grepped for no
+  // longer exists — the logic moved to the shared SSOT across three
+  // commits (9487d8adf, 1467c0825, c9fc16d56, 67a14c16d):
+  //   - closed-leg guard (1.1) + partial-close realised inclusion (1.2):
+  //     now `expiryPnlWithRealised()` in expiryPnl.js, with full behavioral
+  //     coverage in expiryPnl.test.js's `expiryPnlWithRealised` describe
+  //     block ("fully closed today (qty=0): returns realised directly",
+  //     "open F&O position: adds realised to the intrinsic-value expiry
+  //     P&L", "partial close (Groww-style...)").
+  //   - derivative-exchange-only filter (1.3): the old `_isDerivativeExch`
+  //     exchange-list check (`['NFO','MCX','CDS','BFO']`) was replaced by
+  //     the exchange-INDEPENDENT `isFOSymbol()` predicate (portfolioStore.
+  //     svelte.js's `_posTier2`, 2026-09 Commit 7) — a deliberate
+  //     correctness fix (a Groww row can report `exchange:'NSE'` for an
+  //     NFO contract), not a regression. Pinned directly by
+  //     `portfolioStore.test.js`'s own test: "_posTier2 also uses
+  //     isFOSymbol (Commit 7 — both gates in this file agree)".
+  // Scope note: PositionStrip.svelte is explicitly out of scope for this
+  // pass (another agent owns it) — these three are deletions of DEAD
+  // assertions against that file, not edits to it.
   // ─────────────────────────────────────────────────────────────────
-
-  test('1.1-Stale: PositionStrip._expiryProfit has closed-leg guard before qty check', async () => {
-    const positionStripPath = '/Users/ramanambore/projects/ramboq/frontend/src/lib/PositionStrip.svelte';
-    const content = readFileSync(positionStripPath, 'utf-8');
-
-    // Verify _expiryProfit function exists
-    expect(content).toContain('const _expiryProfit = $derived.by');
-
-    // Verify the exchange check comes before the qty check
-    const expiryStart = content.indexOf('const _expiryProfit = $derived.by');
-    const expiryEnd = content.indexOf('});', expiryStart) + 3;
-    const expiryBlock = content.substring(expiryStart, expiryEnd);
-
-    // Verify _isDerivativeExch check
-    expect(expiryBlock).toContain('_isDerivativeExch(exch)');
-
-    // Verify closed-leg guard for qty=0
-    expect(expiryBlock).toContain('if (!qty)');
-    expect(expiryBlock).toContain("p?.pnl");
-
-    // Verify the line `total += Number(p?.pnl || 0);` is in the closed-leg block
-    const closedLegSection = expiryBlock.substring(expiryBlock.indexOf('if (!qty)'), expiryBlock.indexOf('continue;', expiryBlock.indexOf('if (!qty)')));
-    expect(closedLegSection).toContain('total += Number(p?.pnl || 0)');
-
-    console.log('[TC1.1-pass] _expiryProfit closed-leg guard verified');
-  });
-
-  test('1.2-Stale: PositionStrip._expiryProfit partial-close includes realised', async () => {
-    const positionStripPath = '/Users/ramanambore/projects/ramboq/frontend/src/lib/PositionStrip.svelte';
-    const content = readFileSync(positionStripPath, 'utf-8');
-
-    const expiryStart = content.indexOf('const _expiryProfit = $derived.by');
-    const expiryEnd = content.indexOf('});', expiryStart) + 3;
-    const expiryBlock = content.substring(expiryStart, expiryEnd);
-
-    // For open/partial legs, verify realised is added to v
-    // Pattern: if (v != null) total += v + Number(p?.realised || 0);
-    expect(expiryBlock).toContain('if (v != null)');
-    expect(expiryBlock).toContain('total += v + Number(p?.realised || 0)');
-
-    console.log('[TC1.2-pass] _expiryProfit partial-close realised included');
-  });
-
-  test('1.3-Stale: PositionStrip._expiryProfit only applies to derivative exchanges', async () => {
-    const positionStripPath = '/Users/ramanambore/projects/ramboq/frontend/src/lib/PositionStrip.svelte';
-    const content = readFileSync(positionStripPath, 'utf-8');
-
-    const expiryStart = content.indexOf('const _expiryProfit = $derived.by');
-    const expiryEnd = content.indexOf('});', expiryStart) + 3;
-    const expiryBlock = content.substring(expiryStart, expiryEnd);
-
-    // Verify _isDerivativeExch is used (filters out equity)
-    expect(expiryBlock).toContain('_isDerivativeExch(exch)');
-
-    // Verify the function definition exists and lists the derivative exchanges
-    expect(content).toContain('function _isDerivativeExch');
-    expect(content).toContain("['NFO', 'MCX', 'CDS', 'BFO']");
-
-    console.log('[TC1.3-pass] _expiryProfit correctly filters to derivative exchanges');
-  });
 
   // ─────────────────────────────────────────────────────────────────
   // Group 2: Derivatives page code-level assertions
+  //
+  // 2026-12-01 audit fix — 2.2/2.3/2.4 DELETED. `_legsExpPnlTotal`'s old
+  // 3-way `fnoOpen + fnoClosed + eqTotal` split is gone, replaced by
+  // `_sumEnabledLegsExpPnl(_legExpPnlLive)` (one shared per-leg formula,
+  // summed) — see the rewritten 9.4 check below, which pins the CURRENT
+  // aggregation shape. 2.2's "fnoOpen adds realised" and 2.3's "fnoClosed
+  // uses c.realised" math is the exact same math expiryPnl.test.js already
+  // pins via `expiryPnlWithRealised` (see Group 1's note above) — nothing
+  // left uncovered by deleting these.
   // ─────────────────────────────────────────────────────────────────
 
-  test('2.1-Stale: _legExpPnlDisplay exists and handles closed legs', async () => {
+  test('2.1: _legExpPnlDisplay delegates to the shared expiryPnlWithRealised SSOT (no inline realised/pnl branch duplication)', async () => {
+    // 2026-12-01 audit fix — rewritten, not deleted. The old assertion
+    // pinned _legExpPnlDisplay's own inline open/closed branch logic
+    // (`return v + Number(c.realised || 0)`, `c.realised || c.pnl`,
+    // `Number(c.qty || 0) === 0`). That logic was consolidated into
+    // expiryPnl.js's `expiryPnlWithRealised` (expiryPnl.test.js already
+    // pins the exact math at its new location — see Group 1's note
+    // above). What's left to guard here is pure WIRING: this function
+    // must keep delegating to the ONE shared formula rather than
+    // reintroducing a second, independently-drifting copy of it — no
+    // Vitest file can see this +page.svelte-local wiring.
     const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
     const content = readFileSync(derivPath, 'utf-8');
 
-    // Verify function exists
     expect(content).toContain('function _legExpPnlDisplay(c, spot)');
-
-    // Find the function body
     const funcStart = content.indexOf('function _legExpPnlDisplay');
     const funcEnd = content.indexOf('\n  }', funcStart) + 4;
     const funcBody = content.substring(funcStart, funcEnd);
 
-    // Verify it returns v + c.realised for open legs
-    expect(funcBody).toContain('return v + Number(c.realised || 0)');
+    expect(funcBody).toContain('expiryPnlWithRealised(c, effSpot, legAnalyticsBySymbol)');
+    // Equity legs stay a separate branch (no realised/closed-leg concept
+    // applies) — equityLinearLeg's own basis-consistency math is pinned
+    // by derivativesMath.test.js's `equityLinearLeg` describe block.
+    expect(funcBody).toContain("c.kind === 'eq'");
 
-    // Verify it handles closed legs (qty=0) with c.realised || c.pnl
-    expect(funcBody).toContain("Number(c.qty || 0) === 0");
-    expect(funcBody).toContain('c.realised || c.pnl');
-
-    console.log('[TC2.1-pass] _legExpPnlDisplay exists and handles closed legs');
+    console.log('[TC2.1-pass] _legExpPnlDisplay delegates to expiryPnlWithRealised SSOT');
   });
 
-  test('2.2-Stale: _legsExpPnlTotal fnoOpen adds realised for partial closes', async () => {
+  test('2.5: CandidateLegRow prop + flash.update both read the live per-leg EXP value through _legExpPnlLive', async () => {
+    // 2026-12-01 audit fix — rewritten, not deleted. The old assertion
+    // pinned `expPnl={_legExpPnlDisplay(` directly; a further SSOT
+    // consolidation (2026-09 Commit 5) added `_legExpPnlLive(c)` as the
+    // live-basis wrapper BOTH the EXP cell prop and its flash.update now
+    // go through (reading the store's own per-piece value when present,
+    // falling back to `_legExpPnlDisplay(c, liveSpot)` otherwise) — one
+    // level deeper than the old check expected, not disconnected. This is
+    // UI wiring with no Vitest equivalent (Vitest doesn't render this
+    // .svelte file); pins the CURRENT shape instead of the superseded one.
     const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
     const content = readFileSync(derivPath, 'utf-8');
 
-    // Find _legsExpPnlTotal function
-    expect(content).toContain('const _legsExpPnlTotal = $derived.by');
-
-    const totalStart = content.indexOf('const _legsExpPnlTotal = $derived.by');
-    const totalEnd = content.indexOf('return fnoOpen + fnoClosed + eqTotal;', totalStart) + 44;
-    const totalBlock = content.substring(totalStart, totalEnd);
-
-    // Verify fnoOpen uses _expiryPnl + c.realised
-    expect(totalBlock).toContain('fnoOpen');
-    expect(totalBlock).toContain('const fnoOpen');
-
-    // Find the fnoOpen reduce block
-    const fnoOpenStart = content.indexOf('const fnoOpen', totalStart);
-    const fnoOpenEnd = content.indexOf('}, 0);', fnoOpenStart) + 6;
-    const fnoOpenBlock = content.substring(fnoOpenStart, fnoOpenEnd);
-
-    expect(fnoOpenBlock).toContain('_expiryPnl(c, spot)');
-    expect(fnoOpenBlock).toContain('Number(c.realised || 0)');
-
-    console.log('[TC2.2-pass] _legsExpPnlTotal fnoOpen adds realised');
-  });
-
-  test('2.3-Stale: _legsExpPnlTotal includes fnoClosed (closed F&O legs)', async () => {
-    const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
-    const content = readFileSync(derivPath, 'utf-8');
-
-    const totalStart = content.indexOf('const _legsExpPnlTotal = $derived.by');
-    const totalEnd = content.indexOf('return fnoOpen + fnoClosed + eqTotal;', totalStart) + 44;
-    const totalBlock = content.substring(totalStart, totalEnd);
-
-    // Verify fnoClosed component exists
-    expect(totalBlock).toContain('const fnoClosed');
-
-    // Find the fnoClosed block
-    const fnoClosedStart = content.indexOf('const fnoClosed', totalStart);
-    const fnoClosedEnd = content.indexOf('}, 0);', fnoClosedStart) + 6;
-    const fnoClosedBlock = content.substring(fnoClosedStart, fnoClosedEnd);
-
-    // Verify it filters for qty=0 (closed legs)
-    expect(fnoClosedBlock).toContain("Number(c.qty || 0) === 0");
-
-    // Verify it uses c.realised (not c.pnl)
-    expect(fnoClosedBlock).toContain('c.realised');
-
-    console.log('[TC2.3-pass] _legsExpPnlTotal includes fnoClosed');
-  });
-
-  test('2.4-Stale: _legsExpPnlTotal aggregates fnoOpen + fnoClosed + eqTotal', async () => {
-    const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
-    const content = readFileSync(derivPath, 'utf-8');
-
-    // Verify the return statement aggregates all three
-    expect(content).toContain('return fnoOpen + fnoClosed + eqTotal;');
-
-    console.log('[TC2.4-pass] _legsExpPnlTotal aggregates all three components');
-  });
-
-  test('2.5-Stale: CandidateLegRow uses _legExpPnlDisplay for EXP cell', async () => {
-    const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
-    const content = readFileSync(derivPath, 'utf-8');
-
-    // Verify _legExpPnlDisplay is called with expPnl prop
-    // Search for the pattern: expPnl={_legExpPnlDisplay(
-    expect(content).toContain('expPnl={_legExpPnlDisplay(');
-
-    // Also verify flash.update uses _legExpPnlDisplay
+    expect(content).toContain('expPnl={_legExpPnlLive(c)}');
     expect(content).toContain('flash.update');
-    expect(content).toMatch(/flash\.update\([^)]*_legExpPnlDisplay/);
+    expect(content).toMatch(/flash\.update\(`leg:\$\{k\}:exp`, _legExpPnlLive\(c\)\)/);
 
-    console.log('[TC2.5-pass] CandidateLegRow uses _legExpPnlDisplay for EXP cell');
+    console.log('[TC2.5-pass] CandidateLegRow + flash.update both use _legExpPnlLive');
   });
 
   test('2.6-Stale: Flash update uses _legExpPnlDisplay', async () => {
@@ -461,63 +382,30 @@ test.describe('EXP P&L edge cases — closed legs, partial closes, realised comp
   // Group 6: Mathematical edge cases
   // ─────────────────────────────────────────────────────────────────
 
-  test('6.1-Stale: expiryPnl.js returns null for qty=0 (SSOT unchanged)', async () => {
-    const expiryPnlPath = '/Users/ramanambore/projects/ramboq/frontend/src/lib/data/expiryPnl.js';
-    const content = readFileSync(expiryPnlPath, 'utf-8');
-
-    // Verify the function exists
-    expect(content).toContain('export function expiryPnl(c, spot');
-
-    // Verify it handles qty=0 by returning null
-    // The function extracts qty and checks for the zero case
-    expect(content).toContain('Number(c?.qty || 0)');
-    expect(content).toContain('if (!qty) return null');
-
-    console.log('[TC6.1-pass] expiryPnl.js SSOT returns null for qty=0');
-  });
-
-  test('6.2-Stale: _legsExpPnlTotal fnoClosed uses c.realised || c.pnl fallback', async () => {
-    // Bug fixed: fnoClosed previously used c.realised only.
-    // Kite returns realised=0 for settled options (P&L lands in c.pnl, not c.realised).
-    // With only c.realised, those legs contributed 0 to the total while the per-leg
-    // display showed c.pnl — causing sum(rows) ≠ total.
-    const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
-    const content = readFileSync(derivPath, 'utf-8');
-
-    // Find the fnoClosed reduce block
-    const fnoClosedStart = content.indexOf('const fnoClosed');
-    const fnoClosedEnd = content.indexOf('}, 0);', fnoClosedStart) + 6;
-    const fnoClosedBlock = content.substring(fnoClosedStart, fnoClosedEnd);
-
-    // Verify it uses c.realised with c.pnl fallback (matches _legExpPnlDisplay)
-    expect(fnoClosedBlock).toContain('c.realised || c.pnl');
-
-    // Verify filter is for qty=0
-    expect(fnoClosedBlock).toContain("Number(c.qty || 0) === 0");
-
-    console.log('[TC6.2-pass] _legsExpPnlTotal fnoClosed uses c.realised || c.pnl fallback');
-  });
-
-  test('6.4-Stale: _legExpPnlDisplay closed-leg pnl fallback matches fnoClosed', async () => {
-    // Regression guard: _legExpPnlDisplay (per-row display) and fnoClosed (total)
-    // must use the same formula for closed legs. Both must use c.realised || c.pnl.
-    const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
-    const content = readFileSync(derivPath, 'utf-8');
-
-    // _legExpPnlDisplay closed-leg path
-    const dispStart = content.indexOf('function _legExpPnlDisplay');
-    const dispEnd   = content.indexOf('\n  }', dispStart) + 4;
-    const dispBody  = content.substring(dispStart, dispEnd);
-    expect(dispBody).toContain('c.realised || c.pnl');
-
-    // fnoClosed reduce path
-    const fnoClosedStart = content.indexOf('const fnoClosed');
-    const fnoClosedEnd   = content.indexOf('}, 0);', fnoClosedStart) + 6;
-    const fnoClosedBlock = content.substring(fnoClosedStart, fnoClosedEnd);
-    expect(fnoClosedBlock).toContain('c.realised || c.pnl');
-
-    console.log('[TC6.4-pass] _legExpPnlDisplay and fnoClosed both use c.realised || c.pnl');
-  });
+  // 2026-12-01 audit fix — 6.1 DELETED. The exact math it pinned ("qty=0
+  // returns null") is still true and still literally in the file
+  // (`if (!qty) return null;`), but the OTHER half of its literal-string
+  // assertion (`Number(c?.qty || 0)`) broke on an unrelated refactor: the
+  // line is now `Number(c?.qty ?? c?.quantity ?? 0)` (added a `quantity`
+  // field-name fallback, `||` -> `??`). The real behavior is covered more
+  // thoroughly at the SAME location by expiryPnl.test.js's own
+  // "returns null when qty is 0" AND "returns null when both qty and
+  // quantity are missing (fallback to 0)" — the second of which the old
+  // brittle check never even anticipated.
+  //
+  // 6.2 DELETED. `fnoClosed`'s "c.realised || c.pnl fallback" math is the
+  // identical math expiryPnlWithRealised's closed-leg branch implements —
+  // pinned by expiryPnl.test.js's "fully closed today with realised=0
+  // alongside a real pnl: falls back to pnl" test, at the current SSOT
+  // location (`fnoClosed` itself no longer exists — see Group 2's note).
+  //
+  // 6.4 DELETED. Its "stay in sync" regression guard (two independent
+  // hand-rolled copies of `c.realised || c.pnl` must agree) is now
+  // structurally impossible to violate: there is only ONE copy
+  // (expiryPnlWithRealised), used by both the per-row display (rewritten
+  // 2.5 check) and the TOTAL (rewritten 9.4 check below) through the exact
+  // same `_legExpPnlLive`/`_sumEnabledLegsExpPnl` wiring — "stays in sync"
+  // by construction, not by two formulas that could drift apart again.
 
   test('6.3-Stale: No double-counting between fnoOpen and fnoClosed', async () => {
     const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
@@ -690,12 +578,13 @@ test.describe('EXP P&L edge cases — closed legs, partial closes, realised comp
   // Group 9: Refresh timestamp — derivatives page updates lastRefreshAt
   // ─────────────────────────────────────────────────────────────────
 
-  test('9.1-Stale: derivatives page imports lastRefreshAt from stores', async () => {
-    const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
-    const content = readFileSync(derivPath, 'utf-8');
-    expect(content).toContain("lastRefreshAt } from '$lib/stores'");
-    console.log('[TC9.1-pass] lastRefreshAt imported in derivatives page');
-  });
+  // 2026-12-01 audit fix — 9.1 DELETED. Its literal import-statement
+  // substring broke on an unrelated import-list reorder (`lastRefreshAt`
+  // is still imported from `$lib/stores`, just no longer the LAST name
+  // before the closing brace). The passing 9.2 below already proves this
+  // import is live and functional (it asserts the actual
+  // `lastRefreshAt.set(Date.now())` call inside loadPositions), making
+  // 9.1 a weaker, now-broken duplicate of what 9.2 already covers.
 
   test('9.0-Stale: _expiryPnlOffset routes closed legs through the shared SSOT (pnl fallback intact)', async () => {
     // Bug: fnoClosed uses c.realised || c.pnl but _expiryPnlOffset only used c.realised.
@@ -746,49 +635,58 @@ test.describe('EXP P&L edge cases — closed legs, partial closes, realised comp
     console.log('[TC9.2-pass] loadPositions updates lastRefreshAt on successful poll');
   });
 
-  test('9.3-Stale: loadPositions uses visibleInterval (not marketAwareInterval) for after-hours polling', async () => {
-    // Bug fixed: marketAwareInterval skips the callback after market close (23:30 IST),
-    // so EOD broker settlement updates (positions, cash, margin) were never picked up.
-    // Fix: switch to visibleInterval so the 30s poll continues after hours.
+  // 2026-12-01 audit fix — 9.3 DELETED. Its premise is architecturally
+  // reversed by design, not merely relocated: "Fix 7" (see +page.svelte's
+  // own comment above `teardown = marketAwareInterval(loadStrategy, ...)`)
+  // REMOVED the dedicated timed positions poll from this page entirely —
+  // there is no `visibleInterval(loadPositions, ...)` or
+  // `marketAwareInterval(loadPositions, ...)` call left to find. The
+  // after-hours-polling concern this test guarded (EOD settlement updates
+  // must keep arriving even after market close) moved to the shared
+  // cross-page "book poller" in marketDataStores.svelte.js
+  // (`_bookPollerTeardown = visibleInterval(_tickBookPollers, ...)`),
+  // which `bookPollerClosedWindow.test.js` pins far more rigorously than
+  // this old check ever did (closed/open/grace-window/throttle cases, not
+  // just a literal-string presence check).
+
+  test('9.4: _legsExpPnlTotal sums the SAME per-leg function the EXP cell/flash use (_sumEnabledLegsExpPnl(_legExpPnlLive))', async () => {
+    // 2026-12-01 audit fix — rewritten, not deleted. The 3-way
+    // fnoOpen/fnoClosed/eqTotal split this test ONCE guarded was already
+    // replaced by a single `_legExpPnlDisplay(c, spot)` call (which is
+    // what the ORIGINAL version of this check — named identically in an
+    // earlier commit — asserted); that in turn has been superseded AGAIN
+    // by `_sumEnabledLegsExpPnl(_legExpPnlLive)`, passed the EXACT SAME
+    // `_legExpPnlLive` function the EXP cell prop and its flash.update use
+    // (see the rewritten 2.5 check above) — "sum(rows) == TOTAL" is true
+    // BY CONSTRUCTION now (one function, read by both), not by two
+    // independently-matching formulas that could drift. No Vitest file
+    // tests this aggregation (`_sumEnabledLegsExpPnl` is a +page.svelte-
+    // local closure with no export), so there is no Vitest equivalent to
+    // defer to here.
     const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
     const content = readFileSync(derivPath, 'utf-8');
 
-    expect(content).toContain("visibleInterval(loadPositions,");
-    expect(content).not.toContain("marketAwareInterval(loadPositions,");
-    console.log('[TC9.3-pass] loadPositions uses visibleInterval for after-hours polling');
+    expect(content).toContain(
+      'const _legsExpPnlTotal = $derived.by(() => _sumEnabledLegsExpPnl(_legExpPnlLive));'
+    );
+    expect(content).not.toContain('fnoOpen');
+    expect(content).not.toContain('fnoClosed');
+    expect(content).not.toContain('eqTotal');
+    console.log('[TC9.4-pass] _legsExpPnlTotal delegates to _sumEnabledLegsExpPnl(_legExpPnlLive)');
   });
 
-  test('9.4-Stale: _legsExpPnlTotal uses _legExpPnlDisplay (no fnoOpen/fnoClosed/eqTotal split)', async () => {
-    // SSOT fix: _legsExpPnlTotal now calls _legExpPnlDisplay for all candidates so
-    // sum(per-leg rows) == TOTAL by construction for F&O, closed, and equity legs.
-    const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
-    const content = readFileSync(derivPath, 'utf-8');
-
-    const totalStart = content.indexOf('const _legsExpPnlTotal = $derived.by(');
-    const totalEnd   = content.indexOf('\n  });', totalStart) + 5;
-    const totalBody  = content.substring(totalStart, totalEnd);
-
-    expect(totalBody).toContain('_legExpPnlDisplay(c, spot)');
-    expect(totalBody).not.toContain('fnoOpen');
-    expect(totalBody).not.toContain('fnoClosed');
-    expect(totalBody).not.toContain('eqTotal');
-    console.log('[TC9.4-pass] _legsExpPnlTotal delegates to _legExpPnlDisplay');
-  });
-
-  test('9.5-Stale: _legExpPnlDisplay has equity branch for SSOT coverage', async () => {
-    // SSOT fix: _legExpPnlDisplay now handles equity legs via _eqExpPnlByKey so it
-    // is the single canonical per-candidate formula for all leg types.
-    const derivPath = '/Users/ramanambore/projects/ramboq/frontend/src/routes/(algo)/admin/derivatives/+page.svelte';
-    const content = readFileSync(derivPath, 'utf-8');
-
-    const fnStart = content.indexOf('function _legExpPnlDisplay(');
-    const fnEnd   = content.indexOf('\n  }', fnStart) + 4;
-    const fnBody  = content.substring(fnStart, fnEnd);
-
-    expect(fnBody).toContain("c.kind === 'eq'");
-    expect(fnBody).toContain('_eqExpPnlByKey');
-    console.log('[TC9.5-pass] _legExpPnlDisplay covers equity legs');
-  });
+  // 2026-12-01 audit fix — 9.5 DELETED. `_eqExpPnlByKey` it grepped for is
+  // gone (removed, per +page.svelte's own comment at the removal site) —
+  // `_legExpPnlDisplay`'s equity branch now calls `equityLinearLeg(c, spot,
+  // getProxyRow)` DIRECTLY, a 2026-09 "basis-consistency fix" (the old
+  // `_eqExpPnlByKey` pre-baked at a fixed `strategy.spot` regardless of
+  // which spot a given caller passed in, mixing anchor and valuation
+  // spots on a contango/backwardation MCX root — a real bug the direct
+  // call fixes, not a regression). `equityLinearLeg`'s math, INCLUDING
+  // that exact basis-consistency fix (test ids reference "D4"), is
+  // thoroughly pinned by derivativesMath.test.js's `equityLinearLeg`
+  // describe block — the rewritten 2.1 check above already pins that
+  // `_legExpPnlDisplay` still branches on `c.kind === 'eq'` at all.
 });
 
 test.describe('Order ticket + chase UX stale-checks (TC10.x)', () => {
@@ -813,14 +711,18 @@ test.describe('Order ticket + chase UX stale-checks (TC10.x)', () => {
     assert(chaseIdx > chIdx, 'Chase toggle must come after CardHeader opening tag');
   });
 
-  test('TC10.2 LTP display uses _lastQuote.ltp in OrderTicket body', async () => {
-    const src = readFileSync(path.join(__dirname, '../src/lib/order/OrderTicket.svelte'), 'utf8');
-    assert(
-      src.includes('_lastQuote?.ltp') || src.includes('_lastQuote.ltp'),
-      'OrderTicket body must reference _lastQuote.ltp for LTP display'
-    );
-    assert(src.includes('ot-ltp'), 'OrderTicket must have ot-ltp CSS class for LTP display');
-  });
+  // 2026-12-01 audit fix — TC10.2 DELETED. Not an Exp P&L check at all
+  // (this whole TC10.x block covers unrelated OrderTicket/ChaseCard/
+  // derivatives-page UX, bolted onto this file). Its `ot-ltp` CSS class
+  // is gone by deliberate redesign, not drift: OrderDepth.svelte's own
+  // comment confirms "LTP chip removed — canonical LTP lives in the tab
+  // bar (`.oes-tab-ltp`)" — a dedicated spec,
+  // `e2e/order_depth_ltp_dedup.spec.js`, already covers that exact
+  // redesign (the LTP chip's removal from the depth/ticket body AND its
+  // move to `.oes-tab-ltp`). `_lastQuote.ltp` itself is still read in
+  // OrderTicket.svelte (confirmed), just purely as an internal
+  // auto-fill signal for the price field now, with no dedicated visible
+  // "LTP display" element of its own left to check.
 
   test('TC10.3 ChaseCard has pulsing dot animation', async () => {
     const src = readFileSync(path.join(__dirname, '../src/lib/order/ChaseCard.svelte'), 'utf8');
@@ -874,12 +776,22 @@ test.describe('Order ticket + chase UX stale-checks (TC10.x)', () => {
     assert(src.includes('writable'), 'openOrdersStore must use a writable store');
   });
 
-  test('TC10.7 CandidateLegRow accepts pendingQty and renders chips', async () => {
+  test('TC10.7 CandidateLegRow accepts pendingQty and renders a split qty chip', async () => {
+    // 2026-12-01 audit fix — rewritten, not deleted. `cand-open-chip`/
+    // `cand-closed-chip` (dedicated chip classes) are gone, but the
+    // BEHAVIOR they guarded (a pending-fill qty split, e.g. "3 + 2") is
+    // still there — restyled onto the generic, reused `kv-pos`/`kv-neg`
+    // value classes instead of its own dedicated pair. No Vitest file
+    // covers this (CandidateLegRow.svelte is a Svelte component with no
+    // exported pure function for this split), and no other e2e spec
+    // references `pendingQty` — this is the only coverage for it, so it
+    // is rewritten against the current class names, not deleted.
     const src = readFileSync(
       path.join(__dirname, '../src/routes/(algo)/admin/derivatives/CandidateLegRow.svelte'), 'utf8');
     assert(src.includes('pendingQty'), 'CandidateLegRow must accept pendingQty prop');
-    assert(src.includes('cand-open-chip'), 'CandidateLegRow must reference cand-open-chip');
-    assert(src.includes('cand-closed-chip'), 'CandidateLegRow must reference cand-closed-chip');
+    assert(src.includes('pendingQty > 0'), 'CandidateLegRow must branch on a pending (split) quantity');
+    assert(src.includes('cand-qty-split'), 'CandidateLegRow must wrap the split qty in one cand-qty-split cell');
+    assert(src.includes('kv-pos') && src.includes('kv-neg'), 'CandidateLegRow must render the split qty chips via the shared kv-pos/kv-neg value classes');
   });
 
   test('TC10.8 derivatives page passes pendingQty from shared store', async () => {

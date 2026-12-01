@@ -99,7 +99,17 @@ test.describe('OrderBook CSV export (/orders) — shared exportRowsToCsv', () =>
     });
 
     await page.goto('/orders', { waitUntil: 'domcontentloaded' });
-    await expect(page.locator('.ob-count')).toBeVisible({ timeout: 20_000 });
+    // 2026-12-01 audit fix — `.ob-count` renders unconditionally from
+    // mount ("0 orders" before the mocked fetch resolves), so merely
+    // asserting it's VISIBLE is not a signal the mocked row has actually
+    // landed. Confirmed by direct repro: under a deliberately delayed
+    // mocked route, the old `toBeVisible()` wait passed while the count
+    // still read "0 orders", and the resulting export carried no data —
+    // the exact "status chips all read 0, no CSV row" symptom a nightly
+    // audit flagged as a suspected product regression. It is a test
+    // race, not a product bug: wait for the real count text before
+    // clicking Download.
+    await expect(page.locator('.ob-count')).toHaveText('1 order', { timeout: 20_000 });
 
     const dlBtn = page.locator('.ob-root button[aria-label^="Download"]').first();
     await expect(dlBtn).toBeVisible({ timeout: 10_000 });
@@ -155,7 +165,7 @@ test.describe('LogPanel CSV export (/activity, Orders tab) — shared csvEscape 
     await page.getByRole('tab', { name: 'Orders', exact: true }).first().click();
 
     const dlBtn = page.locator('button[aria-label^="Download"]').first();
-    await expect(dlBtn).toBeVisible({ timeout: 20_000 });
+    await expect(dlBtn).toBeVisible({ timeout: 10_000 });
     await dlBtn.click();
 
     await expect.poll(

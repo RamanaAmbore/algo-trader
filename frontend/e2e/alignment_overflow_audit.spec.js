@@ -564,17 +564,28 @@ test.describe('Live — app.css site-wide overflow-x backstop', () => {
     test.setTimeout(60000);
     await loginAsAdmin(page);
     await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
-    await page.waitForTimeout(1000);
 
-    const overflowX = await page.evaluate(
-      () => getComputedStyle(document.documentElement).overflowX
-    );
-    expect(overflowX).toBe('clip');
+    // 2026-12-01 audit fix — this used to be a single read after a fixed
+    // `waitForTimeout(1000)`. On the Vite dev server app.css (the whole
+    // Tailwind bundle, ~318KB) is injected by JS, not present at
+    // `domcontentloaded` — confirmed directly: `overflowX` reads
+    // `visible` (the browser's initial value) for roughly the first
+    // 100ms, THEN resolves to `clip` once the stylesheet lands. Under
+    // a loaded/throttled run (e.g. the full parallel e2e suite, or a
+    // slower CI box) that window can exceed a fixed 1s wait, which is
+    // exactly the "suspected regression" an audit run flagged — the
+    // backstop itself was never broken, the assertion raced the
+    // stylesheet injection. `expect.poll` instead of a one-shot read +
+    // fixed sleep.
+    await expect.poll(
+      () => page.evaluate(() => getComputedStyle(document.documentElement).overflowX),
+      { timeout: 10_000 },
+    ).toBe('clip');
 
-    const bodyOverflowX = await page.evaluate(
-      () => getComputedStyle(document.body).overflowX
-    );
-    expect(bodyOverflowX).toBe('clip');
+    await expect.poll(
+      () => page.evaluate(() => getComputedStyle(document.body).overflowX),
+      { timeout: 10_000 },
+    ).toBe('clip');
   });
 });
 

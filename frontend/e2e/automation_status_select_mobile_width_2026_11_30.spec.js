@@ -6,10 +6,18 @@
  * floor truncated "Inactive" on a 360px phone. This spec pins the widened
  * floor and proves the page never gains a horizontal scrollbar.
  *
- * OPEN DEFECT (not asserted here): even at 4.6rem the selected "Inactive"
- * label is clipped by ~5px (text 46px in a 41px label box at 360px, and
- * also on desktop). The floor is a min-width on the wrapper; the label span
- * is still narrower. Needs a frontend CSS decision.
+ * 2026-12-01 audit fix: 4.6rem was STILL short — the selected "Inactive"
+ * label clipped by ~5px (text 46px in a 41px label box, confirmed via
+ * `label.scrollWidth` vs `label.clientWidth`, both at 360px mobile AND on
+ * desktop). Root cause: the `min-width` floors the outer `.aw-status-select`
+ * span, but the clip happens one level in, inside `.rbq-select-trigger`
+ * (Select.svelte) — the trigger's own padding + the label/caret flex gap +
+ * the caret glyph itself eat ~32.6px of the floor's 73.6px, leaving only
+ * 41px for a 46px label. Widened 4.6rem -> 5rem (confirmed via real
+ * `scrollWidth <= clientWidth` measurement, not a visual guess, across
+ * mobile-portrait/mobile-landscape/chromium-desktop for All/Active/
+ * Inactive). The clip-regression assertion below replaces the former
+ * "OPEN DEFECT" note.
  */
 import { test, expect } from '@playwright/test';
 import { loginAsAdmin } from './fixtures/auth.js';
@@ -45,7 +53,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.describe('Automation — Agent status select on a 360px phone (2026-11-30)', () => {
-  test('status select min-width floor is 4.6rem (widened from 3.6rem on 2026-11-30)', async ({ page }) => {
+  test('status select min-width floor is 5rem (widened from 4.6rem on 2026-12-01 — 4.6rem still clipped)', async ({ page }) => {
     await page.goto('/automation', { waitUntil: 'domcontentloaded' });
     await expect(agentKindTrigger(page)).toBeVisible({ timeout: TIMEOUT });
     await expect(agentStatusTrigger(page)).toBeVisible({ timeout: TIMEOUT });
@@ -55,7 +63,7 @@ test.describe('Automation — Agent status select on a 360px phone (2026-11-30)'
       const rootPx = parseFloat(getComputedStyle(document.documentElement).fontSize);
       return px / rootPx;
     });
-    expect(minRem).toBeCloseTo(4.6, 2);
+    expect(minRem).toBeCloseTo(5, 2);
 
     // Selecting "Inactive" must still work at this width (the label swap
     // itself is covered by automation_status_filter.spec.js).
@@ -67,5 +75,29 @@ test.describe('Automation — Agent status select on a 360px phone (2026-11-30)'
     await expect(agentStatusTrigger(page)).toBeVisible({ timeout: TIMEOUT });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow).toBeLessThanOrEqual(0);
+  });
+
+  // 2026-12-01 audit fix — real-measurement regression guard. The former
+  // "OPEN DEFECT" comment above this describe block measured the clip via
+  // `label.scrollWidth` (46px) vs `label.clientWidth` (41px); this asserts
+  // the same two integers never diverge again, for every status option,
+  // not just "Inactive" (the longest label, but checking all three catches
+  // a future label-text change too).
+  test('selected label text is never clipped — scrollWidth never exceeds clientWidth, for every status option', async ({ page }) => {
+    await page.goto('/automation', { waitUntil: 'domcontentloaded' });
+    await expect(agentStatusTrigger(page)).toBeVisible({ timeout: TIMEOUT });
+
+    for (const status of ['all', 'active', 'inactive']) {
+      await pickAgentStatus(page, status);
+      const { scrollWidth, clientWidth, text } = await page
+        .locator('.aw-status-select .rbq-select-label')
+        .evaluate((el) => ({
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          text: el.textContent,
+        }));
+      expect(scrollWidth, `"${text}" label clipped (scrollWidth=${scrollWidth} > clientWidth=${clientWidth})`)
+        .toBeLessThanOrEqual(clientWidth);
+    }
   });
 });

@@ -1319,9 +1319,23 @@
      inactive filter width wise small") — 3.6rem truncated "Inactive"
      too aggressively on mobile; the header row's own `.ch-left`
      scroll-x already absorbs any overflow this causes, so widening
-     here costs nothing on narrow viewports. */
+     here costs nothing on narrow viewports.
+     4.6rem -> 5rem (2026-12-01 audit fix) — 4.6rem was STILL short:
+     this `min-width` floors the OUTER span, but the clip is inside the
+     `.rbq-select-trigger` (Select.svelte) — "Inactive"'s own glyph
+     width (46px, measured via `label.scrollWidth`) plus the trigger's
+     horizontal padding (`0.25rem 0.5rem 0.25rem 0.4rem` ≈ 14.4px), the
+     label/caret flex `gap: 0.5rem` (8px), and the caret glyph itself
+     (~8px) add up to ~76.6px of REQUIRED trigger width — 4.6rem (73.6px)
+     landed ~3px short, which is exactly the ~5px of clipped text the
+     prior "OPEN DEFECT" comment (since removed, see
+     automation_status_select_mobile_width_2026_11_30.spec.js) measured.
+     5rem (80px) was confirmed via real `label.scrollWidth <=
+     label.clientWidth` measurement on mobile-portrait, mobile-landscape,
+     AND chromium-desktop, for all three option labels (All/Active/
+     Inactive) — not just visually. */
   .aw-status-select {
-    min-width: 4.6rem;
+    min-width: 5rem;
   }
   .aw-kind-select :global(.rbq-select-trigger) {
     /* `height` (not `min-height`) — hard-caps the trigger at the same
