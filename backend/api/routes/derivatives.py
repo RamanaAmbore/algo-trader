@@ -64,6 +64,19 @@ async def _resolve_accounts_scope(request: Request, requested_accounts: list[str
     Returns the deduped list of raw account codes (deduped AFTER
     resolution, so a request that names the same account once in raw
     form and once in masked form still collapses to one entry).
+
+    An exact RAW match is tried first and is never ambiguous (account
+    codes are unique by construction). A caller-supplied MASKED string
+    is matched against `mask_account()` of every roster entry; if that
+    yields anything other than EXACTLY one match, the whole request
+    fails closed with the same 403 as an unrecognised account — never
+    "whichever roster entry happened to iterate first." Resolving to
+    the first match on an ambiguous masked collision could silently
+    pick the WRONG real account, or (if a second request entry
+    resolves to that same first match) silently collapse two genuinely
+    different accounts the caller meant to see into one via the dedup
+    below — contradicting this function's own "never silently drop"
+    guarantee above.
     """
     from sqlalchemy import select
     from backend.api.database import async_session
@@ -94,18 +107,33 @@ async def _resolve_accounts_scope(request: Request, requested_accounts: list[str
     raw_accounts: list[str] = []
     for requested in raw_list:
         wanted = (requested or "").strip().upper()
-        raw_account: Optional[str] = None
-        if wanted:
-            for a in roster:
-                # mask_account isn't idempotent (masking an already-masked
-                # code yields garbage) — only ever mask the RAW roster
-                # entry, never the caller-supplied string, when testing
-                # for a masked match.
-                if a.upper() == wanted or mask_account(a).upper() == wanted:
-                    raw_account = a
-                    break
-        if raw_account is None:
+        if not wanted:
             raise HTTPException(status_code=403, detail="Account not recognised or not authorised")
+
+        exact_matches = [a for a in roster if a.upper() == wanted]
+        if exact_matches:
+            # Raw account codes are unique by construction (DB-backed
+            # roster) — an exact raw match is never ambiguous, so it is
+            # always tried first and short-circuits the masked check.
+            raw_account = exact_matches[0]
+        else:
+            # mask_account isn't idempotent (masking an already-masked
+            # code yields garbage) — only ever mask the RAW roster
+            # entry, never the caller-supplied string, when testing
+            # for a masked match.
+            masked_matches = [a for a in roster if mask_account(a).upper() == wanted]
+            if len(masked_matches) != 1:
+                # Zero matches: genuinely unknown/not authorised — same
+                # 403 as before. More than one match: an AMBIGUOUS
+                # masked-form collision — see this function's own
+                # docstring for why that must fail the WHOLE request
+                # closed rather than ever guess which real account the
+                # caller meant.
+                raise HTTPException(
+                    status_code=403, detail="Account not recognised or not authorised",
+                )
+            raw_account = masked_matches[0]
+
         if allowed_set is not None and raw_account.upper() not in allowed_set:
             raise HTTPException(status_code=403, detail="Account not in your assigned scope")
         raw_accounts.append(raw_account)

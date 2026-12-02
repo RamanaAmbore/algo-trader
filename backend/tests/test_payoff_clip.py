@@ -280,6 +280,7 @@ class TestSettlementLabelling:
     @pytest.mark.asyncio
     async def test_change_with_a_tradebook_row_is_labelled_trade(self, clip_session_factory):
         from backend.api.models import BrokerPnlHistory
+        from backend.shared.helpers import utils as utils_mod
 
         account = "ZG0790"
         sym = "GOLD26SEP153000PE"
@@ -289,8 +290,11 @@ class TestSettlementLabelling:
             _dbook(account, date(2026, 9, 18), sym, -100, 2150.0, ltp=974.5),
             # BrokerPnlHistory.account is ALWAYS the masked form in real
             # data (confirmed against prod — see the module docstring in
-            # models.py) — "ZG####" is mask_account("ZG0790")'s
-            # unregistered-fallback output, matching real prod rows.
+            # models.py) — "ZG####" is `mask_account("ZG0790")`'s output
+            # whether registered or not; it is registered below so the
+            # Bug-3 fix's `is_account_registered()` gate doesn't skip
+            # this account's tradebook attribution (that gate has its
+            # own dedicated unregistered-account test elsewhere).
             BrokerPnlHistory(
                 broker="kite", account="ZG####", segment="commodities",
                 report_type="tradebook", dedup_key="t1", symbol=sym,
@@ -300,7 +304,8 @@ class TestSettlementLabelling:
                 raw_row={"price": "974.5", "order_execution_time": "2026-09-18T09:13:14"},
             ),
         ])
-        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 9, 20)):
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 9, 20)), \
+             patch.object(utils_mod, "_REGISTRY", {account: "ZG####"}):
             frames = await pc.reconstruct_position_timeline(
                 [account], "GOLD", date(2026, 9, 18), date(2026, 9, 18),
             )
@@ -370,6 +375,7 @@ class TestTodayBucket:
     @pytest.mark.asyncio
     async def test_algo_order_already_synced_to_tradebook_is_not_double_counted(self, clip_session_factory):
         from backend.api.models import BrokerPnlHistory
+        from backend.shared.helpers import utils as utils_mod
 
         account = "ZG0790"
         sym = "GOLD26NOV123000PE"
@@ -395,7 +401,14 @@ class TestTodayBucket:
             ))
             await session.commit()
 
-        with _patch_async_session(clip_session_factory), _patch_today(today):
+        # Registered so this account's tradebook row is safe to
+        # attribute -- this test is specifically about the
+        # same-order-id dedup between a synced tradebook row and the
+        # matching AlgoOrder fill, which only engages at all once the
+        # tradebook side is actually queried (see Bug 3's
+        # `is_account_registered()` gate, tested on its own elsewhere).
+        with _patch_async_session(clip_session_factory), _patch_today(today), \
+             patch.object(utils_mod, "_REGISTRY", {account: "ZG####"}):
             frames = await pc.reconstruct_position_timeline(
                 [account], "GOLD", date(2026, 11, 26), today,
             )
@@ -651,6 +664,368 @@ class TestMultiAccountCombining:
         assert later_leg_b["qty"] == 70
         later_leg_a = next((l for l in later_frame.legs if l["account"] == acct_a), None)
         assert later_leg_a is not None and later_leg_a["qty"] == 0
+
+
+# ---------------------------------------------------------------------------
+# P1 bug fixes (2026-12-01 code-review audit of the multi-account feature)
+# ---------------------------------------------------------------------------
+#
+# Bug 1 — spot anchor was last-write-wins across accounts' FUT legs,
+# iteration-order-dependent. Fix: `_select_anchor_future_symbol()`
+# routes through the shared `resolve_mcx_option_underlying_future()`.
+#
+# Bug 2 — `_apply_events_to_state()` raised `TypeError` sorting a mixed
+# naive/aware datetime list, the normal case for a multi-account
+# request where one account has a synced tradebook row today and
+# another has an unsynced live `AlgoOrder` fill. Fix: `_coerce_aware_ist()`.
+#
+# Bug 3 — `_today_tradebook_events(masked_account)` could leak an
+# UNREQUESTED account's tradebook rows into a requested account's
+# curve whenever the two happened to collide under `mask_account()`'s
+# unregistered-fallback scalar mask. Fix: `_apply_today_fills()` now
+# skips tradebook attribution for any UNREGISTERED account, a
+# per-account check independent of what else was requested.
+
+from types import SimpleNamespace as _NS
+
+
+def _fake_fut(sym: str, underlying: str, expiry_iso: str) -> _NS:
+    return _NS(s=sym, u=underlying, e="MCX", t="FUT", x=expiry_iso)
+
+
+def _fake_opt(sym: str, underlying: str, expiry_iso: str, opt_type: str = "PE") -> _NS:
+    return _NS(s=sym, u=underlying, e="MCX", t=opt_type, x=expiry_iso)
+
+
+class TestSpotAnchorDeterministicAcrossAccounts:
+    """Bug 1 — two accounts holding different-month FUT legs for the
+    same root must resolve to ONE deterministic anchor, via the shared
+    resolver, never by whichever leg happened to iterate last."""
+
+    def _items(self):
+        return [
+            _fake_fut("GOLD26DECFUT", "GOLD", "2026-12-04"),
+            _fake_fut("GOLD27FEBFUT", "GOLD", "2027-02-05"),
+            # Real case from derivatives.resolve_mcx_option_underlying_future's
+            # own docstring / the live-sweep-confirmed cross-resolver test:
+            # a Nov-expiry GOLD option devolves into the DEC future, not
+            # the nearer-in-symbol-text Feb one.
+            _fake_opt("GOLD26NOV130000PE", "GOLD", "2026-11-27"),
+        ]
+
+    def test_resolves_to_the_option_devolvement_future_regardless_of_leg_order(self):
+        legs_forward = [
+            {"account": "ACCT_A", "symbol": "GOLD26DECFUT", "qty": -40,
+             "avg_cost": 125001.0, "exchange": "MCX", "ltp": 125000.0},
+            {"account": "ACCT_B", "symbol": "GOLD27FEBFUT", "qty": -20,
+             "avg_cost": 130500.0, "exchange": "MCX", "ltp": 130000.0},
+            {"account": "ACCT_A", "symbol": "GOLD26NOV130000PE", "qty": -100,
+             "avg_cost": 2800.0, "exchange": "MCX", "ltp": 700.0},
+        ]
+        legs_reversed = list(reversed(legs_forward))
+
+        with patch("backend.api.cache.peek_stale", return_value=_NS(items=self._items())):
+            result_forward = pc.render_frame_curve(legs_forward)
+            result_reversed = pc.render_frame_curve(legs_reversed)
+
+        assert result_forward is not None and result_reversed is not None
+        # The Dec future is the real devolvement target of the Nov
+        # option -- its own ltp (125000), never the Feb future's
+        # (130000), and the SAME answer regardless of leg order.
+        assert result_forward["spot"] == pytest.approx(125000.0)
+        assert result_reversed["spot"] == pytest.approx(125000.0)
+        assert result_forward["spot_is_real"] is True
+        assert result_reversed["spot_is_real"] is True
+
+    def test_resolver_actually_decides_not_just_front_month_coincidence(self):
+        """Discriminating case: a Dec-expiry option whose REAL
+        devolvement target is the FEB future, not the nearer Dec one
+        (`GOLD26DECFUT`'s own expiry, 2026-12-04, is strictly BEFORE
+        the option's real expiry, 2026-12-31 -- it does not qualify).
+        A naive "earliest-held-future" / front-month fallback would
+        wrongly pick Dec here; only the real resolver call gets this
+        right. Proves the resolver path is actually exercised, not
+        merely coincidentally agreeing with the front-month fallback
+        (as the Nov-option case above does)."""
+        items = [
+            _fake_fut("GOLD26DECFUT", "GOLD", "2026-12-04"),
+            _fake_fut("GOLD27FEBFUT", "GOLD", "2027-02-05"),
+            _fake_opt("GOLD26DEC130000PE", "GOLD", "2026-12-31"),
+        ]
+        legs_forward = [
+            {"account": "ACCT_A", "symbol": "GOLD26DECFUT", "qty": -40,
+             "avg_cost": 125001.0, "exchange": "MCX", "ltp": 125000.0},
+            {"account": "ACCT_B", "symbol": "GOLD27FEBFUT", "qty": -20,
+             "avg_cost": 130500.0, "exchange": "MCX", "ltp": 130000.0},
+            {"account": "ACCT_A", "symbol": "GOLD26DEC130000PE", "qty": -100,
+             "avg_cost": 2800.0, "exchange": "MCX", "ltp": 700.0},
+        ]
+        legs_reversed = list(reversed(legs_forward))
+
+        with patch("backend.api.cache.peek_stale", return_value=_NS(items=items)):
+            result_forward = pc.render_frame_curve(legs_forward)
+            result_reversed = pc.render_frame_curve(legs_reversed)
+
+        assert result_forward["spot"] == pytest.approx(130000.0)
+        assert result_reversed["spot"] == pytest.approx(130000.0)
+
+    def test_resolver_fallback_to_farthest_future_is_never_accepted_as_confirmed(self):
+        """When NOTHING genuinely qualifies, `resolve_mcx_option_underlying_future()`
+        falls back to the farthest listed future as a best-effort
+        quoting convenience -- that fallback must never be accepted
+        here as a confirmed devolvement answer. With an option expiry
+        LATER than every held future, the resolver's own fallback
+        (Feb) is rejected, and resolution falls through to the
+        deterministic front-month tie-break among the actually-held
+        futures (Dec)."""
+        items = [
+            _fake_fut("GOLD26DECFUT", "GOLD", "2026-12-04"),
+            _fake_fut("GOLD27FEBFUT", "GOLD", "2027-02-05"),
+            # Expires after BOTH listed futures -- nothing qualifies.
+            _fake_opt("GOLD27MAR130000PE", "GOLD", "2027-03-15"),
+        ]
+        legs = [
+            {"account": "ACCT_A", "symbol": "GOLD26DECFUT", "qty": -40,
+             "avg_cost": 125001.0, "exchange": "MCX", "ltp": 125000.0},
+            {"account": "ACCT_B", "symbol": "GOLD27FEBFUT", "qty": -20,
+             "avg_cost": 130500.0, "exchange": "MCX", "ltp": 130000.0},
+            {"account": "ACCT_A", "symbol": "GOLD27MAR130000PE", "qty": -100,
+             "avg_cost": 2800.0, "exchange": "MCX", "ltp": 700.0},
+        ]
+
+        with patch("backend.api.cache.peek_stale", return_value=_NS(items=items)):
+            result = pc.render_frame_curve(legs)
+
+        # Front-month (Dec) among the held futures, never the
+        # resolver's own rejected farthest-fallback answer (Feb).
+        assert result["spot"] == pytest.approx(125000.0)
+
+    def test_pure_futures_no_options_falls_back_to_front_month_deterministically(self):
+        """No option leg to drive the resolver, and a cold instruments
+        cache -- still never iteration-order-dependent: the earliest
+        real expiry wins, matching the "front month" convention used
+        elsewhere in this codebase."""
+        legs_forward = [
+            {"account": "ACCT_A", "symbol": "GOLD27FEBFUT", "qty": -20,
+             "avg_cost": 130500.0, "exchange": "MCX", "ltp": 130000.0},
+            {"account": "ACCT_B", "symbol": "GOLD26DECFUT", "qty": -40,
+             "avg_cost": 125001.0, "exchange": "MCX", "ltp": 125000.0},
+        ]
+        legs_reversed = list(reversed(legs_forward))
+
+        with patch("backend.api.cache.peek_stale", return_value=None):
+            result_forward = pc.render_frame_curve(legs_forward)
+            result_reversed = pc.render_frame_curve(legs_reversed)
+
+        assert result_forward["spot"] == pytest.approx(125000.0)
+        assert result_reversed["spot"] == pytest.approx(125000.0)
+
+
+# ---------------------------------------------------------------------------
+# Bug 2 — mixed naive/aware datetime sort must neither crash nor silently
+# get the chronological order wrong.
+# ---------------------------------------------------------------------------
+
+class TestMixedTimezoneEventSort:
+    def test_naive_ist_and_aware_utc_events_sort_without_typeerror(self):
+        """Direct unit test of `_apply_events_to_state()` -- the exact
+        function whose bare `sorted(events, key=lambda e: e[0])` used
+        to raise `TypeError` whenever a naive and an aware datetime
+        were both present."""
+        key = ("ACCT", "SYM")
+        events = [
+            # t1: naive IST 09:00 on 2026-11-28 -> real UTC 03:30.
+            (datetime(2026, 11, 28, 9, 0, 0), "ACCT", "SYM", 100, 10.0),
+            # t2: aware UTC 05:00 on 2026-11-28 -> real IST 10:30 --
+            # chronologically AFTER t1.
+            (datetime(2026, 11, 28, 5, 0, 0, tzinfo=timezone.utc), "ACCT", "SYM", 50, 20.0),
+            # t3: naive IST 23:00 on 2026-11-28 -> real UTC 17:30 --
+            # chronologically the LATEST of the three, and the one
+            # whose price must win the final avg_cost reset.
+            (datetime(2026, 11, 28, 23, 0, 0), "ACCT", "SYM", -200, 50.0),
+        ]
+        # Fed in a non-chronological input order on purpose -- the sort,
+        # not the input order, must determine application order.
+        shuffled = [events[2], events[0], events[1]]
+
+        result = pc._apply_events_to_state({}, shuffled)
+
+        leg = result[key]
+        # t1 (+100@10) then t2 (+50@20, same-dir blend ->
+        # (100*10+50*20)/150 = 13.333...) then t3 (-200@50, crosses
+        # zero: 150-200=-50 -> avg resets to t3's own price, 50.0).
+        assert leg["qty"] == -50
+        assert leg["avg_cost"] == pytest.approx(50.0)
+
+    def test_coerce_aware_ist_tags_naive_as_indian_timezone_not_utc(self):
+        from backend.shared.helpers.date_time_utils import INDIAN_TIMEZONE
+
+        naive = datetime(2026, 11, 28, 9, 13, 14)
+        coerced = pc._coerce_aware_ist(naive)
+        assert coerced.tzinfo is INDIAN_TIMEZONE
+
+        already_aware = datetime(2026, 11, 28, 9, 13, 14, tzinfo=timezone.utc)
+        assert pc._coerce_aware_ist(already_aware) is already_aware
+
+    @pytest.mark.asyncio
+    async def test_two_accounts_tradebook_today_plus_algoorder_today_does_not_raise(
+        self, clip_session_factory,
+    ):
+        """End-to-end: account A has an already-synced tradebook row
+        dated today (naive timestamp), account B has an unsynced live
+        `AlgoOrder` fill dated today (genuinely tz-aware timestamp,
+        the real shape Postgres returns for `DateTime(timezone=True)`
+        -- SQLite's own round-trip silently drops tzinfo, so
+        `_today_algo_order_events()`'s real DB read is wrapped here to
+        re-attach it, otherwise this test would be vacuous for the
+        crash it's pinning) -- the exact multi-account scenario the
+        module docstring flagged as a guaranteed `TypeError` before
+        this fix.
+
+        Also PROVES this scenario genuinely mixes naive/aware
+        datetimes (rather than merely asserting "no exception", which
+        could pass for the wrong reason): with `_coerce_aware_ist`
+        identity-patched (undoing the fix), the SAME inputs really do
+        raise `TypeError`."""
+        from backend.api.models import AlgoOrder, BrokerPnlHistory
+        from backend.shared.helpers import utils as utils_mod
+        from backend.shared.helpers.utils import mask_account
+
+        acct_a, acct_b = "ZG0790", "ZJ6294"
+        sym = "GOLD26NOV123000PE"
+        today = date(2026, 11, 28)
+        await _seed(clip_session_factory, [
+            _dbook(acct_a, date(2026, 11, 26), sym, 0, 963.0, ltp=1500.0),
+            _dbook(acct_b, date(2026, 11, 26), sym, 0, 963.0, ltp=1500.0),
+            BrokerPnlHistory(
+                broker="kite", account=mask_account(acct_a), segment="commodities",
+                report_type="tradebook", dedup_key="t-a-today", symbol=sym,
+                exchange="MCX", trade_date=today, trade_id="t-a-today", order_id="O-A",
+                buy_qty=100, buy_value=120000.0,
+                raw_row={"price": "1200.0", "order_execution_time": f"{today.isoformat()}T09:00:00"},
+            ),
+        ])
+        async with clip_session_factory() as session:
+            session.add(AlgoOrder(
+                account=acct_b, symbol=sym, exchange="MCX",
+                transaction_type="BUY", quantity=50, filled_quantity=50,
+                fill_price=1210.0, status="FILLED", mode="live", engine="manual",
+                created_at=datetime(today.year, today.month, today.day, 10, tzinfo=timezone.utc),
+                filled_at=datetime(today.year, today.month, today.day, 10, tzinfo=timezone.utc),
+            ))
+            await session.commit()
+
+        # SQLite's `DateTime(timezone=True)` round-trip drops tzinfo
+        # (confirmed empirically) -- unlike real Postgres. Wrap the
+        # real function so this test's AlgoOrder timestamp comes back
+        # genuinely aware, exactly as it would in production.
+        _orig_algo_events = pc._today_algo_order_events
+
+        async def _algo_events_force_aware(*args, **kwargs):
+            events = await _orig_algo_events(*args, **kwargs)
+            return [
+                (ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc),
+                 symbol, delta, price)
+                for ts, symbol, delta, price in events
+            ]
+
+        # Register both accounts so account A's tradebook row is safe
+        # to attribute (this test is about the mixed-timestamp sort,
+        # not Bug 3's unregistered-mask leak, which has its own test
+        # class below).
+        registry_patch = patch.object(
+            utils_mod, "_REGISTRY", {acct_a: mask_account(acct_a), acct_b: "ZJ####"},
+        )
+
+        # First: prove the scenario really does mix naive + aware
+        # datetimes by reverting ONLY the fix (`_coerce_aware_ist` back
+        # to an identity passthrough) and confirming the old crash.
+        with _patch_async_session(clip_session_factory), _patch_today(today), \
+             registry_patch, \
+             patch.object(pc, "_today_algo_order_events", side_effect=_algo_events_force_aware), \
+             patch.object(pc, "_coerce_aware_ist", side_effect=lambda dt: dt):
+            with pytest.raises(TypeError):
+                await pc.reconstruct_position_timeline(
+                    [acct_a, acct_b], "GOLD", date(2026, 11, 26), today,
+                )
+
+        # Now: the real, fixed code path on the identical inputs.
+        with _patch_async_session(clip_session_factory), _patch_today(today), \
+             registry_patch, \
+             patch.object(pc, "_today_algo_order_events", side_effect=_algo_events_force_aware):
+            frames = await pc.reconstruct_position_timeline(
+                [acct_a, acct_b], "GOLD", date(2026, 11, 26), today,
+            )
+
+        today_frames = [f for f in frames if f.event_type == "today"]
+        assert len(today_frames) == 1
+        leg_a = next(l for l in today_frames[0].legs if l["account"] == acct_a)
+        leg_b = next(l for l in today_frames[0].legs if l["account"] == acct_b)
+        assert leg_a["qty"] == 100
+        assert leg_b["qty"] == 50
+
+
+# ---------------------------------------------------------------------------
+# Bug 3 — an UNREQUESTED account's tradebook rows must never leak into a
+# requested account's curve just because the two happen to collide under
+# mask_account()'s unregistered-fallback scalar mask.
+# ---------------------------------------------------------------------------
+
+class TestMaskedAccountCollisionWithUnrequestedAccount:
+    @pytest.mark.asyncio
+    async def test_unrequested_colliding_accounts_tradebook_row_does_not_leak(
+        self, clip_session_factory,
+    ):
+        """Two real accounts collide under the scalar mask fallback.
+        Only ONE of them is ever requested. The OTHER (never
+        requested, never authorised for this call) has its own real
+        tradebook row dated today, filed under the SAME masked string
+        the requested account would also resolve to. That row must
+        NEVER be attributed to the requested account -- the original
+        bug only guarded a collision between two accounts BOTH present
+        in the SAME request; this is the stronger, more realistic leak
+        where the colliding partner was never requested at all."""
+        from backend.api.models import BrokerPnlHistory
+        from backend.shared.helpers.utils import mask_account
+
+        requested_account, other_unrequested_account = "ZZ0001", "ZZ0002"
+        collided_mask = mask_account(requested_account)
+        assert collided_mask == mask_account(other_unrequested_account), (
+            "test fixture assumption: these two codes must collide under "
+            "the unregistered-fallback mask_account() pattern"
+        )
+        sym = "GOLD26NOV123000PE"
+        today = date(2026, 11, 28)
+        await _seed(clip_session_factory, [
+            _dbook(requested_account, date(2026, 11, 26), sym, 0, 963.0, ltp=1500.0),
+            # The OTHER, never-requested account's own real tradebook
+            # row, dated today, filed under the colliding mask string.
+            BrokerPnlHistory(
+                broker="kite", account=collided_mask, segment="commodities",
+                report_type="tradebook", dedup_key="t-other-unrequested", symbol=sym,
+                exchange="MCX", trade_date=today, trade_id="t-other-unrequested",
+                order_id="O-OTHER-UNREQUESTED",
+                buy_qty=100, buy_value=120000.0,
+                raw_row={"price": "1200.0", "order_execution_time": f"{today.isoformat()}T08:00:00"},
+            ),
+        ])
+
+        with _patch_async_session(clip_session_factory), _patch_today(today), \
+             patch.object(pc.logger, "warning") as warn_mock:
+            frames = await pc.reconstruct_position_timeline(
+                [requested_account], "GOLD", date(2026, 11, 26), today,
+            )
+
+        # The requested account is unregistered, so this is logged as
+        # unsafe-to-attribute regardless of who it collides with.
+        warn_texts = [str(c.args[0]) for c in warn_mock.call_args_list]
+        assert any(collided_mask in t for t in warn_texts), warn_texts
+
+        # The requested account has no AlgoOrder fills of its own and
+        # (correctly) no tradebook attribution -- nothing should move
+        # for it today. The other account's trade must never surface.
+        today_frames = [f for f in frames if f.event_type == "today"]
+        assert today_frames == [], [f.legs for f in today_frames]
 
 
 # ---------------------------------------------------------------------------
@@ -965,6 +1340,74 @@ class TestAccountScopeResolution:
              ):
             result = await _resolve_accounts_scope(request, ["ZG0790", "ZG####"])
         assert result == ["ZG0790"]
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_masked_collision_fails_closed_never_first_match_wins(self):
+        """Sibling bug to Bug 3: two roster accounts collide under
+        `mask_account()`'s unregistered-fallback scalar mask. Resolving
+        a masked-form request to "whichever roster entry iterates
+        first" could silently pick the WRONG real account. The whole
+        request must fail closed (403), never guess."""
+        from backend.api.routes.derivatives import _resolve_accounts_scope
+        from backend.shared.helpers.utils import mask_account
+        from litestar.exceptions import HTTPException
+
+        acct_x, acct_y = "ZZ0001", "ZZ0002"
+        collided_mask = mask_account(acct_x)
+        assert collided_mask == mask_account(acct_y), (
+            "test fixture assumption: these two codes must collide under "
+            "the unregistered-fallback mask_account() pattern"
+        )
+
+        fake_session = AsyncMock()
+        fake_session.execute = AsyncMock(
+            return_value=self._fake_broker_account_rows([acct_x, acct_y]),
+        )
+        fake_cm = AsyncMock()
+        fake_cm.__aenter__.return_value = fake_session
+        fake_cm.__aexit__.return_value = False
+
+        request = MagicMock()
+        request.state.token_payload = {"role": "designated", "sub": "owner"}
+
+        with patch("backend.api.database.async_session", return_value=fake_cm), \
+             patch(
+                 "backend.api.routes.derivatives.resolve_role_from_connection",
+                 return_value="designated",
+             ):
+            with pytest.raises(HTTPException) as exc_info:
+                await _resolve_accounts_scope(request, [collided_mask])
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_exact_raw_match_is_never_blocked_by_an_unrelated_masked_collision(self):
+        """An exact RAW account match must resolve immediately and
+        never be treated as ambiguous, even when OTHER roster accounts
+        happen to collide with each other under the masked form."""
+        from backend.api.routes.derivatives import _resolve_accounts_scope
+        from backend.shared.helpers.utils import mask_account
+
+        acct_x, acct_y = "ZZ0001", "ZZ0002"
+        assert mask_account(acct_x) == mask_account(acct_y)
+
+        fake_session = AsyncMock()
+        fake_session.execute = AsyncMock(
+            return_value=self._fake_broker_account_rows([acct_x, acct_y]),
+        )
+        fake_cm = AsyncMock()
+        fake_cm.__aenter__.return_value = fake_session
+        fake_cm.__aexit__.return_value = False
+
+        request = MagicMock()
+        request.state.token_payload = {"role": "designated", "sub": "owner"}
+
+        with patch("backend.api.database.async_session", return_value=fake_cm), \
+             patch(
+                 "backend.api.routes.derivatives.resolve_role_from_connection",
+                 return_value="designated",
+             ):
+            result = await _resolve_accounts_scope(request, [acct_x])
+        assert result == [acct_x]
 
 
 class TestUnauthenticatedGuard:

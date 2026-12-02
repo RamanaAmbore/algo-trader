@@ -104,9 +104,9 @@ Design (see `.claude/PLAN.md` for the full design history):
   now takes `accounts: list[str]` and keys every leg by `(account, symbol)`
   instead of bare `symbol`, so the SAME symbol held by two different
   accounts is summed into one combined curve rather than one overwriting
-  the other. `render_frame_curve()` needed zero changes -- it already just
-  sums every leg dict in the frame's `legs` list regardless of any account
-  identity, and never reads a `"account"` key. Two known, deliberate,
+  the other. `render_frame_curve()` still just sums every leg dict in the
+  frame's `legs` list regardless of any account identity, and never reads
+  a `"account"` key for the payoff MATH itself. Two known, deliberate,
   documented simplifications from this change:
     * The seed state (the carried-forward snapshot right before
       `start_date`) is resolved PER ACCOUNT (its own latest pre-`start_date`
@@ -120,13 +120,48 @@ Design (see `.claude/PLAN.md` for the full design history):
       pre-existing single-account behaviour, which already OR'd across
       every SYMBOL on a given day, not just the one that actually
       changed) -- not re-derived per account.
-  A known, NOT-fixed residual: `_today_tradebook_events()`'s timestamps
-  come from `datetime.fromisoformat()` on a naive string, while
-  `AlgoOrder.filled_at` can be timezone-aware on Postgres. Sorting a mixed
-  list of both (now more likely with more than one account's events in
-  play) can raise `TypeError` if a tz-aware and tz-naive datetime are ever
-  compared. Pre-existing risk, not introduced by this change, left as-is
-  per the module's own "known, documented simplifications" convention.
+
+  **Three real bugs found and fixed against this multi-account path by a
+  code-review audit (2026-12-01):**
+    * The spot anchor (`fut_ltp`) was last-write-wins across whichever
+      FUT leg iterated last in `legs` -- a plain dict/list visitation
+      order with no financial meaning, so two accounts holding
+      different-month futures for the same root made the x-axis centre,
+      spot marker, and every FUT leg's linear payoff depend on
+      insertion order. Fixed via `_select_anchor_future_symbol()`,
+      which routes through the shared
+      `derivatives.resolve_mcx_option_underlying_future()` rule (fed
+      the option's own REAL expiry, exactly like
+      `expiry._mcx_devolvement_future_symbol()` does) when an option
+      leg is present, and otherwise deterministically picks the
+      earliest-expiry ("front month") held future -- never the
+      resolver's own best-effort fallback used as if it were a
+      confirmed answer on a cold cache.
+    * `_apply_events_to_state()`'s `sorted(events, key=lambda e: e[0])`
+      raised `TypeError` whenever the merged `events` list held BOTH a
+      naive datetime (every `_tradebook_event_timestamp()` value) and a
+      tz-aware one (`AlgoOrder.filled_at`/`created_at`, always real UTC
+      on Postgres) -- the normal case once more than one account's
+      events are in play. Fixed via `_coerce_aware_ist()`, which also
+      gets the ORDER right (not merely crash-free) by interpreting a
+      naive value as IST wall-clock time, never UTC.
+    * `_today_tradebook_events(masked_account)` filtered
+      `BrokerPnlHistory.account == masked_account` -- safe only when
+      that mask is provably unique. An UNREGISTERED account's mask (the
+      `_scalar_mask()` digit-stripping fallback) is NOT provably
+      unique: it can coincidentally collide with another unregistered
+      account's mask, including one that was never even requested here,
+      leaking that other, unrequested account's tradebook rows into the
+      requested one's curve. Fixed: `_apply_today_fills()` now skips
+      TRADEBOOK attribution for any account that isn't currently
+      registered (`utils.is_account_registered()`), a per-account check
+      that no longer depends on which OTHER accounts happen to be in
+      the same request. `_fetch_trade_dates()` has the SAME lossy
+      masked-key filter (it decides a historical change-day's
+      trade-vs-settlement label, not a leg value) -- its own call site
+      in `reconstruct_position_timeline()` applies the identical
+      registered-only filter before building `masked_accounts`, for
+      the same reason.
 """
 
 from __future__ import annotations
@@ -439,14 +474,51 @@ async def _today_algo_order_events(
     return events
 
 
+def _coerce_aware_ist(dt: datetime) -> datetime:
+    """Make `dt` timezone-AWARE, interpreting an already-naive value as
+    IST wall-clock time (never UTC) -- the shape every naive datetime
+    in this module is built from: `_tradebook_event_timestamp()`'s
+    `order_execution_time` parse and its same-day-midnight fallback,
+    and `_today_algo_order_events()`'s `day_start` fallback, are ALL
+    IST wall-clock values (the Kite Console export convention; `today`
+    itself is always `timestamp_indian().date()`). An already-aware
+    value (`AlgoOrder.filled_at`/`created_at`, which Postgres always
+    returns as real UTC -- see `orders_postback.py`/`chase.py`) passes
+    through unchanged.
+
+    Exists solely to make `_apply_events_to_state()`'s sort safe AND
+    correct: `sorted(events, key=lambda e: e[0])` previously compared
+    these two kinds of datetime directly, which raises `TypeError`
+    whenever BOTH a naive and an aware timestamp appear in the same
+    `events` list -- the normal case for a multi-account request where
+    one account has an already-synced tradebook row today and another
+    has an unsynced live `AlgoOrder` fill today (see the module
+    docstring's "Multi-account combining" section; fixed here, no
+    longer a documented residual). Blindly tagging a naive value as
+    UTC instead of IST would stop the crash but silently get the
+    ORDER wrong by up to 5.5 hours -- a 09:13 IST trade is really
+    ~03:43 UTC, nowhere near its naive clock-digits read as UTC."""
+    if dt.tzinfo is None:
+        from backend.shared.helpers.date_time_utils import INDIAN_TIMEZONE
+        return dt.replace(tzinfo=INDIAN_TIMEZONE)
+    return dt
+
+
 def _apply_events_to_state(
     running: dict, events: list[tuple[datetime, str, str, float, float]],
 ) -> dict:
     """Apply a chronologically-sorted list of (ts, account, symbol,
     delta_qty, price) events on top of `running` (keyed by `(account,
-    symbol)`), returning a NEW dict (never mutates `running`)."""
+    symbol)`), returning a NEW dict (never mutates `running`).
+
+    Sorts via `_coerce_aware_ist()`, never the raw `ts` directly --
+    see that function's own docstring for why a bare `e[0]` sort key
+    is both a guaranteed crash and, if "fixed" by a naive tz tag, a
+    silently wrong chronological order."""
     new_state = {k: dict(v) for k, v in running.items()}
-    for _ts, account, symbol, delta, price in sorted(events, key=lambda e: e[0]):
+    for _ts, account, symbol, delta, price in sorted(
+        events, key=lambda e: _coerce_aware_ist(e[0]),
+    ):
         key = (account, symbol)
         leg = new_state.get(key) or {
             "account": account, "symbol": symbol, "qty": 0,
@@ -472,38 +544,53 @@ async def _apply_today_fills(
     `running`), or None if nothing applies today for any account.
 
     `BrokerPnlHistory.account` only ever stores the MASKED account form
-    (confirmed against prod). Two distinct raw accounts can mask to the
-    SAME string (the unregistered-fallback pattern, e.g. two codes both
-    collapsing to "ZG####"), which would make it impossible to tell
-    whose tradebook row is whose. Fail safe on that collision: skip
-    TRADEBOOK attribution entirely for the colliding mask (never guess,
-    never double-count by reading the same rows once per colliding
-    account) and log one WARNING per colliding mask. The AlgoOrder pass
-    below is unaffected, since `AlgoOrder.account` always stores the real
-    raw account, never the mask."""
-    from backend.shared.helpers.utils import mask_account
+    (confirmed against prod) -- there is no raw-account column on that
+    table to filter by instead. A REGISTERED account's mask is
+    guaranteed unique across every OTHER registered account (see
+    `register_accounts()`'s own ordinal-disambiguation algorithm), so
+    filtering `BrokerPnlHistory.account == mask_account(account)` is
+    safe for it. An UNREGISTERED account's mask (the `_scalar_mask()`
+    fallback) carries NO such guarantee -- it can coincidentally
+    collide with ANY other unregistered account's mask, including one
+    that isn't even in `accounts` at all. A collision check scoped to
+    only the REQUESTED accounts (the prior implementation) misses
+    exactly that case: it would still issue
+    `BrokerPnlHistory.account == masked`, pulling in a genuinely
+    different, UNREQUESTED real account's tradebook rows and
+    misattributing them to the one actually requested -- a real
+    account-scope leak, not merely a double-count.
+
+    Fail safe on that: skip TRADEBOOK attribution entirely for ANY
+    account that isn't currently registered (never guess, never
+    attribute a row that might belong to a different real account) and
+    log one WARNING per such account. This check is per-account and
+    does NOT depend on what else is in `accounts` -- an unregistered
+    account is skipped whether its collision partner was requested
+    alongside it, or never requested at all. The AlgoOrder pass below
+    is unaffected, since `AlgoOrder.account` always stores the real raw
+    account, never the mask."""
+    from backend.shared.helpers.utils import mask_account, is_account_registered
 
     u = underlying.strip().upper()
 
-    masked_to_raws: dict[str, list[str]] = {}
-    for account in accounts:
-        masked_to_raws.setdefault(mask_account(account), []).append(account)
-    colliding_masks = {m for m, raws in masked_to_raws.items() if len(raws) > 1}
-    for m in sorted(colliding_masks):
+    unsafe_accounts = sorted(a for a in accounts if not is_account_registered(a))
+    for a in unsafe_accounts:
         logger.warning(
-            f"[PAYOFF-CLIP] masked account collision ({m} <- "
-            f"{sorted(masked_to_raws[m])}) -- skipping today's tradebook "
-            "attribution for this mask; today's AlgoOrder fills are still "
-            "applied per account."
+            f"[PAYOFF-CLIP] account {mask_account(a)} is not in the live "
+            "account-mask registry -- its mask cannot be proven unique "
+            "across the full account universe, so today's tradebook "
+            "attribution is skipped for it (today's AlgoOrder fills are "
+            "still applied per account)."
         )
+    unsafe_set = set(unsafe_accounts)
 
     events: list[tuple[datetime, str, str, float, float]] = []
     for account in accounts:
-        masked = mask_account(account)
-        if masked in colliding_masks:
+        if account in unsafe_set:
             tb_events: list[tuple[datetime, str, float, float]] = []
             synced_order_ids: set[str] = set()
         else:
+            masked = mask_account(account)
             tb_events, synced_order_ids = await _today_tradebook_events(session, masked, u, today)
         algo_events = await _today_algo_order_events(session, account, u, today, synced_order_ids)
         for ts, symbol, delta, price in tb_events + algo_events:
@@ -709,7 +796,7 @@ async def reconstruct_position_timeline(
     the caller maps that to HTTP 404.
     """
     from backend.api.database import async_session
-    from backend.shared.helpers.utils import mask_account
+    from backend.shared.helpers.utils import mask_account, is_account_registered
     from backend.shared.helpers.date_time_utils import timestamp_indian
 
     accounts = sorted(set(accounts))
@@ -740,7 +827,17 @@ async def reconstruct_position_timeline(
         lower_bound = seed_lower_bound if seed_lower_bound is not None else start_date
         by_date = await _fetch_daily_book_by_date(session, accounts, symbols, lower_bound, last_eod_date)
 
-        masked_accounts = [mask_account(a) for a in accounts]
+        # Sibling of the Bug 3 fix in `_apply_today_fills()`: an
+        # UNREGISTERED account's mask is not provably unique (see
+        # `utils.is_account_registered()`'s own docstring), so it must
+        # never be used as a `BrokerPnlHistory.account` filter key here
+        # either -- doing so could leak whether some OTHER, possibly
+        # unrequested, account traded on a given day into THIS
+        # request's trade-vs-settlement label for that day. Excluding
+        # an unregistered account here only ever makes a day's label
+        # MORE conservative (falls back to 'settlement' instead of a
+        # possibly-borrowed 'trade'), never drops a frame.
+        masked_accounts = [mask_account(a) for a in accounts if is_account_registered(a)]
         trade_dates = await _fetch_trade_dates(session, masked_accounts, symbols, start_date, end_date)
 
         frames, running = _build_history_frames(
@@ -759,6 +856,190 @@ async def reconstruct_position_timeline(
     return frames
 
 
+def _select_anchor_future_symbol(
+    root: str, fut_symbols: list[str], opt_symbols: list[str],
+) -> Optional[str]:
+    """Deterministically choose which FUT leg anchors the x-axis when a
+    frame holds MORE THAN ONE distinct futures contract for the same
+    root -- now a real possibility once a frame combines legs across
+    more than one account (see module docstring's "Multi-account
+    combining" section): account A's own GOLD future and account B's
+    own GOLD future can genuinely be different contract months.
+
+    Fixes a real bug: the prior code simply kept overwriting a single
+    `fut_ltp` variable with whichever FUT leg was visited LAST while
+    iterating `legs` -- a plain Python dict/list iteration order with
+    no defined relationship to anything financial, so the clip's whole
+    x-axis centring, spot marker, and every FUT leg's linear payoff
+    depended on account dict-insertion order rather than on any real
+    rule. `fut_symbols`/`opt_symbols` are each already deduped,
+    nonzero-qty leg symbols for this one frame.
+
+    Resolution order (never iteration-order-dependent):
+      1. 0 or 1 distinct FUT symbol -- trivial, nothing to choose.
+      2. >=1 option leg, an MCX root, and a warm instruments cache:
+         resolve the devolvement future of the EARLIEST-real-expiry
+         option via the SAME shared rule every other MCX option/future
+         resolver in this codebase uses
+         (`derivatives.resolve_mcx_option_underlying_future()`, fed the
+         option's own REAL expiry from an exact instrument-cache
+         lookup -- never `parse_tradingsymbol()`'s approximate guess,
+         per that function's own docstring) -- if the resolved target
+         is itself one of the FUT legs actually held, that is the
+         anchor.
+      3. Otherwise (no options, a non-MCX root, or a cold/cold-miss
+         cache -- fail CLOSED on the resolver rather than guess with
+         it): the held FUT leg with the EARLIEST own expiry ("front
+         month" -- the same convention `lookup_mcx_front_month_future()`
+         already uses elsewhere), using the real instrument-cache
+         expiry when available, else `parse_tradingsymbol()`'s
+         approximate one. A stable sort key, never visitation order.
+
+    Pure except for one non-blocking `cache.peek_stale("instruments")`
+    read (same convention as `expiry._mcx_devolvement_future_symbol()`)
+    -- never fetches, never blocks, never raises."""
+    if len(fut_symbols) <= 1:
+        return fut_symbols[0] if fut_symbols else None
+
+    from backend.api.algo.derivatives import (
+        parse_tradingsymbol, is_mcx_underlying, resolve_mcx_option_underlying_future,
+        _instrument_index,
+    )
+
+    items = None
+    if is_mcx_underlying(root):
+        from backend.api import cache as _cache
+        cached = _cache.peek_stale("instruments")
+        if cached is not None:
+            items = cached.items
+
+    if items and opt_symbols:
+        index = _instrument_index(items)
+        resolved: list[tuple[str, str]] = []  # (option's real expiry iso, target fut symbol)
+        for opt_sym in opt_symbols:
+            exact = index.get(opt_sym.upper())
+            if exact is None or not exact.x:
+                continue
+            target = resolve_mcx_option_underlying_future(root, exact.x, items)
+            # `resolve_mcx_option_underlying_future()` falls back to the
+            # FARTHEST listed future when nothing genuinely qualifies --
+            # a "best we can do" quoting convenience, not a confirmed
+            # devolvement answer (see that function's own docstring).
+            # Reject that fallback here exactly like
+            # `expiry._mcx_devolvement_future_symbol()` does: only
+            # accept a target whose own real expiry really is >= the
+            # option's.
+            if (
+                target is not None
+                and target.s in fut_symbols
+                and (target.x or "") >= exact.x
+            ):
+                resolved.append((exact.x, target.s))
+        if resolved:
+            resolved.sort(key=lambda t: t[0])
+            return resolved[0][1]
+
+    def _fut_expiry_key(sym: str) -> str:
+        if items:
+            inst = _instrument_index(items).get(sym.upper())
+            if inst is not None and inst.x:
+                return inst.x
+        try:
+            parsed = parse_tradingsymbol(sym)
+        except Exception:
+            parsed = None
+        expiry = parsed.get("expiry") if parsed else None
+        return expiry.isoformat() if expiry else "9999-99-99"
+
+    return sorted(fut_symbols, key=_fut_expiry_key)[0]
+
+
+@dataclass
+class _ClassifiedCurveLegs:
+    curve_legs: list[dict]
+    fut_ltp_by_symbol: dict[str, float]
+    opt_symbols: list[str]
+    strikes: list[float]
+    root: str
+
+
+def _classify_curve_legs(legs: list[dict]) -> _ClassifiedCurveLegs:
+    """Walk `legs` once, splitting into `multileg_payoff_curve()`'s
+    input shape plus the bookkeeping `render_frame_curve()` needs to
+    pick a spot anchor. Extracted purely to keep `render_frame_curve()`
+    itself under the complexity gate -- no behavioural seam here.
+
+    Iterates in a stable, account-then-symbol sorted order -- never
+    the caller's own dict/list order -- so which account's `ltp` is
+    kept for a given FUT symbol (when two accounts somehow disagree on
+    it) is deterministic too, not just the anchor SYMBOL choice
+    `_select_anchor_future_symbol()` makes afterward."""
+    from backend.api.algo.derivatives import parse_tradingsymbol, is_mcx_underlying
+
+    curve_legs: list[dict] = []
+    fut_ltp_by_symbol: dict[str, float] = {}
+    opt_symbols: list[str] = []
+    strikes: list[float] = []
+    root: Optional[str] = None
+
+    for leg in sorted(legs, key=lambda l: (str(l.get("account") or ""), str(l.get("symbol") or ""))):
+        qty = int(leg.get("qty") or 0)
+        if qty == 0:
+            continue
+        try:
+            parsed = parse_tradingsymbol(leg.get("symbol") or "")
+        except Exception:
+            parsed = None
+        if not parsed:
+            continue  # equity or unparseable -- never on a payoff curve
+        if root is None:
+            root = str(parsed.get("root") or "").upper()
+        entry_price = float(leg.get("avg_cost") or 0.0)
+        symbol = str(leg.get("symbol") or "").upper()
+        if parsed.get("kind") == "fut":
+            curve_legs.append({"kind": "fut", "qty": qty, "entry_price": entry_price})
+            leg_ltp = float(leg.get("ltp") or 0.0)
+            if leg_ltp and symbol not in fut_ltp_by_symbol:
+                fut_ltp_by_symbol[symbol] = leg_ltp
+        else:
+            strike = float(parsed.get("strike") or 0.0)
+            strikes.append(strike)
+            opt_symbols.append(symbol)
+            curve_legs.append({
+                "kind": "opt",
+                "qty": qty,
+                "entry_price": entry_price,
+                "strike": strike,
+                "opt_type": parsed.get("opt_type"),
+                "is_mcx": is_mcx_underlying(str(parsed.get("root") or "")),
+                # T_years / sigma deliberately omitted -- eval_T=None
+                # never consults them for expiry_value.
+            })
+
+    return _ClassifiedCurveLegs(curve_legs, fut_ltp_by_symbol, opt_symbols, strikes, root or "")
+
+
+def _resolve_curve_spot(classified: _ClassifiedCurveLegs) -> tuple[Optional[float], bool]:
+    """Pick the spot price (and whether it's a REAL FUT-ltp-anchored
+    value vs a chart-centring strike average) for one frame's curve.
+    See `_select_anchor_future_symbol()`'s docstring for the anchor
+    rule. Returns `(None, False)` when there's nothing to anchor on at
+    all (no FUT leg and no option strikes -- callers treat that as
+    "nothing renderable")."""
+    anchor_symbol = _select_anchor_future_symbol(
+        classified.root, list(classified.fut_ltp_by_symbol),
+        list(dict.fromkeys(classified.opt_symbols)),
+    )
+    fut_ltp = classified.fut_ltp_by_symbol.get(anchor_symbol) if anchor_symbol else None
+
+    if fut_ltp is not None and fut_ltp > 0:
+        return fut_ltp, True
+    if classified.strikes:
+        # Chart-centring convenience only -- never claimed as a real spot.
+        return sum(classified.strikes) / len(classified.strikes), False
+    return None, False
+
+
 def render_frame_curve(legs: list[dict]) -> Optional[dict]:
     """Build one frame's at-expiry payoff curve from its leg list.
 
@@ -771,58 +1052,29 @@ def render_frame_curve(legs: list[dict]) -> Optional[dict]:
     docstring's "No fabricated historical volatility" section. Only
     `expiry_value` is ever read from its output; `today_value` (which
     depends on `DEFAULT_IV`) is deliberately never touched.
+
+    When more than one distinct FUT contract is present -- whether from
+    a single account's own calendar spread or from combining more than
+    one account's legs (see module docstring's "Multi-account
+    combining" section) -- the spot anchor is resolved via
+    `_select_anchor_future_symbol()`, never by "whichever FUT leg
+    iterated last" (see that function's docstring). Leg classification
+    and spot resolution are split into `_classify_curve_legs()` /
+    `_resolve_curve_spot()` purely to keep this function itself under
+    the complexity gate -- no behavioural seam at that split.
     """
-    from backend.api.algo.derivatives import (
-        parse_tradingsymbol, multileg_payoff_curve, is_mcx_underlying,
-    )
+    from backend.api.algo.derivatives import multileg_payoff_curve
 
-    curve_legs: list[dict] = []
-    fut_ltp: Optional[float] = None
-    strikes: list[float] = []
-
-    for leg in legs:
-        qty = int(leg.get("qty") or 0)
-        if qty == 0:
-            continue
-        try:
-            parsed = parse_tradingsymbol(leg.get("symbol") or "")
-        except Exception:
-            parsed = None
-        if not parsed:
-            continue  # equity or unparseable -- never on a payoff curve
-        entry_price = float(leg.get("avg_cost") or 0.0)
-        if parsed.get("kind") == "fut":
-            curve_legs.append({"kind": "fut", "qty": qty, "entry_price": entry_price})
-            leg_ltp = float(leg.get("ltp") or 0.0)
-            if leg_ltp:
-                fut_ltp = leg_ltp
-        else:
-            strike = float(parsed.get("strike") or 0.0)
-            strikes.append(strike)
-            curve_legs.append({
-                "kind": "opt",
-                "qty": qty,
-                "entry_price": entry_price,
-                "strike": strike,
-                "opt_type": parsed.get("opt_type"),
-                "is_mcx": is_mcx_underlying(str(parsed.get("root") or "")),
-                # T_years / sigma deliberately omitted -- eval_T=None
-                # never consults them for expiry_value.
-            })
-
-    if not curve_legs:
+    classified = _classify_curve_legs(legs)
+    if not classified.curve_legs:
         return None
 
-    spot_is_real = fut_ltp is not None and fut_ltp > 0
-    if spot_is_real:
-        spot = fut_ltp
-    elif strikes:
-        spot = sum(strikes) / len(strikes)  # chart-centring convenience only
-    else:
+    spot, spot_is_real = _resolve_curve_spot(classified)
+    if spot is None:
         return None
 
     curve = multileg_payoff_curve(
-        curve_legs, S=spot, span_pct=SPOT_SPAN_PCT, points=CURVE_POINTS, eval_T=None,
+        classified.curve_legs, S=spot, span_pct=SPOT_SPAN_PCT, points=CURVE_POINTS, eval_T=None,
     )
     if not curve:
         return None
@@ -830,7 +1082,7 @@ def render_frame_curve(legs: list[dict]) -> Optional[dict]:
         "spot": spot,
         "spot_is_real": spot_is_real,
         "curve": [{"spot": c["spot"], "expiry_value": c["expiry_value"]} for c in curve],
-        "active_legs": len(curve_legs),
+        "active_legs": len(classified.curve_legs),
     }
 
 

@@ -352,6 +352,27 @@ def mask_account(s: str) -> str:
     return _scalar_mask(s)
 
 
+def is_account_registered(account: str) -> bool:
+    """True iff `account` currently has its own entry in the live mask
+    registry (i.e. `register_accounts()` processed it as part of the
+    real, current broker-account roster).
+
+    A REGISTERED account's mask is guaranteed unique across every
+    OTHER registered account — that is the entire point of
+    `register_accounts()`'s ordinal-disambiguation algorithm (`D1####`
+    vs `D2####` etc). An UNREGISTERED account falls back to
+    `_scalar_mask()`, which has no such guarantee: it can
+    coincidentally collide with ANY other unregistered account's mask
+    (e.g. both `ZZ0001` and `ZZ0002` scalar-mask to `ZZ####`).
+
+    Callers that need to know whether `mask_account(account)` is safe
+    to use as a UNIQUE lookup key — e.g. filtering a table that only
+    ever stores the masked form, never the raw account, such as
+    `BrokerPnlHistory.account` — should check this FIRST and fail safe
+    (skip attribution, never guess) when it's False."""
+    return bool(account) and account in _REGISTRY
+
+
 def unmask_account(masked: str) -> str:
     """Reverse of `mask_account()` — resolves an already-masked string
     (e.g. 'Z1####') back to the real account code (e.g. 'ZG0790') via
