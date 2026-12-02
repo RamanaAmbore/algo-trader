@@ -35,6 +35,31 @@ Five quality dimensions:
                 "no value" case is checked with `is None`, never a bare
                 falsy/0.0 comparison, and the msgspec round-trip checks
                 the literal JSON bytes carry `null`, never `0`.
+
+AMENDED 2026-12-01 — the HTTP DISPLAY path was redesigned; the classes
+below split into two groups accordingly:
+
+  - `TestPublishAndReadRoundTrip`, `TestSimAndReplayNeverPublish`,
+    `TestPartialOutageAndEmptyPositionRowsFreezeToLastGood`,
+    `TestGenuineNoneValuePublishesAsNone`,
+    `TestStaleCacheFromPriorSessionReadsNone`, `TestObservabilityLogging`
+    all test `agent_engine.py`'s `_publish_live_theo_daily_loss()` /
+    `get_live_theoretical_daily_loss()` / `_LIVE_THEO_DAILY_LOSS_CACHE`
+    DIRECTLY — these are the SEPARATE, untouched `loss-positions-total`
+    loss-guard feature's own machinery (still called from
+    `agent_engine.run_cycle()` for the guard's own purposes) and remain
+    fully valid, unchanged, and green.
+  - `TestRouteWrapperNeverRaises` tested `routes/positions.py:_live_
+    theoretical_daily_loss()`, the HTTP-display wrapper around the above
+    cache — that wrapper is REMOVED (the route no longer reads the
+    process-memory cache at all; see `positions.py`'s own module comment
+    above `_enrich_theoretical_day_pnl`). Removed below accordingly. The
+    new per-row `PositionRow.theoretical_day_pnl` field's own tests live
+    in `test_positions_theoretical_day_pnl_per_row.py`.
+  - `TestSchemaNullSafety` tests the KEPT `PositionsResponse.
+    theoretical_daily_loss` schema field directly (still present —
+    `positions_helpers.py:_apply_trader_scope()` still references it —
+    just no longer populated by this route) and remains valid.
 """
 from __future__ import annotations
 
@@ -269,25 +294,17 @@ class TestStaleCacheFromPriorSessionReadsNone:
         assert ae.get_live_theoretical_daily_loss(now) is None
 
 
-class TestRouteWrapperNeverRaises:
-    """`routes/positions.py:_live_theoretical_daily_loss()` must never
-    500 (or blank) the whole positions response over a problem with this
-    one optional field."""
-
-    def test_wrapper_returns_none_on_import_or_call_failure(self, monkeypatch):
-        from backend.api.routes import positions as pos_route
-
-        def _boom(now):
-            raise RuntimeError("simulated failure")
-
-        monkeypatch.setattr(ae, "get_live_theoretical_daily_loss", _boom)
-        assert pos_route._live_theoretical_daily_loss(datetime(2026, 10, 28)) is None
-
-    def test_wrapper_returns_real_value_on_success(self, monkeypatch):
-        from backend.api.routes import positions as pos_route
-
-        monkeypatch.setattr(ae, "get_live_theoretical_daily_loss", lambda now: -42.5)
-        assert pos_route._live_theoretical_daily_loss(datetime(2026, 10, 28)) == -42.5
+# `TestRouteWrapperNeverRaises` REMOVED 2026-12-01 — it tested
+# `routes/positions.py:_live_theoretical_daily_loss()`, the HTTP-display
+# wrapper around `agent_engine.get_live_theoretical_daily_loss()`. That
+# wrapper no longer exists: the route was redesigned to compute a
+# per-row `theoretical_day_pnl` fresh from durable data instead of
+# reading this process-memory cache (see `positions.py`'s own module
+# comment above `_enrich_theoretical_day_pnl`, and `schemas.py`'s
+# `PositionsResponse.theoretical_daily_loss` field docstring). The new
+# field's never-raise contract is covered by
+# `test_positions_theoretical_day_pnl_per_row.py`'s own
+# `TestEnrichmentNeverRaises`.
 
 
 class TestSchemaNullSafety:

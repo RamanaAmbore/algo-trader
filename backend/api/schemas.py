@@ -284,6 +284,38 @@ class PositionRow(msgspec.Struct):
     # treating base_pnl=0 as confirmed, which would silently show this
     # position's full LIFETIME P&L as if it were TODAY's P&L.
     baseline_stale: bool = False
+    # Per-leg THEORETICAL Day P&L move — a frozen-vol Black-Scholes/
+    # Black-76 reprice (options) or a raw basis move (futures) since
+    # this leg's own prior-session settlement close (`prev_close` above),
+    # isolating the pure spot+time-decay component from implied-vol-change
+    # noise. 2026-12-01 redesign — replaces the old portfolio-wide
+    # `PositionsResponse.theoretical_daily_loss` aggregate (see that
+    # field's own comment below), which lived in a process-memory cache
+    # populated only by a live background tick and was therefore `None`
+    # across a restart and for the entire closed overnight/weekend
+    # window. This field is computed FRESH on every request, by
+    # `routes/positions.py:_enrich_theoretical_day_pnl()`, from durable
+    # `daily_book`/`ohlcv_daily` data only — never a live-tick-only cache
+    # — the same restart-proof, closed-hours-correct pattern the
+    # derivatives Payoff chart's own theoretical reprice already uses.
+    # The frontend sums this across rows itself; there is no longer a
+    # pre-aggregated portfolio-wide value on the wire.
+    #
+    # `None` (never 0.0, missing-vs-zero convention) for:
+    #   - a flat (quantity == 0) or non-F&O row,
+    #   - a row whose own `prev_close` isn't yet resolved (position opened
+    #     today / cold-boot first day),
+    #   - an OPTION leg whose underlying's own baseline close can't be
+    #     resolved by ANY tier (not held as a sibling position/holding in
+    #     this same batch, no `daily_book` row, no `ohlcv_daily` row), or
+    #   - an OPTION leg whose implied-vol calibration at baseline doesn't
+    #     reconcile (`agent_engine._theo_baseline_reconciles` — the same
+    #     guard the SEPARATE, untouched `loss-positions-total` guard
+    #     feature already uses for its own baseline capture).
+    # Never a silently-fabricated 0 — a leg that can't be theoretically
+    # repriced is reported unavailable, same convention as
+    # `prev_settlement_pnl` and `underlying_ltp` above.
+    theoretical_day_pnl: Optional[float] = None
 
 
 class PositionsSummaryRow(msgspec.Struct):
@@ -330,18 +362,25 @@ class PositionsResponse(msgspec.Struct):
     # Symbol-level (across accounts) rollup — parallel to `summary`.
     # See PositionsSymbolSummaryRow docstring.
     symbol_summary: list[PositionsSymbolSummaryRow] = []
-    # Portfolio-wide THEORETICAL Day P&L move across the whole F&O book —
-    # a frozen-vol Black-Scholes/Black-76 reprice since this morning's
-    # per-session baseline (the SAME computation `loss-positions-total`'s
-    # leaf 3, `theoretical_daily_loss`, already uses — see `agent_engine.
-    # get_live_theoretical_daily_loss()` / `grammar._portfolio_theoretical_
-    # loss_daily()`). Distinct from `summary`'s raw/actual Day P&L: this is
-    # what today's P&L WOULD be if only spot/time had moved since the
-    # baseline, with implied vol held frozen. SIGNED like any P&L value —
-    # positive is a theoretical GAIN despite the "loss" name upstream.
-    # `None` (never 0.0, missing-vs-zero convention) whenever no live tick
-    # has published a value yet, the published tick belongs to a prior
-    # trading session, or the book holds no F&O underlying at all.
+    # DEPRECATED — no longer populated by `routes/positions.py` (2026-12-01
+    # redesign). Historically a portfolio-wide THEORETICAL Day P&L
+    # aggregate sourced from `agent_engine.get_live_theoretical_daily_
+    # loss()`, a process-memory cache populated only by a live background
+    # tick — meaning it was `None` across every restart and for the
+    # entire closed overnight/weekend window (every OTHER NavStrip value
+    # is computed fresh per request from durable data; this field was the
+    # one restart-fragile exception). Replaced by the per-row
+    # `PositionRow.theoretical_day_pnl` field (see its own docstring) —
+    # the frontend now sums that across rows instead of reading a
+    # pre-aggregated value here.
+    #
+    # The field itself is KEPT (not removed) purely because
+    # `positions_helpers.py:_apply_trader_scope()` still references it
+    # (nulls it for trader-scoped responses, since a firm-wide aggregate
+    # would otherwise leak other accounts' F&O book to a scoped trader) —
+    # removing the field would break that unrelated, already-correct
+    # masking logic. Always `None` from this route going forward; a
+    # caller must not rely on it.
     theoretical_daily_loss: Optional[float] = None
 
 
