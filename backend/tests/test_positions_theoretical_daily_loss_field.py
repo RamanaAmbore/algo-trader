@@ -322,3 +322,121 @@ class TestSchemaNullSafety:
             stale_accounts=["ACC1"], symbol_summary=[],
         )
         assert resp.theoretical_daily_loss is None
+
+
+class TestObservabilityLogging:
+    """Purely additive INFO-level logging on the silent-null branches
+    (2026-12-01) — makes a NavStrip "Theoretical Day P&L" slot stuck on
+    "—" diagnosable from prod logs alone (`grep "\\[THEO-DAILY-LOSS\\]"`).
+    `ae.logger` has `propagate=False` (see `ramboq_logger.get_logger`'s
+    own docstring), so `caplog` never sees it — patch the logger method
+    directly instead, same pattern `test_actions_agent_kind_context.py`
+    uses for `emit_log`'s own log-line assertions."""
+
+    def test_sim_mode_tick_logs_the_skip_reason(self, monkeypatch):
+        lines = []
+        monkeypatch.setattr(
+            ae.logger, "info", lambda *a, **k: lines.append((a, k)),
+        )
+        now1 = datetime(2026, 10, 28, 10, 0, 0)
+        alert_state, rows, spot_prices, now = _decay_fixture(now1)
+        ae._publish_live_theo_daily_loss(
+            alert_state=alert_state, now=now, position_rows=rows,
+            spot_prices=spot_prices, sum_positions=None,
+            sim_mode=True, replay_mode=False,
+        )
+        assert any(
+            "[THEO-DAILY-LOSS]" in a[0] and "skipped this tick" in a[0]
+            for a, _k in lines
+        )
+
+    def test_replay_mode_tick_logs_the_skip_reason(self, monkeypatch):
+        lines = []
+        monkeypatch.setattr(
+            ae.logger, "info", lambda *a, **k: lines.append((a, k)),
+        )
+        now1 = datetime(2026, 10, 28, 10, 0, 0)
+        alert_state, rows, spot_prices, now = _decay_fixture(now1)
+        ae._publish_live_theo_daily_loss(
+            alert_state=alert_state, now=now, position_rows=rows,
+            spot_prices=spot_prices, sum_positions=None,
+            sim_mode=False, replay_mode=True,
+        )
+        assert any("[THEO-DAILY-LOSS]" in a[0] for a, _k in lines)
+
+    def test_empty_position_rows_logs_the_outage_skip(self, monkeypatch):
+        lines = []
+        monkeypatch.setattr(
+            ae.logger, "info", lambda *a, **k: lines.append((a, k)),
+        )
+        now = datetime(2026, 10, 28, 10, 0, 0)
+        ae._publish_live_theo_daily_loss(
+            alert_state={}, now=now, position_rows=[],
+            spot_prices={}, sum_positions=None,
+            sim_mode=False, replay_mode=False,
+        )
+        assert any(
+            "[THEO-DAILY-LOSS]" in a[0] and "no position_rows" in (a[1] if len(a) > 1 else "")
+            for a, _k in lines
+        )
+
+    def test_partial_outage_flagged_sum_positions_logs_the_skip(self, monkeypatch):
+        import pandas as pd
+        lines = []
+        monkeypatch.setattr(
+            ae.logger, "info", lambda *a, **k: lines.append((a, k)),
+        )
+        now1 = datetime(2026, 10, 28, 10, 0, 0)
+        alert_state, rows, spot_prices, now = _decay_fixture(now1)
+        flagged = pd.DataFrame([{'account': 'TOTAL'}])
+        flagged.attrs['partial_outage'] = True
+        ae._publish_live_theo_daily_loss(
+            alert_state=alert_state, now=now, position_rows=rows,
+            spot_prices=spot_prices, sum_positions=flagged,
+            sim_mode=False, replay_mode=False,
+        )
+        assert any(
+            "[THEO-DAILY-LOSS]" in a[0] and "partial-outage" in (a[1] if len(a) > 1 else "")
+            for a, _k in lines
+        )
+
+    def test_reprice_exception_logs_the_skip_with_the_exception(self, monkeypatch):
+        lines = []
+        monkeypatch.setattr(
+            ae.logger, "info", lambda *a, **k: lines.append((a, k)),
+        )
+        now1 = datetime(2026, 10, 28, 10, 0, 0)
+        alert_state, rows, spot_prices, now = _decay_fixture(now1)
+        monkeypatch.setattr(
+            g, "_portfolio_theoretical_loss_daily",
+            lambda ctx: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        ae._publish_live_theo_daily_loss(
+            alert_state=alert_state, now=now, position_rows=rows,
+            spot_prices=spot_prices, sum_positions=None,
+            sim_mode=False, replay_mode=False,
+        )
+        assert any(
+            "[THEO-DAILY-LOSS]" in a[0] and "reprice exception" in a[0]
+            for a, _k in lines
+        )
+
+    def test_stale_session_rollover_logs_the_reason(self, monkeypatch):
+        lines = []
+        monkeypatch.setattr(
+            ae.logger, "info", lambda *a, **k: lines.append((a, k)),
+        )
+        now1 = datetime(2026, 10, 28, 10, 0, 0)
+        alert_state, rows, spot_prices, now = _decay_fixture(now1)
+        ae._publish_live_theo_daily_loss(
+            alert_state=alert_state, now=now, position_rows=rows,
+            spot_prices=spot_prices, sum_positions=None,
+            sim_mode=False, replay_mode=False,
+        )
+        next_session_now = now + timedelta(days=2)
+        out = ae.get_live_theoretical_daily_loss(next_session_now)
+        assert out is None
+        assert any(
+            "[THEO-DAILY-LOSS]" in a[0] and "stale cache" in a[0]
+            for a, _k in lines
+        )

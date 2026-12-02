@@ -2134,6 +2134,9 @@ class TestSyncMarkerPersistence:
     @pytest.mark.asyncio
     async def test_load_last_synced_through_returns_none_when_unset(self, monkeypatch):
         monkeypatch.setattr(
+            "backend.shared.helpers.settings.reload_cache", AsyncMock(),
+        )
+        monkeypatch.setattr(
             "backend.shared.helpers.settings.get_string", lambda key, default="": default,
         )
         assert await mod.load_last_synced_through() is None
@@ -2141,10 +2144,67 @@ class TestSyncMarkerPersistence:
     @pytest.mark.asyncio
     async def test_load_last_synced_through_parses_stored_iso_date(self, monkeypatch):
         monkeypatch.setattr(
+            "backend.shared.helpers.settings.reload_cache", AsyncMock(),
+        )
+        monkeypatch.setattr(
             "backend.shared.helpers.settings.get_string",
             lambda key, default="": "2026-11-20" if key == mod._SYNC_MARKER_KEY else default,
         )
         assert await mod.load_last_synced_through() == date(2026, 11, 20)
+
+    @pytest.mark.asyncio
+    async def test_load_last_synced_through_reloads_the_settings_cache_first(self, monkeypatch):
+        """Fixed 2026-12-01 — this script runs as a fresh OS subprocess on
+        every invocation, so it must reload the in-process settings cache
+        from the DB BEFORE reading the marker, or it always sees an empty
+        cache regardless of what a previous day's (different) process
+        already persisted — see `should_sync_today()`'s own consumer,
+        which otherwise treats every lookback-window trigger as still due
+        and re-logs into Kite Console every single day."""
+        reload_mock = AsyncMock()
+        monkeypatch.setattr("backend.shared.helpers.settings.reload_cache", reload_mock)
+        monkeypatch.setattr(
+            "backend.shared.helpers.settings.get_string",
+            lambda key, default="": "2026-11-20" if key == mod._SYNC_MARKER_KEY else default,
+        )
+        await mod.load_last_synced_through()
+        reload_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_fresh_process_sees_a_marker_written_by_a_different_earlier_process(self):
+        """End-to-end regression test for the cross-subprocess bug: a
+        brand-new process's `_CACHE` is empty (never populated by the
+        process that wrote the marker on a prior day). Mocks only the DB
+        session — drives the REAL `reload_cache()` + `get_string()`
+        machinery through `load_last_synced_through()` — to prove the
+        marker is actually visible after this simulated fresh-process
+        read, not merely that `reload_cache` was called."""
+        from backend.shared.helpers import settings as settings_mod
+
+        settings_mod._CACHE.clear()
+
+        fake_row = MagicMock(key=mod._SYNC_MARKER_KEY, value="2026-11-20")
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = [fake_row]
+        fake_session = AsyncMock()
+        fake_session.execute = AsyncMock(return_value=mock_result)
+
+        class _Ctx:
+            async def __aenter__(self):
+                return fake_session
+
+            async def __aexit__(self, *a):
+                return False
+
+        try:
+            with patch("backend.api.database.async_session", lambda: _Ctx()):
+                out = await mod.load_last_synced_through()
+            assert out == date(2026, 11, 20), (
+                "a fresh process must see a marker a DIFFERENT, earlier "
+                "process wrote to the DB"
+            )
+        finally:
+            settings_mod._CACHE.clear()
 
     @pytest.mark.asyncio
     async def test_mark_synced_through_calls_set_string_with_the_marker_key(self, monkeypatch):
@@ -2642,6 +2702,9 @@ class TestCollectRecentFoExpiryDates:
 class TestLoadLastSyncedThroughEdgeCase:
     @pytest.mark.asyncio
     async def test_invalid_stored_date_returns_none(self, monkeypatch):
+        monkeypatch.setattr(
+            "backend.shared.helpers.settings.reload_cache", AsyncMock(),
+        )
         monkeypatch.setattr(
             "backend.shared.helpers.settings.get_string",
             lambda key, default="": "not-a-date",

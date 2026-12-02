@@ -636,6 +636,16 @@ async def _apply_trader_scope(
         # useful signal).
         stale_accounts=[a for a in resp.stale_accounts
                          if str(a).upper() in allowed_set],
+        # `theoretical_daily_loss` is a FIRM-WIDE (all-accounts) aggregate
+        # — `agent_engine.get_live_theoretical_daily_loss()` has no
+        # per-account breakdown at all. Passing it through unscoped would
+        # leak every other account's F&O book's theoretical move to a
+        # trader confined to a subset of accounts, right next to their
+        # own correctly-scoped Day P&L. There is no correct way to narrow
+        # it to `allowed_set`, so — per this codebase's missing-vs-zero
+        # convention — it is always `None` for a trader-scoped response,
+        # never a fabricated 0 and never the unscoped firm-wide value.
+        theoretical_daily_loss=None,
     )
 
 

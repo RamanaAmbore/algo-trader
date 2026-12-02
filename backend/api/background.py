@@ -882,13 +882,24 @@ def _resolve_spot_prices(df_positions: pd.DataFrame) -> dict[str, float]:
         return {}
     underlyings = _bg_build_underlying_keys(df_positions)
     if not underlyings:
+        # Observability (2026-12-01): was silent. Visible at INFO so a
+        # NavStrip "Theoretical Day P&L" slot stuck on "—" despite real
+        # F&O positions held is diagnosable from logs alone.
+        logger.info(
+            "[SPOT-PRICES] no F&O underlyings resolved from df_positions — "
+            "theoretical loss features will show null this tick"
+        )
         return {}
     try:
         from backend.brokers.registry import get_market_data_broker
         broker = get_market_data_broker()
         resp = broker.ltp(list(underlyings.values())) or {}
     except Exception as e:
-        logger.debug(f"_resolve_spot_prices: broker.ltp failed: {e}")
+        # Observability (2026-12-01): raised from DEBUG to INFO — a
+        # grammar-resolver reprice failure downstream of this is otherwise
+        # undiagnosable from prod logs (INFO floor), since DEBUG is never
+        # written there.
+        logger.info(f"[SPOT-PRICES] _resolve_spot_prices: broker.ltp failed: {e}")
         return {}
     return _bg_extract_ltp_from_resp(underlyings, resp)
 

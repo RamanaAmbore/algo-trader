@@ -1785,7 +1785,22 @@ def should_sync_today(today_ist: date, trigger_dates: "set[date]",
 
 
 async def load_last_synced_through() -> "date | None":
-    from backend.shared.helpers.settings import get_string
+    """Reads the persisted "synced through" marker.
+
+    Fixed 2026-12-01 — this script runs as a FRESH OS subprocess on every
+    invocation (`python -m scripts.kite_console_pnl_sync`, spawned daily
+    from `background.py:_run_pnl_sync_step()`), so `get_string()`'s
+    in-process `_CACHE` is always empty here: a marker written by
+    YESTERDAY's subprocess (a completely different process) is invisible
+    to today's process until explicitly reloaded from the DB. Without
+    this, `should_sync_today()` always received `last_synced_through=None`,
+    so it treated EVERY trigger date inside the lookback window as still
+    due — meaning the real Playwright browser login to Kite Console ran
+    every single day instead of only after a genuine NFO/MCX expiry.
+    `reload_cache()` is one cheap SELECT against the `settings` table —
+    safe to call once per script invocation."""
+    from backend.shared.helpers.settings import get_string, reload_cache
+    await reload_cache()
     raw = get_string(_SYNC_MARKER_KEY, "")
     if not raw:
         return None

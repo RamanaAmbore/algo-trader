@@ -1220,3 +1220,95 @@ class TestApplyTraderScopeStaleAccounts:
         assert [r.account for r in out.rows] == ["ZG0790"]
         assert {s.account for s in out.summary} == {"ZG0790", "TOTAL"}
         assert out.stale_accounts == ["ZG0790"]
+
+
+class TestApplyTraderScopeTheoreticalDailyLossMasking:
+    """`theoretical_daily_loss` is a FIRM-WIDE (all-accounts) aggregate
+    with no per-account breakdown — `_apply_trader_scope` must null it
+    out rather than pass the unscoped firm-wide value through to a
+    trader confined to a subset of accounts (2026-12-01 security fix)."""
+
+    @pytest.mark.asyncio
+    async def test_nonzero_value_is_nulled_for_a_trader_scoped_response(
+        self, monkeypatch,
+    ):
+        from backend.api.routes import positions_helpers
+        from backend.api.schemas import PositionsResponse
+
+        async def _fake_scope(request):
+            return (["ZG0790"], [1])
+
+        monkeypatch.setattr(
+            positions_helpers, "user_scope_for_connection", _fake_scope,
+        )
+
+        resp = PositionsResponse(
+            rows=[], summary=[], refreshed_at="2026-12-01T00:00:00Z",
+            theoretical_daily_loss=-123456.0,
+        )
+        out = await positions_helpers._apply_trader_scope(resp, request=object())
+
+        assert out.theoretical_daily_loss is None, (
+            "a trader-scoped response must never leak the firm-wide "
+            "theoretical_daily_loss aggregate"
+        )
+
+    @pytest.mark.asyncio
+    async def test_already_none_value_stays_none(self, monkeypatch):
+        """Regardless of the input response's own value (including an
+        already-None one — the genuine 'no F&O book' or 'no tick yet'
+        answer), the trader-scoped output is always None."""
+        from backend.api.routes import positions_helpers
+        from backend.api.schemas import PositionsResponse
+
+        async def _fake_scope(request):
+            return (["ZG0790"], [1])
+
+        monkeypatch.setattr(
+            positions_helpers, "user_scope_for_connection", _fake_scope,
+        )
+
+        resp = PositionsResponse(
+            rows=[], summary=[], refreshed_at="2026-12-01T00:00:00Z",
+            theoretical_daily_loss=None,
+        )
+        out = await positions_helpers._apply_trader_scope(resp, request=object())
+
+        assert out.theoretical_daily_loss is None
+
+    @pytest.mark.asyncio
+    async def test_rows_and_summary_scoping_unaffected(self, monkeypatch):
+        """Regression guard — the theoretical_daily_loss nulling must not
+        disturb the existing rows/summary/stale_accounts scoping."""
+        from backend.api.routes import positions_helpers
+        from backend.api.schemas import PositionRow, PositionsSummaryRow, PositionsResponse
+
+        async def _fake_scope(request):
+            return (["ZG0790"], [1])
+
+        monkeypatch.setattr(
+            positions_helpers, "user_scope_for_connection", _fake_scope,
+        )
+
+        allowed_row = PositionRow(
+            account="ZG0790", tradingsymbol="RELIANCE", exchange="NSE",
+            product="CNC", quantity=10, average_price=100.0, pnl=50.0,
+        )
+        other_row = PositionRow(
+            account="DH6847", tradingsymbol="TCS", exchange="NSE",
+            product="CNC", quantity=5, average_price=200.0, pnl=10.0,
+        )
+        resp = PositionsResponse(
+            rows=[allowed_row, other_row],
+            summary=[
+                PositionsSummaryRow(account="ZG0790", pnl=50.0),
+                PositionsSummaryRow(account="DH6847", pnl=10.0),
+            ],
+            refreshed_at="2026-12-01T00:00:00Z",
+            theoretical_daily_loss=-999.0,
+        )
+        out = await positions_helpers._apply_trader_scope(resp, request=object())
+
+        assert [r.account for r in out.rows] == ["ZG0790"]
+        assert {s.account for s in out.summary} == {"ZG0790"}
+        assert out.theoretical_daily_loss is None

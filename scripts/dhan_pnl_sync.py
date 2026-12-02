@@ -94,12 +94,20 @@ the same `task_markers` settings category
 marker — see `load_dhan_last_synced_through()` / `mark_dhan_synced_through()`),
 falling back to `_DEFAULT_BACKFILL_START` on this process's first-ever run.
 A bare invocation with no flags at all — the shape the daily scheduled job
-runs — is therefore always safe: it never re-pulls an already-covered
-range, and a multi-day gap since the last marker (a missed run) is bridged
-in one go. `--mode backfill` is the explicit, marker-IGNORING one-time full
-pull; it still advances the marker on success (an efficiency fix mirroring
-the Kite Console script's own backfill branch). The marker is deliberately
-NOT advanced by a `--ledger-only`/`--trades-only` (partial) run — see
+runs — is therefore always safe: it never PERMANENTLY skips a day, and a
+multi-day gap since the last marker (a missed run) is bridged in one go.
+The marker itself is only ever advanced through `end - 1 day`, never
+`end` (see the comment at the `mark_dhan_synced_through()` call site in
+`main()` for why `end` defaults to `today`, a session not yet complete
+when this job runs) — so a bare daily run DOES deliberately re-pull one
+already-synced day (yesterday, from the prior run's own perspective) on
+top of today's still-mostly-empty one every single time; the ingest/
+upsert path is idempotent, so this costs an extra round-trip, never a
+duplicate. `--mode backfill` is the explicit, marker-IGNORING one-time
+full pull; it still advances the marker (through the same `end - 1 day`
+rule) on success (an efficiency fix mirroring the Kite Console script's
+own backfill branch). The marker is deliberately NOT advanced by a
+`--ledger-only`/`--trades-only` (partial) run — see
 `_dhan_full_run_succeeded()`'s own docstring. Reconciliation above now also
 runs on a successful `sync`-mode run, not only `backfill` (same gate:
 `exit_code == 0 and not args.ledger_only`).
@@ -198,13 +206,24 @@ _DHAN_SYNC_MARKER_KEY = "task_markers.dhan_pnl_sync_last_synced_date"
 
 
 async def load_dhan_last_synced_through() -> "date | None":
-    """Pure read (no DB I/O — `get_string()` reads the in-process settings
-    cache) of the persisted "synced through" marker. Returns `None` when no
+    """Reads the persisted "synced through" marker. Returns `None` when no
     marker row exists yet (this process's first-ever `--mode sync` run, or
     a value that fails to parse as an ISO date) — a `None` is the SAFE
     "never synced before" signal, resolved by the caller to
-    `_DEFAULT_BACKFILL_START`, never to an error."""
-    from backend.shared.helpers.settings import get_string
+    `_DEFAULT_BACKFILL_START`, never to an error.
+
+    Fixed 2026-12-01 — this script runs as a FRESH OS subprocess on every
+    invocation (`python -m scripts.dhan_pnl_sync`, spawned daily from
+    `background.py:_run_pnl_sync_step()`), so `get_string()`'s in-process
+    `_CACHE` is always empty here: a marker written by YESTERDAY's
+    subprocess (a completely different process) is invisible to today's
+    process until explicitly reloaded from the DB. Without this, every
+    daily run silently fell back to "never synced before" and re-pulled
+    the entire history from `_DEFAULT_BACKFILL_START` forever. `reload_cache()`
+    is one cheap SELECT against the `settings` table — safe to call once
+    per script invocation."""
+    from backend.shared.helpers.settings import get_string, reload_cache
+    await reload_cache()
     raw = get_string(_DHAN_SYNC_MARKER_KEY, "")
     if not raw:
         return None
@@ -1071,10 +1090,16 @@ async def main(argv: "list[str] | None" = None) -> int:
         return 0
 
     if start > end:
-        # Only reachable in 'sync' mode (an already-up-to-date marker, e.g.
-        # a second same-day run) or an operator-supplied inverted explicit
-        # range — never an error, never a silent no-op: logged, and the
-        # marker is left untouched (it already covers `end`).
+        # Only reachable with an operator-supplied inverted explicit range
+        # (an explicit `--end` earlier than the marker-derived `start`) —
+        # never an error, never a silent no-op: logged, and the marker is
+        # left untouched. NOTE (2026-12-01): a bare, no-flags second
+        # same-day 'sync' run no longer short-circuits here — the marker
+        # now advances only through `end - 1 day` (see the comment at the
+        # `mark_dhan_synced_through()` call below for why), so `start`
+        # resolves to `end` itself on a same-day rerun, not past it. That
+        # rerun harmlessly re-pulls today's still-mostly-empty range again
+        # (idempotent upsert) rather than short-circuiting — intentional.
         logger.info(
             "dhan_pnl_sync: resolved range is empty (start %s > end %s) — "
             "already synced through; nothing to do",
@@ -1138,12 +1163,25 @@ async def main(argv: "list[str] | None" = None) -> int:
     # NOT synced both surfaces, so the next full run must still re-cover
     # this exact range for whichever surface this run skipped — advancing
     # the marker here would silently let that gap slip past the next
-    # run's own `start` floor. Marks through `end`, not `today` — matches
-    # whatever range was ACTUALLY resolved (an explicit `--end` is honoured
-    # exactly, same as the Kite script marks through its own resolved
-    # `today`).
+    # run's own `start` floor.
+    #
+    # Fixed 2026-12-01 — marks through `end - 1 day`, never `end` itself.
+    # `end` defaults to `today` (see `_resolve_dhan_pull_range()`), and
+    # this job runs BEFORE today's own trading session (09:00-23:30 IST)
+    # has happened. Marking "synced through today" at e.g. 05:30 IST would
+    # make TOMORROW's default `start` resolve to `today + 1`, permanently
+    # skipping every real trade/ledger entry `today` ever produces — the
+    # marker would have certified a day as covered before that day's data
+    # existed. Under-marking by one day instead means each run harmlessly
+    # re-pulls one already-synced day (yesterday, from the PRIOR run's
+    # perspective) in addition to today's (still-empty) one; the ingest/
+    # upsert path is idempotent (`ON CONFLICT ... DO UPDATE`), so the
+    # re-pull costs an extra round-trip, never a duplicate or a double-
+    # count. This applies uniformly to both 'sync' and 'backfill' mode,
+    # and to an explicit `--end` in the past (which simply gets marked
+    # one day short of itself — safe for the same reason).
     if _dhan_full_run_succeeded(args, exit_code):
-        await mark_dhan_synced_through(end)
+        await mark_dhan_synced_through(end - timedelta(days=1))
 
     # Best-effort reconciliation summary — mirrors
     # scripts.kite_console_pnl_sync.main()'s own post-backfill gate

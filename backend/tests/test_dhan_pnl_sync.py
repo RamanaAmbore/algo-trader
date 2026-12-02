@@ -768,7 +768,8 @@ class TestDhanSyncMarkerRoundTrip:
     @pytest.mark.asyncio
     async def test_load_returns_none_when_no_marker_row_exists(self):
         from scripts.dhan_pnl_sync import load_dhan_last_synced_through, _DHAN_SYNC_MARKER_KEY
-        with patch("backend.shared.helpers.settings.get_string", return_value="") as mock_get:
+        with patch("backend.shared.helpers.settings.reload_cache", new=AsyncMock()), \
+             patch("backend.shared.helpers.settings.get_string", return_value="") as mock_get:
             out = await load_dhan_last_synced_through()
         assert out is None
         mock_get.assert_called_once_with(_DHAN_SYNC_MARKER_KEY, "")
@@ -776,16 +777,70 @@ class TestDhanSyncMarkerRoundTrip:
     @pytest.mark.asyncio
     async def test_load_parses_a_valid_iso_date(self):
         from scripts.dhan_pnl_sync import load_dhan_last_synced_through
-        with patch("backend.shared.helpers.settings.get_string", return_value="2026-11-29"):
+        with patch("backend.shared.helpers.settings.reload_cache", new=AsyncMock()), \
+             patch("backend.shared.helpers.settings.get_string", return_value="2026-11-29"):
             out = await load_dhan_last_synced_through()
         assert out == date(2026, 11, 29)
 
     @pytest.mark.asyncio
     async def test_load_returns_none_on_malformed_stored_value(self):
         from scripts.dhan_pnl_sync import load_dhan_last_synced_through
-        with patch("backend.shared.helpers.settings.get_string", return_value="not-a-date"):
+        with patch("backend.shared.helpers.settings.reload_cache", new=AsyncMock()), \
+             patch("backend.shared.helpers.settings.get_string", return_value="not-a-date"):
             out = await load_dhan_last_synced_through()
         assert out is None
+
+    @pytest.mark.asyncio
+    async def test_load_reloads_the_settings_cache_before_reading_the_marker(self):
+        """Fixed 2026-12-01 — `load_dhan_last_synced_through()` runs as a
+        fresh OS subprocess on every invocation, so it must reload the
+        in-process settings cache from the DB BEFORE reading the marker,
+        or it always sees an empty cache regardless of what a previous
+        day's (different) process already persisted."""
+        from scripts.dhan_pnl_sync import load_dhan_last_synced_through
+        with patch("backend.shared.helpers.settings.reload_cache", new=AsyncMock()) as mock_reload, \
+             patch("backend.shared.helpers.settings.get_string", return_value="2026-11-29"):
+            await load_dhan_last_synced_through()
+        mock_reload.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_fresh_process_sees_a_marker_written_by_a_different_earlier_process(self):
+        """End-to-end regression test for the cross-subprocess bug: a
+        brand-new process's `_CACHE` is empty (never populated by the
+        process that wrote the marker yesterday). Mocks only the DB
+        session — drives the REAL `reload_cache()` + `get_string()`
+        machinery through `load_dhan_last_synced_through()` — to prove
+        the marker is actually visible after this simulated fresh-process
+        read, not merely that `reload_cache` was called."""
+        from backend.shared.helpers import settings as settings_mod
+        from scripts.dhan_pnl_sync import load_dhan_last_synced_through, _DHAN_SYNC_MARKER_KEY
+
+        # Simulate a brand-new OS subprocess: the module-level cache a
+        # prior process's write would have populated is NOT inherited.
+        settings_mod._CACHE.clear()
+
+        fake_row = MagicMock(key=_DHAN_SYNC_MARKER_KEY, value="2026-11-29")
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = [fake_row]
+        fake_session = AsyncMock()
+        fake_session.execute = AsyncMock(return_value=mock_result)
+
+        class _Ctx:
+            async def __aenter__(self):
+                return fake_session
+
+            async def __aexit__(self, *a):
+                return False
+
+        try:
+            with patch("backend.api.database.async_session", lambda: _Ctx()):
+                out = await load_dhan_last_synced_through()
+            assert out == date(2026, 11, 29), (
+                "a fresh process must see a marker a DIFFERENT, earlier "
+                "process wrote to the DB"
+            )
+        finally:
+            settings_mod._CACHE.clear()
 
     @pytest.mark.asyncio
     async def test_mark_persists_under_task_markers_category(self):
@@ -899,7 +954,10 @@ class TestMainMarkerAdvancement:
         return [MagicMock(account="DH3747", client_id="1100000001")]
 
     @pytest.mark.asyncio
-    async def test_successful_full_sync_run_advances_marker_to_end(self):
+    async def test_successful_full_sync_run_advances_marker_to_end_minus_one_day(self):
+        """Fixed 2026-12-01 — marks through `end - 1 day`, never `end`
+        itself, since `end` may be `today` (a session not yet complete
+        at the time this job runs). See `main()`'s own comment."""
         from scripts.dhan_pnl_sync import main
 
         ok_outcome = MagicMock(ok=True, account="D1####", trades_ingested=1, ledger_ingested=1)
@@ -913,7 +971,7 @@ class TestMainMarkerAdvancement:
             mock_conn_cls.return_value.rebuild_from_db = AsyncMock()
             code = await main(["--end", "2026-11-30"])
         assert code == 0
-        mock_mark.assert_awaited_once_with(date(2026, 11, 30))
+        mock_mark.assert_awaited_once_with(date(2026, 11, 29))
 
     @pytest.mark.asyncio
     async def test_failed_full_sync_run_does_not_advance_marker(self):
@@ -972,7 +1030,8 @@ class TestMainMarkerAdvancement:
     @pytest.mark.asyncio
     async def test_backfill_mode_successful_run_also_advances_marker(self):
         """Mirrors the Kite Console script's own "backfill also marks the
-        marker" efficiency fix."""
+        marker" efficiency fix. Marks through `end - 1 day` (2026-12-01
+        fix), same as the 'sync' mode branch above."""
         from scripts.dhan_pnl_sync import main
 
         ok_outcome = MagicMock(ok=True, account="D1####", trades_ingested=1, ledger_ingested=1)
@@ -985,7 +1044,7 @@ class TestMainMarkerAdvancement:
             mock_conn_cls.return_value.rebuild_from_db = AsyncMock()
             code = await main(["--mode", "backfill", "--start", "2026-04-01", "--end", "2026-11-30"])
         assert code == 0
-        mock_mark.assert_awaited_once_with(date(2026, 11, 30))
+        mock_mark.assert_awaited_once_with(date(2026, 11, 29))
 
     @pytest.mark.asyncio
     async def test_already_synced_through_today_short_circuits_with_no_broker_call(self):

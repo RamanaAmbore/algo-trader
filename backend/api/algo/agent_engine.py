@@ -1021,10 +1021,28 @@ def _publish_live_theo_daily_loss(
 
     A genuine `None` from `_portfolio_theoretical_loss_daily` (the book
     holds no F&O underlying right now) DOES publish — that is a real
-    answer, not a failure, and must not be confused with "no tick yet"."""
+    answer, not a failure, and must not be confused with "no tick yet".
+
+    Observability (2026-12-01): each early-return/skip branch below logs
+    an INFO line (visible at prod's INFO floor, unlike DEBUG) so a
+    NavStrip "Theoretical Day P&L" slot stuck on "—" with real F&O
+    positions held is diagnosable from logs alone via
+    `grep "[THEO-DAILY-LOSS]"` — purely additive, no behaviour change."""
     if sim_mode or replay_mode:
+        logger.info(
+            "[THEO-DAILY-LOSS] skipped this tick: sim_mode=%s replay_mode=%s "
+            "(never publish a fabricated sim/replay baseline onto the live cache)",
+            sim_mode, replay_mode,
+        )
         return
     if not position_rows or _ae_sum_positions_partial_outage(sum_positions):
+        logger.info(
+            "[THEO-DAILY-LOSS] skipped this tick: %s — freezing to last "
+            "cached value (last computed_at=%s)",
+            "no position_rows (full outage/never-fetched)" if not position_rows
+            else "partial-outage-flagged sum_positions",
+            _LIVE_THEO_DAILY_LOSS_CACHE.get("computed_at"),
+        )
         return
     from types import SimpleNamespace
     from backend.api.algo.grammar import _portfolio_theoretical_loss_daily
@@ -1034,7 +1052,12 @@ def _publish_live_theo_daily_loss(
     )
     try:
         value = _portfolio_theoretical_loss_daily(ctx_like)
-    except Exception:
+    except Exception as exc:
+        logger.info(
+            "[THEO-DAILY-LOSS] skipped this tick: reprice exception %r — "
+            "keeping last cached value (last computed_at=%s)",
+            exc, _LIVE_THEO_DAILY_LOSS_CACHE.get("computed_at"),
+        )
         return  # never let a reprice failure clobber the last good cache
     _LIVE_THEO_DAILY_LOSS_CACHE["value"] = value
     _LIVE_THEO_DAILY_LOSS_CACHE["computed_at"] = now
@@ -1063,6 +1086,11 @@ def get_live_theoretical_daily_loss(now) -> "float | None":
     from backend.api.algo.expiry_freeze import session_date_of
     try:
         if session_date_of(computed_at) != session_date_of(now):
+            logger.info(
+                "[THEO-DAILY-LOSS] stale cache (last computed_at=%s, session "
+                "rolled over to now=%s) — returning None",
+                computed_at, now,
+            )
             return None
     except Exception:
         return None
