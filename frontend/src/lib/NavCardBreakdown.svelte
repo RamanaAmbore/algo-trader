@@ -127,10 +127,32 @@
   // leg) lands a new figure, via `setGridOption` — never a grid
   // destroy/rebuild (same convention as NavBreakdown's own row-data
   // update effects).
+  //
+  // 2026-12-02 fix (close/reopen freeze, advisor-reviewed) — `rows`/
+  // `total` MUST be read unconditionally, before the `_grid` null
+  // check, not after it. Svelte 5's `$effect` dependency tracking is
+  // derived fresh from whichever reactive values were ACTUALLY READ
+  // during a given run — not from a fixed list declared up front. The
+  // previous `if (!_grid) return;` guard sat BEFORE the `rows`/`total`
+  // reads, so on any run where `_grid` was null (e.g. right after the
+  // popup closes, when the effect above's cleanup nulls it), this
+  // effect's run touched NEITHER `rows` NOR `total` — its dependency
+  // set went empty, and an effect with zero tracked dependencies never
+  // runs again, for the lifetime of this component instance. From that
+  // point on, every later reopen's grid still got a correct INITIAL
+  // snapshot (the create-grid effect above reads `rows`/`total`
+  // untracked at creation time), but this effect — the ONLY thing that
+  // keeps the grid updating while the popup stays open — was
+  // permanently dead, so a later poll/tick landing while VIEWING a
+  // reopened popup never reached the grid. Reading `rows`/`total` into
+  // locals FIRST means every run of this effect re-subscribes to both,
+  // regardless of `_grid`'s state that run, so the effect can never
+  // starve itself of dependencies.
   $effect(() => {
+    const r = rows, t = total;
     if (!_grid) return;
-    _grid.setGridOption('rowData', rows);
-    _grid.setGridOption('pinnedBottomRowData', total ? [total] : []);
+    _grid.setGridOption('rowData', r);
+    _grid.setGridOption('pinnedBottomRowData', t ? [t] : []);
   });
 
   // Escape — shared layerStack coordinator (CLAUDE.md invariant: any

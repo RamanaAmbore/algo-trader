@@ -52,8 +52,17 @@
  *               derivatives_leg_coherence.spec.js /
  *               derivatives_pinned_column_opacity_audit.spec.js.
  *  5. UX      — the closed row's OWN element no longer carries blanket
- *               opacity (regression pin on the CSS fix itself), while its
- *               other cells (e.g. the symbol cell) still dim as before.
+ *               opacity (regression pin on the CSS fix itself); a
+ *               genuinely non-pinned cell (LTP) still dims as before,
+ *               while the sticky pinned cells (checkbox/pos-state/
+ *               symbol+account) stay fully opaque — amended 2026-12-02:
+ *               the symbol cell was ALSO dimmed by the original fix
+ *               above (it is one of the other direct children the
+ *               `:not(.cand-pin-cb)` selector still matched), which
+ *               reopened the pinned-column bleed-through bug on every
+ *               closed row (see derivatives_pinned_column_opacity_audit.spec.js);
+ *               the symbol/pos-state/account cells are now EXCLUDED from
+ *               the dim too, alongside the checkbox.
  *
  * Run:
  *   cd frontend && npx playwright test e2e/derivatives_closed_leg_checkbox_toggle.spec.js \
@@ -167,14 +176,29 @@ test.describe('Derivatives Legs grid — closed-position checkbox is a real, tog
     await expect(checkbox).toBeChecked();
 
     // ── 2. Visual fix pin — the row's OWN opacity is no longer dimmed to
-    //      0.45 (the bug); a different cell in the same row (the symbol
-    //      cell) still carries the intentional dim, so this isn't a
-    //      blanket "closed rows aren't dimmed anymore" regression. ──
+    //      0.45 (the bug); a genuinely non-pinned cell in the same row
+    //      (the LTP numeric cell) still carries the intentional dim, so
+    //      this isn't a blanket "closed rows aren't dimmed anymore"
+    //      regression. ──
     const rowOpacity = await closedRow.evaluate((el) => getComputedStyle(el).opacity);
     expect(Number(rowOpacity)).toBeCloseTo(1, 2);
 
+    const ltpCellOpacity = await closedRow.locator('.leg-ltp').first().evaluate((el) => getComputedStyle(el).opacity);
+    expect(Number(ltpCellOpacity)).toBeCloseTo(0.45, 2);
+
+    // ── 2b. 2026-12-02 fix (pinned-column bleed-through regression) —
+    //      the symbol cell is a STICKY PINNED cell whose own composited
+    //      background must stay fully opaque so a scrolled numeric cell
+    //      never shows through underneath it. The original 2026-12-01
+    //      fix dimmed it to 0.45 along with every other direct child
+    //      (minus the checkbox), which reopened that bleed-through bug on
+    //      every closed row — it must now read fully opaque, exactly
+    //      like an open row's symbol cell. Checkbox/pos-state/account are
+    //      the other pinned cells and get the identical treatment (see
+    //      derivatives_pinned_column_opacity_audit.spec.js for the full
+    //      pinned-cell opacity sweep). ──
     const symCellOpacity = await closedRow.locator('.cand-sym-acct').first().evaluate((el) => getComputedStyle(el).opacity);
-    expect(Number(symCellOpacity)).toBeCloseTo(0.45, 2);
+    expect(Number(symCellOpacity)).toBeCloseTo(1, 2);
 
     // Checkbox cell itself must not be dimmed either.
     const cbCellOpacity = await closedRow.locator('.cand-pin-cb').first().evaluate((el) => getComputedStyle(el).opacity);

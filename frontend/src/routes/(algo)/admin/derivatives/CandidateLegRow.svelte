@@ -995,7 +995,22 @@
   .cand-row.cand-closed {
     cursor: default;
   }
-  .cand-row.cand-closed > :not(.cand-pin-cb) {
+  /* 2026-12-01 fix (regression from the checkbox-affordance fix above) —
+     this selector used to dim EVERY direct child except the checkbox,
+     which includes the three other STICKY PINNED cells (pos-state /
+     symbol+account / account — the same four-class exclusion list
+     `.cand-row > span:not(...)` already uses a few rules above, for the
+     identical reason). Those cells paint an opaque composited background
+     (`grid-pin-bg` / `.cand-sym-acct`'s own three-layer composite, see
+     each cell's own comment) specifically so a scrolled numeric cell
+     never shows through underneath them — `opacity: 0.45` on a pinned
+     cell makes ITS OWN composited background 45% see-through too,
+     reopening that exact bleed-through bug on every closed row. Excluding
+     the three pinned cells here (alongside the checkbox) keeps the
+     dimmed-row visual cue entirely on the non-pinned numeric cells, which
+     is already clearly visible on its own; a closed row's pinned cells
+     now stay exactly as opaque as an open row's. */
+  .cand-row.cand-closed > :not(.cand-pin-cb):not(.cand-state-cell):not(.cand-sym-acct):not(.cand-acct-cell) {
     opacity: 0.45;
   }
   /* 2026-11-29 audit finding #5 — this state's own real background

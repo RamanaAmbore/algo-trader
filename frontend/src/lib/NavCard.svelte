@@ -238,7 +238,20 @@
       BreakdownComponent = mod.default;
     }
   }
-  function _closeBreakdown() { _bdOpen = false; }
+  // 2026-12-02 fix (audit finding — perf, secondary to the real
+  // close/reopen freeze bug fixed in NavCardBreakdown.svelte's own
+  // row-data-update effect) — clear `_bdKind` on close too, not just
+  // `_bdOpen`. Leaving `_bdKind` set after close keeps `_bdView`/
+  // `_dayPnlBreakdown`/`_realizedBreakdown`/`_unrealizedBreakdown` (all
+  // `$derived.by` keyed off `_bdKind`) needlessly live while the popup
+  // isn't even showing — every later store tick would otherwise
+  // recompute these derived chains for nothing. Clearing `_bdKind`
+  // makes `_bdView` return `null` while closed, so `rows`/`total` go
+  // idle (a stable `[]`/`null`) until the next `_openBreakdown(kind)`
+  // sets `_bdKind` again. This does NOT by itself fix the freeze — the
+  // freeze was a dead `$effect` dependency set inside
+  // NavCardBreakdown.svelte, unrelated to what value `_bdKind` holds.
+  function _closeBreakdown() { _bdOpen = false; _bdKind = null; }
   /** @param {KeyboardEvent} e */
   function _bdKeyHandler(e, kind) {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); _openBreakdown(kind); }

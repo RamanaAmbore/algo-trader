@@ -238,11 +238,18 @@ test.describe('UI fixes — mobile page-header height, no click zone, conn tab b
   test('4b. NavBreakdown M slot shows margin columns', async ({ page }) => {
     await page.goto('/pulse');
 
+    // 2026-12-02 audit fix — `Locator.isVisible()` never auto-waits
+    // regardless of a `timeout` passed to it (it's a single instant DOM
+    // check), so the previous fixed-3000ms-then-check pattern was a
+    // flaky race under parallel-worker CPU contention, not a genuine
+    // "PositionStrip absent" read — confirmed directly: this exact guard
+    // was the thing silently swallowing the fix below before it could
+    // ever run. `expect().toBeVisible()` genuinely polls/retries.
     const strip = page.locator('.ps-strip');
-    const stripVisible = await strip.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!stripVisible) {
-      console.log('[SKIP] 4b: PositionStrip not visible (market closed or no data)');
-      return;
+    try {
+      await expect(strip).toBeVisible({ timeout: 15000 });
+    } catch {
+      test.skip(true, '4b: PositionStrip not visible (market closed or no data)');
     }
 
     // Click M slot value
@@ -250,36 +257,48 @@ test.describe('UI fixes — mobile page-header height, no click zone, conn tab b
       .locator('xpath=following-sibling::span[1][contains(@class, "ps-agg-v")]')
       .first();
 
-    if (await mValue.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await mValue.click();
-      await page.waitForTimeout(300);
-
-      const popup = page.locator('.ps-breakdown-panel');
-      const popupVisible = await popup.isVisible({ timeout: 5000 }).catch(() => false);
-      if (!popupVisible) {
-        console.log('[SKIP] 4b: NavBreakdown popup did not open');
-        return;
-      }
-
-      // Check for margin-specific columns
-      const headerText = await popup.textContent();
-      if (headerText) {
-        expect(headerText).toMatch(/Avail Margin|Available Margin|Total Margin|Margin/i, 'M slot popup should show margin columns');
-        console.log('[PASS] 4b: M slot popup shows margin columns');
-      }
-    } else {
-      console.log('[SKIP] 4b: No M-slot value visible');
+    // 2026-12-02 audit fix — this used to be `if (await mValue.isVisible(...))
+    // { ... } else { console.log('[SKIP]...') }`, a real branch but one
+    // whose "else" only logged to stdout, never reported as a Playwright
+    // skip — a CI run or local run that silently hit this branch showed
+    // a plain PASSED test with no assertion having run. `test.skip()`
+    // makes that outcome visible and distinct from a real pass.
+    try {
+      await expect(mValue).toBeVisible({ timeout: 10_000 });
+    } catch {
+      test.skip(true, '4b: No M-slot value visible');
     }
+    await mValue.click();
+    await page.waitForTimeout(300);
+
+    const popup = page.locator('.ps-breakdown-panel');
+    try {
+      await expect(popup).toBeVisible({ timeout: 5000 });
+    } catch {
+      test.skip(true, '4b: NavBreakdown popup did not open');
+    }
+
+    // Check for margin-specific columns. `textContent()` on a visible,
+    // non-empty popup is always truthy — the old `if (headerText)` guard
+    // with no `else` meant an empty/null read here (a genuine rendering
+    // defect, not an environment precondition) silently passed with no
+    // assertion at all. Asserted directly now: a falsy `headerText`
+    // fails the test, as it should.
+    const headerText = await popup.textContent();
+    expect(headerText, 'M slot popup must have rendered some content').toBeTruthy();
+    expect(headerText).toMatch(/Avail Margin|Available Margin|Total Margin|Margin/i, 'M slot popup should show margin columns');
+    console.log('[PASS] 4b: M slot popup shows margin columns');
   });
 
   test('4c. NavBreakdown M slot also shows an Available Cash column (2026-12: folded from the removed C pill)', async ({ page }) => {
     await page.goto('/pulse');
 
+    // Same 2026-12-02 audit fix as test 4b above.
     const strip = page.locator('.ps-strip');
-    const stripVisible = await strip.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!stripVisible) {
-      console.log('[SKIP] 4c: PositionStrip not visible (market closed or no data)');
-      return;
+    try {
+      await expect(strip).toBeVisible({ timeout: 15000 });
+    } catch {
+      test.skip(true, '4c: PositionStrip not visible (market closed or no data)');
     }
 
     // The standalone C pill (.ps-k-c) is gone from PositionStrip.
@@ -290,27 +309,31 @@ test.describe('UI fixes — mobile page-header height, no click zone, conn tab b
       .locator('xpath=following-sibling::span[1][contains(@class, "ps-agg-v")]')
       .first();
 
-    if (await mValue.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await mValue.click();
-      await page.waitForTimeout(300);
-
-      const popup = page.locator('.ps-breakdown-panel');
-      const popupVisible = await popup.isVisible({ timeout: 5000 }).catch(() => false);
-      if (!popupVisible) {
-        console.log('[SKIP] 4c: NavBreakdown popup did not open');
-        return;
-      }
-
-      // Check for the folded-in cash column alongside the margin columns.
-      const headerText = await popup.textContent();
-      if (headerText) {
-        expect(headerText).toMatch(/Margin/i, 'M slot popup should still show margin columns');
-        expect(headerText).toMatch(/Cash/i, 'M slot popup should also show the folded-in Available Cash column');
-        console.log('[PASS] 4c: M slot popup shows margin + cash columns');
-      }
-    } else {
-      console.log('[SKIP] 4c: No M-slot value visible');
+    // Same 2026-12-02 audit fix as test 4b above — real `test.skip()`
+    // instead of a console.log-only "else" branch that silently passed.
+    try {
+      await expect(mValue).toBeVisible({ timeout: 10_000 });
+    } catch {
+      test.skip(true, '4c: No M-slot value visible');
     }
+    await mValue.click();
+    await page.waitForTimeout(300);
+
+    const popup = page.locator('.ps-breakdown-panel');
+    try {
+      await expect(popup).toBeVisible({ timeout: 5000 });
+    } catch {
+      test.skip(true, '4c: NavBreakdown popup did not open');
+    }
+
+    // Check for the folded-in cash column alongside the margin columns.
+    // Same "no else" fix as test 4b: a falsy headerText now fails
+    // instead of silently skipping the assertion.
+    const headerText = await popup.textContent();
+    expect(headerText, 'M slot popup must have rendered some content').toBeTruthy();
+    expect(headerText).toMatch(/Margin/i, 'M slot popup should still show margin columns');
+    expect(headerText).toMatch(/Cash/i, 'M slot popup should also show the folded-in Available Cash column');
+    console.log('[PASS] 4c: M slot popup shows margin + cash columns');
   });
 
   test('4d. NavBreakdown H slot shows holdings columns', async ({ page }) => {
@@ -430,29 +453,37 @@ test.describe('UI fixes — mobile page-header height, no click zone, conn tab b
     await page.goto('/dashboard');
     await page.waitForTimeout(2000);
 
+    // Each guard below used to be a bare `console.log('[SKIP] ...'); return;`
+    // — Playwright still reports the test as PASSED in that case, with no
+    // visible indication the real assertion below never ran. Converted
+    // to a real `test.skip()` (2026-12-02 audit fix) so a genuinely
+    // data-dependent environment (e.g. a fresh account with no funds
+    // data) is reported as SKIPPED, distinctly from a real pass —
+    // `expect().toBeVisible()` also polls/retries, unlike the bare
+    // `isVisible({timeout})` call it replaces, which never actually waits.
     const capTab = page.getByRole('tab', { name: 'Capital' });
-    const capTabVisible = await capTab.isVisible({ timeout: 10_000 }).catch(() => false);
-    if (!capTabVisible) {
-      console.log('[SKIP] 6: Capital tab not visible (no data or layout changed)');
-      return;
+    try {
+      await expect(capTab).toBeVisible({ timeout: 10_000 });
+    } catch {
+      test.skip(true, 'Capital tab not visible (no data or layout changed)');
     }
     await capTab.click();
     await page.waitForTimeout(500);
 
     // "Cash & Funds" subheader marks the start of the C-slot NavBreakdown.
     const cashHeader = page.locator('.bucket-subheader', { hasText: 'Cash & Funds' });
-    const cashHeaderVisible = await cashHeader.isVisible({ timeout: 5_000 }).catch(() => false);
-    if (!cashHeaderVisible) {
-      console.log('[SKIP] 6: Cash & Funds panel not visible (no data)');
-      return;
+    try {
+      await expect(cashHeader).toBeVisible({ timeout: 5_000 });
+    } catch {
+      test.skip(true, 'Cash & Funds panel not visible (no data)');
     }
 
     // The C-slot grid is the ag-Grid immediately following that subheader.
     const cGrid = cashHeader.locator('xpath=following-sibling::*[contains(@class,"nav-bd-wrap")][1]');
-    const cGridVisible = await cGrid.isVisible({ timeout: 5_000 }).catch(() => false);
-    if (!cGridVisible) {
-      console.log('[SKIP] 6: C-slot NavBreakdown grid not rendered (no funds data)');
-      return;
+    try {
+      await expect(cGrid).toBeVisible({ timeout: 5_000 });
+    } catch {
+      test.skip(true, 'C-slot NavBreakdown grid not rendered (no funds data)');
     }
 
     const headerCells = cGrid.locator('.ag-header-cell-text');

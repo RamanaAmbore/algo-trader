@@ -296,6 +296,77 @@ test.describe('Derivatives Legs/Snapshot grids — horizontal scroll width is co
     expect(at360.cand, '.cand-grid must still overflow a narrow viewport (unchanged scroll-trigger floor)').toBeGreaterThan(scroll360.cand);
   });
 
+  test('source: .cand-grid/.cand-grid-no-state numeric tracks use minmax(max-content, 1fr), never a bare px floor (2026-12-02 audit fix)', () => {
+    // CORRECTION, same day as the test above — `.cand-grid`'s own
+    // 2026-12-01 width-fill fix used `minmax(floor-px, 1fr)` instead of
+    // `.byund-grid`'s `minmax(max-content, 1fr)`. With a bare px floor,
+    // every numeric track gets an EQUAL fr-share once the container
+    // nears the grid's natural max-content width, regardless of how
+    // wide its own content actually is — a wide money column could get
+    // less than it needs while a narrow one gets slack it doesn't need.
+    // `minmax(max-content, 1fr)` closes that gap the same way
+    // `.byund-grid` already does: each track's floor is its OWN content
+    // width, so no column can ever be squeezed below what it needs.
+    const src = readFileSync(PAGE_SOURCE_PATH, 'utf-8');
+
+    for (const ruleName of ['.cand-grid', '.cand-grid.cand-grid-no-state']) {
+      const startNeedle = ruleName === '.cand-grid'
+        ? '.cand-grid {\n    display: grid;'
+        : '.cand-grid.cand-grid-no-state {\n    grid-template-columns:';
+      const start = src.indexOf(startNeedle);
+      expect(start, `${ruleName} rule not found`).toBeGreaterThan(-1);
+      const end = src.indexOf('\n  }', start);
+      const block = src.slice(start, end);
+
+      const colsMatch = block.match(/grid-template-columns:([\s\S]*?);/);
+      expect(colsMatch, `${ruleName} grid-template-columns declaration not found`).toBeTruthy();
+      const colsBlock = colsMatch[1];
+      const tracks = colsBlock.match(/minmax\([^)]*\)[^\n]*/g) || [];
+      expect(tracks.length).toBeGreaterThan(0);
+
+      for (const track of tracks) {
+        // Checkbox/pos-state/symbol/account are pinned identity columns
+        // (their own comment says "never stretches", or they carry
+        // `max-content, max-content` with no `1fr` at all) — deliberately
+        // excluded from this check, same exclusion `.byund-grid`'s own
+        // source test above uses.
+        if (/never stretches/i.test(track) || !/1fr/.test(track)) continue;
+        expect(
+          track,
+          `${ruleName} numeric track "${track.trim()}" must use minmax(max-content, 1fr), not a bare px floor`
+        ).toMatch(/minmax\(\s*max-content\s*,\s*1fr\s*\)/);
+      }
+    }
+  });
+
+  test('live: .cand-grid numeric cells never clip (scrollWidth<=clientWidth) at a narrow or a wide viewport', async ({ page }) => {
+    // Direct empirical check (2026-12-02): `.cand-grid`'s own
+    // `min-width: max-content` on the GRID ELEMENT already forces the
+    // whole grid to never render narrower than the sum of every track's
+    // own max-content — so in practice neither the old bare-px-floor
+    // CSS nor this fix ever actually clips a numeric cell in Chromium.
+    // This test is a defensive consistency guard (matching `.byund-grid`'s
+    // own stated mechanism), not a reproduction of a visible clipping
+    // defect — direct measurement before this fix found zero clipped
+    // cells at every viewport width tried. It still guards against a
+    // FUTURE regression that removes `min-width: max-content` from the
+    // grid while keeping a bare px floor on the tracks, which could clip.
+    for (const width of [360, 1400]) {
+      await page.setViewportSize({ width, height: 900 });
+      await setup(page);
+      const info = await page.evaluate(() => {
+        const cells = Array.from(document.querySelectorAll('.cand-row:not(.cand-row-total) > .num'));
+        const clipped = cells.filter((c) => c.scrollWidth > c.clientWidth + 1);
+        return {
+          total: cells.length,
+          clipped: clipped.map((c) => ({ text: c.textContent, sw: c.scrollWidth, cw: c.clientWidth, cls: c.className })),
+        };
+      });
+      expect(info.total, `width ${width}: no .num cells found — setup() may have failed`).toBeGreaterThan(0);
+      expect(info.clipped, `width ${width}: clipped numeric cells found: ${JSON.stringify(info.clipped)}`).toEqual([]);
+    }
+  });
+
   test('live: at a wide viewport, .byund-scroll never reports more overflow than its own grid actually needs', async ({ page }) => {
     await page.setViewportSize({ width: 1400, height: 900 });
     await setup(page);

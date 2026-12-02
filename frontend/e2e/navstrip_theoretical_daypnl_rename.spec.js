@@ -31,26 +31,46 @@
 import { test, expect } from '@playwright/test';
 import { loginAsAdmin } from './fixtures/auth.js';
 
+/**
+ * `.ps-strip` (PositionStrip, mounted unconditionally in
+ * `(algo)/+layout.svelte`) genuinely renders whenever the logged-in
+ * account has any live/snapshotted position data — confirmed directly:
+ * this spec's old `isVisible({timeout:3000})` + `waitForTimeout(1500)`
+ * precondition checks were soft-skipping on EVERY run under the default
+ * 4-worker parallel load (CPU contention slows first paint past the
+ * fixed 1500ms sleep), even though the real admin test account always
+ * has positions. `Locator.isVisible()` never auto-waits regardless of
+ * any `timeout` passed to it — it is an instant, one-shot DOM check —
+ * so a fixed sleep plus that call is a flaky race, not a real
+ * precondition gate. `expect(locator).toBeVisible({timeout})` DOES
+ * poll/retry, so this is a genuine fix-the-condition (not a formalized
+ * skip): the underlying feature is reliably present, the check was
+ * just not waiting for it correctly. A `test.skip()` fallback stays in
+ * place for a genuinely different environment (brand-new account with
+ * no snapshot/live data at all), which is the one case this can't make
+ * reliable through better waiting.
+ * @param {import('@playwright/test').Page} page
+ */
+async function requirePsStrip(page) {
+  const strip = page.locator('.ps-strip');
+  try {
+    await expect(strip).toBeVisible({ timeout: 15000 });
+  } catch {
+    test.skip(true, 'PositionStrip not visible (market closed or no data)');
+  }
+  return strip;
+}
+
 test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
   test('InfoHint popup text says Theoretical Day P&L, never Adjusted Market Change', async ({ page }) => {
     test.setTimeout(60000);
     await loginAsAdmin(page);
     await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
-    await page.waitForTimeout(1500);
 
-    const strip = page.locator('.ps-strip');
-    const stripVisible = await strip.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!stripVisible) {
-      test.info().annotations.push({ type: 'skip', description: 'PositionStrip not visible (market closed or no data)' });
-      return;
-    }
+    await requirePsStrip(page);
 
     const chip = page.locator('.ps-strip .ps-k-p .info-btn').first();
-    const chipVisible = await chip.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!chipVisible) {
-      test.info().annotations.push({ type: 'skip', description: 'P-slot InfoHint chip not visible' });
-      return;
-    }
+    await expect(chip).toBeVisible({ timeout: 10000 });
 
     await chip.click();
     const infoPopout = page.locator('.info-popout');
@@ -67,21 +87,15 @@ test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
     test.setTimeout(60000);
     await loginAsAdmin(page);
     await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
-    await page.waitForTimeout(1500);
 
-    const strip = page.locator('.ps-strip');
-    const stripVisible = await strip.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!stripVisible) {
-      test.info().annotations.push({ type: 'skip', description: 'PositionStrip not visible (market closed or no data)' });
-      return;
-    }
+    await requirePsStrip(page);
 
+    // .ps-theo is NOT gated behind any {#if} in PositionStrip.svelte —
+    // it renders unconditionally as part of the P pill's fixed 4-slot
+    // layout (confirmed by reading the component source), so once the
+    // strip itself is visible this slot always is too.
     const theoSlot = page.locator('.ps-strip .ps-agg').first().locator('.ps-theo');
-    const theoVisible = await theoSlot.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!theoVisible) {
-      test.info().annotations.push({ type: 'skip', description: 'P pill theoretical slot not visible' });
-      return;
-    }
+    await expect(theoSlot).toBeVisible({ timeout: 10000 });
 
     await expect(theoSlot).toHaveAttribute('title', /Theoretical Day P&L/);
     await expect(theoSlot).not.toHaveAttribute('title', /Adjusted Market Change/);
@@ -91,24 +105,14 @@ test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
     test.setTimeout(60000);
     await loginAsAdmin(page);
     await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
-    await page.waitForTimeout(1500);
 
-    const strip = page.locator('.ps-strip');
-    const stripVisible = await strip.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!stripVisible) {
-      test.info().annotations.push({ type: 'skip', description: 'PositionStrip not visible (market closed or no data)' });
-      return;
-    }
+    await requirePsStrip(page);
 
     // Any value span in the P pill opens the same shared breakdown popup
     // (all four slots call the identical _openBreakdown(e, 'P')) — use
     // slot 1 (Day P&L, always real data, never a stub).
     const pValue = page.locator('.ps-strip .ps-agg').first().locator('.ps-agg-v').first();
-    const pValueVisible = await pValue.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!pValueVisible) {
-      test.info().annotations.push({ type: 'skip', description: 'P pill value not visible' });
-      return;
-    }
+    await expect(pValue).toBeVisible({ timeout: 10000 });
 
     await pValue.click();
     const panel = page.locator('.ps-breakdown-panel');
@@ -131,21 +135,11 @@ test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
     test.setTimeout(60000);
     await loginAsAdmin(page);
     await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
-    await page.waitForTimeout(1500);
 
-    const strip = page.locator('.ps-strip');
-    const stripVisible = await strip.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!stripVisible) {
-      test.info().annotations.push({ type: 'skip', description: 'PositionStrip not visible (market closed or no data)' });
-      return;
-    }
+    await requirePsStrip(page);
 
     const pPill = page.locator('.ps-strip .ps-agg').first();
-    const pPillVisible = await pPill.isVisible({ timeout: 3000 }).catch(() => false);
-    if (!pPillVisible) {
-      test.info().annotations.push({ type: 'skip', description: 'P pill not visible' });
-      return;
-    }
+    await expect(pPill).toBeVisible({ timeout: 10000 });
 
     // The full pill's own text content must contain no literal ">" —
     // the only legitimate uses of ">" anywhere in this strip are inside
@@ -153,11 +147,13 @@ test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
     const pillText = await pPill.innerText();
     expect(pillText).not.toContain('>');
 
+    // .ps-theo is NOT gated behind any {#if} in PositionStrip.svelte
+    // (same confirmed-unconditional render as the title-attribute test
+    // above) — once the pill is visible, this assertion always runs; it
+    // is never silently skipped by a false `theoVisible` read.
     const theoSlot = pPill.locator('.ps-theo');
-    const theoVisible = await theoSlot.isVisible({ timeout: 3000 }).catch(() => false);
-    if (theoVisible) {
-      const textDecoration = await theoSlot.evaluate((el) => getComputedStyle(el).textDecorationLine);
-      expect(textDecoration).not.toContain('underline');
-    }
+    await expect(theoSlot).toBeVisible({ timeout: 10000 });
+    const textDecoration = await theoSlot.evaluate((el) => getComputedStyle(el).textDecorationLine);
+    expect(textDecoration).not.toContain('underline');
   });
 });

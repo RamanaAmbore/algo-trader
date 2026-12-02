@@ -374,6 +374,70 @@ test('the popup grid survives a live data reload in place — never destroyed/re
   expect(survived).toBe('1');
 });
 
+test('after a close + reopen of the SAME kind, the popup still live-updates on a later poll (2026-12-02 freeze fix, advisor-reviewed)', async ({ page }) => {
+  // Regression test for the close/reopen freeze: closing the popup
+  // destroys its ag-Grid and nulls NavCardBreakdown's internal `_grid`
+  // reference. The bug was that the row-data-update `$effect` read
+  // `rows`/`total` AFTER checking `if (!_grid) return;` — so any run
+  // where `_grid` was null (which happens on close) left that effect
+  // with ZERO tracked dependencies, and an effect with no tracked
+  // dependencies never runs again, permanently. Every later reopen's
+  // INITIAL paint still looked correct (the separate create-grid effect
+  // reads `rows`/`total` fresh at creation time), which is why this
+  // needs its own test distinct from the sibling "survives a live data
+  // reload in place" test above — that test never closes the popup
+  // first, so it could pass even with the bug present if the dead
+  // effect only ever broke AFTER a close/reopen cycle. This test
+  // reproduces exactly that cycle, then proves the grid still updates
+  // LIVE while the reopened popup stays open — not merely on its next
+  // fresh open.
+  await injectAuth(page);
+  await mockAll(page);
+  await page.goto(`${BASE}/performance`, { waitUntil: 'networkidle' });
+
+  await dayPnlValue(page).click();
+  const panel = breakdownPanel(page);
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText(await _aggCompactStr(page, FIRM_DAY_PNL));
+
+  // Close — this is the exact transition the bug lived in.
+  await page.keyboard.press('Escape');
+  await expect(panel).not.toBeVisible();
+
+  // Reopen the SAME kind. The initial paint is correct even pre-fix
+  // (untracked read at grid-creation time) — the bug is specifically
+  // about what happens to a LATER update while this reopened session
+  // stays open.
+  await dayPnlValue(page).click();
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText(await _aggCompactStr(page, FIRM_DAY_PNL));
+
+  // While the REOPENED popup is still open, land a different value via
+  // the exact same live-reload mechanism a real market-hours poll uses
+  // (same technique as the sibling "survives a live data reload"
+  // test above).
+  await page.unroute('**/api/positions**');
+  await page.route('**/api/positions**', (route) =>
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({
+        rows: [{ account: 'Z1####', tradingsymbol: 'NIFTY26DECFUT', pnl: 9000, quantity: 10 }],
+        summary: [],
+      }),
+    }));
+  await page.evaluate(async () => {
+    // @ts-ignore
+    const m = await import('/src/lib/data/marketDataStores.svelte.js');
+    m.positionsStore.load({ fresh: true });
+  });
+
+  // Pre-fix: the row-data-update effect is dead after the close above,
+  // so the panel stays frozen at the value from the moment it was
+  // reopened, forever — this assertion would time out and fail.
+  const newExpected = await _aggCompactStr(page, 9000 + HOLD_DAY_PNL_TOTAL); // 10000 -> "10K"
+  await expect(panel).toContainText(newExpected, { timeout: 10_000 });
+});
+
 test('Unrealized popup never shows a spurious "Unattributed" row after a live LTP tick lands mid-session (advisor-reviewed fix)', async ({ page }) => {
   await injectAuth(page);
   await mockAll(page);
