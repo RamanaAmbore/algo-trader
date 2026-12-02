@@ -12,8 +12,9 @@
       label="Positions"
     />
 
-  Hides itself when `onClick` is null so CardControls can always render it
-  unconditionally and it simply disappears on non-grid cards.
+  Hides itself when `onClick` is null AND `disabled` is false, so
+  CardControls can always render it unconditionally and it simply
+  disappears on non-grid cards.
 
   `loading` / `title` (both additive, default false / null — every
   existing caller is unaffected): opt a caller into a genuine busy state
@@ -25,10 +26,21 @@
   card header behaves the same way. `title` overrides the default
   "Download {label} as CSV" tooltip/aria-label text for a caller whose
   download isn't a CSV.
+
+  `disabled` (additive, default false — every existing caller unaffected,
+  2026-12-01, operator: "this should be enabled to authenticated users.
+  for others it should be shown, but disabled"): an auth/capability-gated
+  caller passes `onClick={null}` (as it already did) PLUS `disabled`
+  so the button renders VISIBLE-but-inert instead of vanishing — the
+  "hide entirely when unavailable" convention above is for cards with no
+  download at all, never for a download a visitor merely isn't allowed
+  to use yet. The default tooltip becomes "Sign in to download" in this
+  state, unless the caller passes an explicit `title`.
 -->
 <script>
   let {
-    /** Callback invoked on click. Pass null to hide the button entirely. */
+    /** Callback invoked on click. Pass null to hide the button entirely
+     *  (unless `disabled` is also true — see that prop's own doc). */
     onClick = null,
     /** Card name for a11y / tooltip. */
     label = 'grid',
@@ -47,20 +59,33 @@
      *  Pass a two-state string pair's resolved text (e.g. "Rendering
      *  payoff clip…" while loading) from the caller. */
     title = null,
+    /** True to render the button VISIBLE but inert (native `disabled`,
+     *  dimmed) instead of hiding it — e.g. an unauthenticated/demo
+     *  visitor viewing a card whose download requires sign-in. Default
+     *  false (every existing caller unaffected). Keeps the button
+     *  rendered even when `onClick` is null, which otherwise hides it. */
+    disabled = false,
   } = $props();
+
+  // "Sign in to download" only applies to the auth-gated disabled state,
+  // never to the genuine in-flight `loading` state (which keeps its own
+  // "Download {label} as CSV" / caller-supplied busy text unchanged).
+  const _defaultTitle = $derived(
+    disabled && !loading ? 'Sign in to download' : `Download ${label} as CSV`,
+  );
 </script>
 
-{#if onClick != null}
+{#if onClick != null || disabled}
   <button
     type="button"
     class="grid-download-btn algo-icon-btn"
     class:with-auto-margin={autoMargin}
     class:is-loading={loading}
-    disabled={loading}
+    disabled={loading || disabled}
     aria-busy={loading}
-    title={title ?? `Download ${label} as CSV`}
-    aria-label={title ?? `Download ${label} as CSV`}
-    onclick={loading ? undefined : onClick}>
+    title={title ?? _defaultTitle}
+    aria-label={title ?? _defaultTitle}
+    onclick={(loading || disabled) ? undefined : onClick}>
     {#if loading}
       <!-- Spin reuses the shared app-wide rbq-spin keyframe (app.css) —
            same one CardHeader's own ch-spin slot animates with. -->
@@ -118,6 +143,17 @@
   .grid-download-btn:focus-visible {
     outline: 2px solid rgba(34, 211, 238, 0.65);
     outline-offset: 1px;
+  }
+  /* Auth/capability-gated inert state — reuses the app-wide
+     `--btn-disabled-opacity` token (app.css), same convention
+     `.btn-primary:disabled` / `.btn-secondary:disabled` already use.
+     Defined BEFORE `.is-loading` below so the loading state's own
+     opacity/cursor wins when both are true at once (same specificity,
+     source order decides) — a caller should never see the loading
+     treatment regress when it also happens to be auth-disabled. */
+  .grid-download-btn:disabled {
+    opacity: var(--btn-disabled-opacity, 0.45);
+    cursor: not-allowed;
   }
   .grid-download-btn.is-loading {
     cursor: default;

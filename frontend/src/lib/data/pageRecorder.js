@@ -138,6 +138,13 @@ function _micErrorMessage(/** @type {any} */ e) {
 
 function _displayErrorMessage(/** @type {any} */ e) {
   if (e?.name === 'NotAllowedError') return 'Screen share cancelled.';
+  // getDisplayMedia() throws this shape on macOS when the BROWSER itself
+  // (Safari or any other browser) lacks the OS-level Screen Recording
+  // permission in System Settings -> Privacy & Security — not a Safari-
+  // specific quirk, so this is never gated on user-agent sniffing.
+  if (e?.name === 'NotFoundError') {
+    return 'Could not start screen share — check that this browser has Screen Recording permission in System Settings → Privacy & Security.';
+  }
   return 'Could not start screen share.';
 }
 

@@ -74,6 +74,9 @@
 </script>
 
 <script>
+  import { onDestroy } from 'svelte';
+  import { authStore } from '$lib/stores';
+
   /**
    * Record/Pause/Stop control for `AlgoTimestamp.svelte`'s `.ats-scroll`
    * row (operator spec, 2026-12-01) — adding it there, the one shared
@@ -95,11 +98,29 @@
    *    its interactivity. Sizing/spacing still match this row's compact
    *    scale, not a full CardHeader-style button.
    *  - Hidden entirely (not just disabled) when unsupported
-   *    (feature-detect) or at/below this component's own 640px mobile
-   *    breakpoint — a control that will always fail is worse than no
-   *    control, and the "always design for mobile" rule favours hiding
-   *    over a broken button.
+   *    (feature-detect) — a control that will always fail regardless of
+   *    who's looking at it is worse than no control.
+   *  - At/below this component's own 640px mobile breakpoint (2026-12-01
+   *    revision, operator: "make it a shorter button on mobile with no
+   *    text") the control goes ICON-ONLY, not hidden — only each button's
+   *    text label (`.ats-rec-label`) is visually hidden; the colored dot,
+   *    the elapsed mm:ss digits and the button's own clickable hit area/
+   *    border all stay. `aria-label` never depended on the visible text,
+   *    so accessibility is unaffected.
+   *  - Unauthenticated/demo sessions (2026-12-01, operator: "this should
+   *    be enabled to authenticated users. for others it should be shown,
+   *    but disabled") get the control VISIBLE but `disabled` — never
+   *    unmounted — mirroring the Payoff-clip download button's own
+   *    auth-gating convention on the same date (GridDownloadButton.svelte).
    */
+
+  // Reactive auth state — same bridge-through-$state pattern NavCard.svelte
+  // uses (see that component's own header comment) rather than reading
+  // `$authStore` directly inside a `$derived`, which can stale-cache.
+  let _auth = $state({ token: null, user: null });
+  const _unsubAuth = authStore.subscribe((v) => { _auth = v; });
+  onDestroy(() => _unsubAuth());
+  const isLoggedIn = $derived(!!_auth.token && !!_auth.user);
 
   /** mm:ss — never a raw tick count; reads the controller's own
    *  accumulated-active-time clock (excludes paused wall-clock time). */
@@ -141,9 +162,11 @@
     {#if _recState.phase === 'idle'}
       <button type="button" class="ats-rec-btn ats-rec-start"
               data-testid="algo-ts-record-start"
-              aria-label="Record this page"
-              onclick={() => _ctl.start(window.location.pathname)}>
-        <span class="ats-rec-dot" aria-hidden="true"></span>Rec
+              disabled={!isLoggedIn}
+              aria-label={isLoggedIn ? 'Record this page' : 'Sign in to record'}
+              title={isLoggedIn ? null : 'Sign in to record'}
+              onclick={() => { if (isLoggedIn) _ctl.start(window.location.pathname); }}>
+        <span class="ats-rec-dot" aria-hidden="true"></span><span class="ats-rec-label">Rec</span>
       </button>
     {:else if _recState.phase === 'starting-mic' || _recState.phase === 'starting-display'}
       <span class="ats-rec-pending" data-testid="algo-ts-record-pending">
@@ -159,18 +182,24 @@
       {#if _recState.phase === 'paused'}
         <button type="button" class="ats-rec-btn ats-rec-resume"
                 data-testid="algo-ts-record-resume"
-                aria-label="Resume recording"
-                onclick={() => _ctl.resume()}>Resume</button>
+                disabled={!isLoggedIn}
+                aria-label={isLoggedIn ? 'Resume recording' : 'Sign in to record'}
+                title={isLoggedIn ? null : 'Sign in to record'}
+                onclick={() => { if (isLoggedIn) _ctl.resume(); }}><span class="ats-rec-label">Resume</span></button>
       {:else}
         <button type="button" class="ats-rec-btn ats-rec-pause"
                 data-testid="algo-ts-record-pause"
-                aria-label="Pause recording"
-                onclick={() => _ctl.pause()}>Pause</button>
+                disabled={!isLoggedIn}
+                aria-label={isLoggedIn ? 'Pause recording' : 'Sign in to record'}
+                title={isLoggedIn ? null : 'Sign in to record'}
+                onclick={() => { if (isLoggedIn) _ctl.pause(); }}><span class="ats-rec-label">Pause</span></button>
       {/if}
       <button type="button" class="ats-rec-btn ats-rec-stop"
               data-testid="algo-ts-record-stop"
-              aria-label="Stop recording and download"
-              onclick={() => _ctl.stop()}>Stop</button>
+              disabled={!isLoggedIn}
+              aria-label={isLoggedIn ? 'Stop recording and download' : 'Sign in to record'}
+              title={isLoggedIn ? null : 'Sign in to record'}
+              onclick={() => { if (isLoggedIn) _ctl.stop(); }}><span class="ats-rec-label">Stop</span></button>
     {/if}
   </span>
 {/if}
@@ -202,6 +231,11 @@
     white-space: nowrap;
   }
   .ats-rec-btn:hover { filter: brightness(1.15); }
+  .ats-rec-btn:disabled {
+    opacity: var(--btn-disabled-opacity, 0.45);
+    cursor: not-allowed;
+  }
+  .ats-rec-btn:disabled:hover { filter: none; }
   .ats-rec-btn.ats-rec-pause,
   .ats-rec-btn.ats-rec-resume {
     border-color: var(--algo-amber-border);
@@ -249,17 +283,32 @@
   @keyframes ats-rec-blink {
     50% { opacity: 0.25; }
   }
-  /* Hidden at/below AlgoTimestamp's own 640px mobile breakpoint — but
-     ONLY the idle Record entry point (operator's "always design for
-     mobile" rule: a control that can't reliably work on a phone —
-     getDisplayMedia is unreliable on most mobile browsers and absent on
-     iOS Safari — is worse than no control). Pause/Resume/Stop are
-     deliberately NEVER hidden here: an already-in-progress recording
-     (started at desktop width) must always have a way to stop it if the
-     window is later narrowed below 640px — the 2-minute cap and the
-     browser's own "stop sharing" control are backstops, not the only
-     way out. */
+  /* mm:ss and the Mic.../Share... labels are plain text nodes (not
+     wrapped in .ats-rec-label), so the mobile rule below leaves them
+     untouched — only each BUTTON's own text label goes icon-only. */
+  .ats-rec-label {
+    white-space: nowrap;
+  }
+  /* At/below AlgoTimestamp's own 640px mobile breakpoint (REPURPOSED
+     2026-12-01 — operator: "if the space is not available on mobile
+     after timestamp, make it a shorter button on mobile with no text"):
+     every `.ats-rec-btn` goes icon-only. Previously this query hid the
+     idle Record entry point ENTIRELY below 640px; that full-hide
+     behaviour is explicitly rejected now — the control is always
+     visible, just shorter. Only the text label is visually hidden; the
+     colored dot, the elapsed mm:ss digits (not a button, unaffected),
+     and the button's own clickable hit area/border all stay, and
+     `aria-label`/`title` never depended on the visible text so
+     accessibility is unaffected. A fixed min-width/min-height keeps the
+     icon-only button at this app's own established compact touch-target
+     size (matches `.algo-icon-btn`'s 1.4rem square, app.css). */
   @media (max-width: 640px) {
-    .ats-rec.ats-rec-idle { display: none; }
+    .ats-rec-label { display: none; }
+    .ats-rec-btn {
+      min-width: 1.5rem;
+      min-height: 1.5rem;
+      padding: 0.15rem;
+      justify-content: center;
+    }
   }
 </style>

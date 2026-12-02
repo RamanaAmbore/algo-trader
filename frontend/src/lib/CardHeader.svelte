@@ -57,6 +57,7 @@
     onDownload = null,
     downloadLoading = false,
     downloadTitle = null,
+    downloadDisabled = false,
     showControls = true,
     detectOverflow = true,
     hideFullscreen = false,
@@ -146,6 +147,7 @@
         {onDownload}
         {downloadLoading}
         {downloadTitle}
+        {downloadDisabled}
         hideFullscreen={hideFullscreen || (detectOverflow && !_hasOverflow && !isFullscreen)}
       />
     {/if}

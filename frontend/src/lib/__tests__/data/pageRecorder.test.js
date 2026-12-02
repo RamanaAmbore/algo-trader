@@ -394,6 +394,33 @@ describe('createPageRecorder — cleanup on display-share cancel/deny', () => {
     expect(controller.phase).toBe('idle');
     expect(micTrack.stopped).toBe(true);
   });
+
+  // _displayErrorMessage() isn't exported (same module-private convention
+  // as _micErrorMessage above) — exercised black-box through the public
+  // controller API, same as every other case in this describe block.
+  it('NotFoundError (macOS Screen Recording permission missing — Safari or any other browser) shows the permission hint, never the generic fallback', async () => {
+    const err = Object.assign(new Error('not found'), { name: 'NotFoundError' });
+    const { controller, getDisplayMedia, micTrack, notify } = makeController();
+    getDisplayMedia.mockRejectedValue(err);
+    await controller.start('/pulse');
+    expect(controller.phase).toBe('idle');
+    expect(micTrack.stopped).toBe(true);
+    expect(notify.error).toHaveBeenCalledTimes(1);
+    expect(notify.error).toHaveBeenCalledWith(
+      expect.stringContaining('Screen Recording permission'),
+    );
+    // Never the generic fallback text when the specific hint applies.
+    expect(notify.error).not.toHaveBeenCalledWith('Could not start screen share.');
+  });
+
+  it('an unrecognized error name falls back to the generic message', async () => {
+    const err = Object.assign(new Error('boom'), { name: 'SomeWeirdError' });
+    const { controller, getDisplayMedia, notify } = makeController();
+    getDisplayMedia.mockRejectedValue(err);
+    await controller.start('/pulse');
+    expect(controller.phase).toBe('idle');
+    expect(notify.error).toHaveBeenCalledWith('Could not start screen share.');
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────

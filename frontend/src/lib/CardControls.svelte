@@ -56,6 +56,10 @@
         GridDownloadButton's `title` prop, overriding its default
         "Download {label} as CSV" tooltip/aria-label for a non-CSV
         download.
+    downloadDisabled — boolean (default false, additive — every existing
+        caller unaffected). Forwarded to GridDownloadButton's `disabled`
+        prop; set true to render the download button VISIBLE but inert
+        (e.g. an unauthenticated/demo visitor) instead of hiding it.
 -->
 <script>
   import DefaultSizeButton from '$lib/DefaultSizeButton.svelte';
@@ -77,6 +81,7 @@
    *   hideFullscreen?: boolean,
    *   downloadLoading?: boolean,
    *   downloadTitle?: string | null,
+   *   downloadDisabled?: boolean,
    * }} */
   let {
     isFullscreen = $bindable(false),
@@ -91,6 +96,7 @@
     hideFullscreen = false,
     downloadLoading = false,
     downloadTitle = null,
+    downloadDisabled = false,
   } = $props();
 </script>
 
@@ -101,7 +107,7 @@
   <GridSearchButton bind:filter {label} />
 {/if}
 <GridDownloadButton onClick={onDownload} {label} autoMargin={false}
-  loading={downloadLoading} title={downloadTitle} />
+  loading={downloadLoading} title={downloadTitle} disabled={downloadDisabled} />
 {#if !hideFullscreen || isFullscreen}
   {#if !isFullscreen}
     <FullscreenButton bind:isFullscreen {label} />

@@ -149,23 +149,38 @@ test.describe('PageRecorder — feature-detect hide', () => {
   });
 });
 
-test.describe('PageRecorder — mobile hide', () => {
-  test('idle Record button hidden at/below the 640px breakpoint even when the browser DOES support it', async ({ page }) => {
+test.describe('PageRecorder — mobile icon-only (2026-12-01 revision)', () => {
+  // Operator revision, 2026-12-01: "if the space is not available on
+  // mobile after timestamp, make it a shorter button on mobile with no
+  // text" — superseding the control's original full-hide-on-mobile
+  // behaviour (the `.ats-rec-idle { display: none }` rule it used to
+  // assert). Below the 640px breakpoint the idle Record button now
+  // stays VISIBLE with a real, tappable bounding box — only its text
+  // label ("Rec") is visually hidden, never the button itself.
+  test('idle Record button stays visible (icon-only, no text) at/below the 640px breakpoint', async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 800 });
     await installMediaStubs(page);
     await loginAsAdmin(page);
     await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
 
-    // Support exists (stubs installed) but CSS hides the idle ENTRY
-    // POINT below the mobile breakpoint — a broken control is worse
-    // than no control. The wrapper itself is still present in the DOM
-    // (`toHaveCount(1)`) — it's `display:none` via `.ats-rec-idle`, not
-    // feature-detected away — proving this is the CSS path, not
-    // `isRecordingSupported()` returning false.
     await expect(page.locator('[data-testid="algo-ts-market-badge"]').first()).toBeVisible({ timeout: 15_000 });
     const rec = page.locator('[data-testid="algo-ts-recorder"]');
     await expect(rec).toHaveCount(1);
-    await expect(rec).toBeHidden();
+    await expect(rec).toBeVisible();
+
+    const start = page.locator('[data-testid="algo-ts-record-start"]').first();
+    await expect(start).toBeVisible();
+    const box = await start.boundingBox();
+    expect(box, 'Record button must have a real, non-zero bounding box on mobile').not.toBeNull();
+    expect(box.width).toBeGreaterThan(0);
+    expect(box.height).toBeGreaterThan(0);
+
+    // The text label is present in the DOM (so screen readers/tests can
+    // still reach it) but visually hidden — `display: none` collapses
+    // it to a zero-size box, distinct from the whole button being hidden.
+    const label = start.locator('.ats-rec-label');
+    await expect(label).toHaveCount(1);
+    await expect(label).toBeHidden();
   });
 
   test('an IN-PROGRESS recording (started at desktop width) keeps Stop reachable after the window narrows below 640px', async ({ page }) => {

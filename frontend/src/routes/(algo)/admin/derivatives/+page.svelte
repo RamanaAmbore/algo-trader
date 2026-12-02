@@ -5893,9 +5893,12 @@
       detectOverflow={false}
       onDownload={_payoffClipVisible ? _downloadPayoffClip : null}
       downloadLoading={_payoffClipBusy}
+      downloadDisabled={!_payoffClipVisible}
       downloadTitle={_payoffClipBusy
         ? 'Rendering payoff clip…'
-        : `Download payoff clip (${selectedUnderlying || 'underlying'}) as MP4`}
+        : !_payoffClipVisible
+          ? 'Sign in to download the payoff clip'
+          : `Download payoff clip (${selectedUnderlying || 'underlying'}) as MP4`}
     >
       {#snippet middle()}
         <div class="opt-section-chips scroll-x">
@@ -9325,21 +9328,26 @@
        card. */
     /* 2026-12-01 width-fill fix (operator-reported on the sibling
        Snapshot grid, applied here too for consistency — see
-       `.byund-grid`'s own comment above for the full mechanism):
-       every NUMERIC column below (`ltp` through `ev`) went from
-       `minmax(floor, max-content)` to `minmax(floor, 1fr)`, so a
-       wide viewport's leftover space is now shared across them
-       instead of left as trailing dead space, while the `floor`
-       (unchanged literal px per column) still guarantees the exact
-       same minimum width — and therefore the exact same horizontal
-       scroll trigger point — as before. Checkbox, pos-state, symbol
-       and account are deliberately UNCHANGED (`max-content`, no `1fr`):
-       checkbox/pos-state are small fixed UI elements that make no
-       sense to stretch, and symbol/account are pinned-left sticky
-       columns whose width is measured once via `bind:clientWidth`
-       (`_pinSymbolHeaderW`, see the pinned-columns comment below) —
-       letting those two grow with the viewport would make the sticky
-       pin math track a moving target. */
+       `.byund-grid`'s own comment above for the full mechanism).
+       CORRECTION, same day (audit finding) — the fix as first shipped
+       here used `minmax(floor-px, 1fr)` instead of `.byund-grid`'s own
+       `minmax(max-content, 1fr)`. With a bare px floor, every numeric
+       track gets an EQUAL fr-share once the container nears the grid's
+       natural max-content width, regardless of how wide its own content
+       actually is — a wide money column (prev close, avg, pnl, theta)
+       could get LESS than its content needs while a narrow one (iv,
+       delta) got slack it didn't need, clipping or overlapping the wide
+       column's text. `minmax(max-content, 1fr)` fixes this the same way
+       it fixes `.byund-grid`: each track's floor is its OWN content
+       width, so no column can ever be squeezed below what it needs, and
+       a wide viewport's leftover space still shares out via `1fr`
+       exactly as before. Checkbox, pos-state, symbol and account are
+       deliberately UNCHANGED (`max-content`, no `1fr`): checkbox/pos-
+       state are small fixed UI elements that make no sense to stretch,
+       and symbol/account are pinned-left sticky columns whose width is
+       measured once via `bind:clientWidth` (`_pinSymbolHeaderW`, see the
+       pinned-columns comment below) — letting those two grow with the
+       viewport would make the sticky pin math track a moving target. */
     /* Expiry column REMOVED — the hyphenated symbol (e.g.
        NIFTY-26JUN-22000-CE) already encodes the expiry month inline
        via formatSymbol(). Operator no longer needs a separate column;
@@ -9367,25 +9375,25 @@
                                                `_pinLeftSymbol`/`_pinLeftAccount`
                                                above for the sticky-left math this
                                                move enables. Pinned, never stretches. */
-      minmax(62px, 1fr)            /* ltp */
-      minmax(48px, 1fr)            /* chg % */
-      minmax(44px, 1fr)            /* lots */
-      minmax(48px, 1fr)            /* qty */
-      minmax(52px, 1fr)            /* O/N qty - overnight carry */
-      minmax(62px, 1fr)            /* avg (cost basis) */
-      minmax(72px, 1fr)            /* prev close */
-      minmax(46px, 1fr)            /* day pnl - today */
-      minmax(54px, 1fr)            /* pnl - cumulative */
-      minmax(50px, 1fr)            /* pnl % - lifetime P&L as % of cost basis */
-      minmax(54px, 1fr)            /* exp pnl @ current spot */
-      minmax(50px, 1fr)            /* capt % - pnl as % of exp pnl */
-      minmax(54px, 1fr)            /* extrinsic (time value in P&L terms) */
-      minmax(52px, 1fr)            /* iv */
-      minmax(56px, 1fr)            /* delta */
-      minmax(56px, 1fr)            /* gamma */
-      minmax(62px, 1fr)            /* theta */
-      minmax(56px, 1fr)            /* vega */
-      minmax(62px, 1fr);           /* ev */
+      minmax(max-content, 1fr)            /* ltp */
+      minmax(max-content, 1fr)            /* chg % */
+      minmax(max-content, 1fr)            /* lots */
+      minmax(max-content, 1fr)            /* qty */
+      minmax(max-content, 1fr)            /* O/N qty - overnight carry */
+      minmax(max-content, 1fr)            /* avg (cost basis) */
+      minmax(max-content, 1fr)            /* prev close */
+      minmax(max-content, 1fr)            /* day pnl - today */
+      minmax(max-content, 1fr)            /* pnl - cumulative */
+      minmax(max-content, 1fr)            /* pnl % - lifetime P&L as % of cost basis */
+      minmax(max-content, 1fr)            /* exp pnl @ current spot */
+      minmax(max-content, 1fr)            /* capt % - pnl as % of exp pnl */
+      minmax(max-content, 1fr)            /* extrinsic (time value in P&L terms) */
+      minmax(max-content, 1fr)            /* iv */
+      minmax(max-content, 1fr)            /* delta */
+      minmax(max-content, 1fr)            /* gamma */
+      minmax(max-content, 1fr)            /* theta */
+      minmax(max-content, 1fr)            /* vega */
+      minmax(max-content, 1fr);           /* ev */
     column-gap: 0.35rem;
     width: 100%;
     min-width: max-content;
@@ -9406,25 +9414,25 @@
                                                same move as `.cand-grid` above; KEEP
                                                IN SYNC with it (St track dropped,
                                                every other track unchanged). */
-      minmax(62px, 1fr)            /* ltp */
-      minmax(48px, 1fr)            /* chg % */
-      minmax(44px, 1fr)            /* lots */
-      minmax(48px, 1fr)            /* qty */
-      minmax(52px, 1fr)            /* O/N qty - overnight carry */
-      minmax(62px, 1fr)            /* avg (cost basis) */
-      minmax(72px, 1fr)            /* prev close */
-      minmax(46px, 1fr)            /* day pnl - today */
-      minmax(54px, 1fr)            /* pnl - cumulative */
-      minmax(50px, 1fr)            /* pnl % - lifetime P&L as % of cost basis */
-      minmax(54px, 1fr)            /* exp pnl @ current spot */
-      minmax(50px, 1fr)            /* capt % - pnl as % of exp pnl */
-      minmax(54px, 1fr)            /* extrinsic (time value in P&L terms) */
-      minmax(52px, 1fr)            /* iv */
-      minmax(56px, 1fr)            /* delta */
-      minmax(56px, 1fr)            /* gamma */
-      minmax(62px, 1fr)            /* theta */
-      minmax(56px, 1fr)            /* vega */
-      minmax(62px, 1fr);           /* ev */
+      minmax(max-content, 1fr)            /* ltp */
+      minmax(max-content, 1fr)            /* chg % */
+      minmax(max-content, 1fr)            /* lots */
+      minmax(max-content, 1fr)            /* qty */
+      minmax(max-content, 1fr)            /* O/N qty - overnight carry */
+      minmax(max-content, 1fr)            /* avg (cost basis) */
+      minmax(max-content, 1fr)            /* prev close */
+      minmax(max-content, 1fr)            /* day pnl - today */
+      minmax(max-content, 1fr)            /* pnl - cumulative */
+      minmax(max-content, 1fr)            /* pnl % - lifetime P&L as % of cost basis */
+      minmax(max-content, 1fr)            /* exp pnl @ current spot */
+      minmax(max-content, 1fr)            /* capt % - pnl as % of exp pnl */
+      minmax(max-content, 1fr)            /* extrinsic (time value in P&L terms) */
+      minmax(max-content, 1fr)            /* iv */
+      minmax(max-content, 1fr)            /* delta */
+      minmax(max-content, 1fr)            /* gamma */
+      minmax(max-content, 1fr)            /* theta */
+      minmax(max-content, 1fr)            /* vega */
+      minmax(max-content, 1fr);           /* ev */
   }
 
   /* Pinned identity columns — checkbox + St (when present) + Symbol +
