@@ -204,6 +204,41 @@ export function aggregateDayPnlForPositions(rows) {
 }
 
 /**
+ * Portfolio-wide theoretical Day P&L move — Σ `row.theoretical_day_pnl`
+ * across every row that carries a real resolvable number.
+ *
+ * Per-row `theoretical_day_pnl` (`PositionRow.theoretical_day_pnl`, backend/
+ * api/schemas.py) is `null` for a pure-equity row (the metric is F&O-only)
+ * and for an F&O leg the backend's frozen-vol reprice couldn't resolve this
+ * cycle (missing average_price, cold Greeks cache, etc.) — "skip the gapped
+ * leg, never zero-fill" (CLAUDE.md's missing-vs-zero convention). A row
+ * missing the field entirely (older cache, in-flight deploy) is treated the
+ * same as an explicit null.
+ *
+ * Returns `null`, not `0`, when ZERO rows have a resolvable value — e.g. a
+ * pure-equity book, or an empty positions array. That is a confirmed state
+ * ("no F&O leg to report"), not a gap, and callers must render it as `—`,
+ * never `₹0` (same convention as `sumMarginAvail`/`sumLiveCashTotal` in
+ * fundsAggregate.js). Returns the real summed `0` only when at least one
+ * row resolved and the contributing values happen to net to zero.
+ *
+ * @param {Array<{theoretical_day_pnl?: number|null}>|null|undefined} rows
+ * @returns {number|null}
+ */
+export function sumTheoreticalDayPnl(rows) {
+  let sum = 0;
+  let hadAny = false;
+  for (const r of (rows ?? [])) {
+    const v = r?.theoretical_day_pnl;
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      sum += v;
+      hadAny = true;
+    }
+  }
+  return hadAny ? sum : null;
+}
+
+/**
  * Compute today's day P&L and lifetime P&L for F&O/derivative positions only.
  * Excludes equity (NSE/BSE) positions to avoid double-counting with the H pill.
  *

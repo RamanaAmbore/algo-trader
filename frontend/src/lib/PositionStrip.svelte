@@ -496,18 +496,24 @@
   // not a generic "market change").
   // THEORETICAL counterpart to slot 1's raw/actual Day P&L: the frozen-vol
   // Black-Scholes/Black-76 reprice delta since this morning's baseline
-  // (backend: `theoretical_daily_loss` — `grammar.py:_portfolio_theoretical_loss_daily()`,
-  // built for the `loss-positions-total` guard redesign). Portfolio-wide
-  // (not per-position), matching this pill's own aggregate-across-accounts
+  // (backend: per-row `theoretical_day_pnl` on each `PositionRow` — built
+  // for the `loss-positions-total` guard redesign). Portfolio-wide (summed
+  // across every row), matching this pill's own aggregate-across-accounts
   // shape — F&O only, so it is blind to equity P&L and to vega moves
   // (σ is frozen at this morning's value).
   //
-  // Moved to portfolioAggregates (portfolioStore.svelte.js) — reads from
-  // SSOT. Wired 2026-12-01: `PositionsResponse.theoretical_daily_loss`,
-  // published from `positionsStore`'s own fetch. Null (not 0) while never
-  // published or the backend has nothing to report — renders '—', never a
-  // fabricated 0 (same rule as the other null-until-first-poll values on
-  // this strip).
+  // 2026-12-01 redesign (per explicit operator decision — "it should be
+  // derived in store, and used in navstrip"): no longer a backend-cached,
+  // restart-fragile portfolio-wide scalar. The backend now attaches
+  // `theoretical_day_pnl` directly to EACH position row (`PositionRow.
+  // theoretical_day_pnl`, backend/api/schemas.py), and this pill reads
+  // `portfolioAggregates.theoreticalDailyLoss` (portfolioStore.svelte.js),
+  // a frontend-derived `$derived.by` that sums that per-row field itself
+  // (via `sumTheoreticalDayPnl` in nav.js) — a gapped leg is skipped, never
+  // zero-filled. Null (not 0) while no positions poll has ever landed this
+  // session, or a real poll landed with zero rows resolvable (e.g. a
+  // pure-equity book) — renders '—', never a fabricated 0 (same rule as
+  // the other null-until-first-poll values on this strip).
   const _theoDayPnl = $derived(portfolioAggregates.theoreticalDailyLoss);
   // Holdings day P&L SSOT: holdingsDayPnlStore is the module-level singleton
   // that aggregates at 4 Hz via symbolTickCount throttle, mirroring the
@@ -824,9 +830,12 @@
          "theoretical, not actual" without borrowing another pill's hue.
          Renamed from "Adjusted Market Change" 2026-12-02 (clearer label,
          same metric). Wired to `portfolioAggregates.theoreticalDailyLoss`
-         — null (never a fabricated 0) whenever no live tick has published
-         this process, the cached tick is from a prior session, or the
-         book holds no F&O underlying. --><span class={'ps-agg-v ps-theo ' + (_theoDayPnl > 0 ? 'ps-pos' : _theoDayPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pt')}
+         (portfolioStore.svelte.js) — a per-request, frontend-derived sum
+         of each position row's own `theoretical_day_pnl` field, no longer
+         dependent on a backend live-tick cache or a process restart.
+         null (never a fabricated 0) whenever no positions poll has ever
+         landed this session, or a real poll landed and zero rows had a
+         resolvable value (e.g. the book holds no F&O underlying). --><span class={'ps-agg-v ps-theo ' + (_theoDayPnl > 0 ? 'ps-pos' : _theoDayPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pt')}
       style="cursor:pointer" role="button" tabindex="0"
       title="Theoretical Day P&L — theoretical, F&O only"
       onclick={(e) => _openBreakdown(e, 'P')}

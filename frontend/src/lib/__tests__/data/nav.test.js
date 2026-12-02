@@ -6,6 +6,7 @@ import {
   isBaselineGap,
   baselineGapDayPnlSubstitute,
   aggregateDayPnlForPositions,
+  sumTheoreticalDayPnl,
   navTotalRow,
   positionsPnlFiltered,
   dayChangePct,
@@ -297,6 +298,92 @@ describe('aggregateDayPnlForPositions', () => {
   it('handles single row', () => {
     const rows = [{ pnl: 800, prev_settlement_pnl: 300 }];
     expect(aggregateDayPnlForPositions(rows)).toBe(500);
+  });
+});
+
+// ── sumTheoreticalDayPnl ─────────────────────────────────────────────────────
+//
+// 2026-12-01 redesign: `PositionRow.theoretical_day_pnl` now lives on each
+// position row (replacing a backend-cached, restart-fragile portfolio-wide
+// scalar). This helper is the SSOT summation `portfolioAggregates.
+// theoreticalDailyLoss` (portfolioStore.svelte.js) delegates to — "skip the
+// gapped leg, never zero-fill" per row, `null` (not `0`) only when ZERO
+// rows have a resolvable value.
+
+describe('sumTheoreticalDayPnl', () => {
+  it('(a) sums only rows with a real number, skipping null/undefined ones', () => {
+    const rows = [
+      { theoretical_day_pnl: 1500 },
+      { theoretical_day_pnl: null },       // gapped leg — skipped, not zero-filled
+      { theoretical_day_pnl: undefined },  // missing field — skipped
+      { theoretical_day_pnl: -500 },
+    ];
+    expect(sumTheoreticalDayPnl(rows)).toBe(1000);
+  });
+
+  it('(b) returns null when zero rows have a resolvable value', () => {
+    const rows = [
+      { theoretical_day_pnl: null },
+      { theoretical_day_pnl: null },
+    ];
+    expect(sumTheoreticalDayPnl(rows)).toBeNull();
+  });
+
+  it('(b) returns null for an empty array', () => {
+    expect(sumTheoreticalDayPnl([])).toBeNull();
+  });
+
+  it('(b) returns null for null/undefined input (no poll yet)', () => {
+    expect(sumTheoreticalDayPnl(null)).toBeNull();
+    expect(sumTheoreticalDayPnl(undefined)).toBeNull();
+  });
+
+  it('(c) sums across multiple contributing F&O rows (not average, not first-match)', () => {
+    const rows = [
+      { theoretical_day_pnl: 2000 },
+      { theoretical_day_pnl: 3000 },
+      { theoretical_day_pnl: -1500 },
+      { theoretical_day_pnl: 750 },
+    ];
+    expect(sumTheoreticalDayPnl(rows)).toBe(4250);
+  });
+
+  it('(d) a pure-equity row (no field, or explicitly null) is excluded without breaking the sum of other rows', () => {
+    const rows = [
+      { tradingsymbol: 'RELIANCE', exchange: 'NSE' },                       // no field at all
+      { tradingsymbol: 'TCS', exchange: 'NSE', theoretical_day_pnl: null }, // explicit null
+      { tradingsymbol: 'NIFTY25DEC25000CE', theoretical_day_pnl: 4200 },
+      { tradingsymbol: 'BANKNIFTY25DEC50000PE', theoretical_day_pnl: -1200 },
+    ];
+    expect(sumTheoreticalDayPnl(rows)).toBe(3000);
+  });
+
+  it('confirmed-flat F&O book still returns a real 0, not null (at least one row resolved)', () => {
+    const rows = [
+      { theoretical_day_pnl: 1000 },
+      { theoretical_day_pnl: -1000 },
+    ];
+    expect(sumTheoreticalDayPnl(rows)).toBe(0);
+  });
+
+  it('a NaN theoretical_day_pnl is excluded (Number.isFinite guard, never poisons the sum)', () => {
+    const rows = [
+      { theoretical_day_pnl: NaN },
+      { theoretical_day_pnl: 500 },
+    ];
+    expect(sumTheoreticalDayPnl(rows)).toBe(500);
+  });
+
+  it('a non-numeric theoretical_day_pnl (string) is excluded, never coerced', () => {
+    // Intentionally wrong type to exercise the runtime `typeof v === 'number'`
+    // guard (a malformed/legacy-cache row) — cast via `any` rather than
+    // `@ts-expect-error` since the union-typed array literal's error surfaces
+    // at the call site below, not at this declaration.
+    const rows = /** @type {any[]} */ ([
+      { theoretical_day_pnl: '1000' },
+      { theoretical_day_pnl: 250 },
+    ]);
+    expect(sumTheoreticalDayPnl(rows)).toBe(250);
   });
 });
 

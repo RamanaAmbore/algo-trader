@@ -319,25 +319,6 @@ function _bookStaleMeta(r) {
   return { staleAccounts: r?.stale_accounts ?? [], asOf: r?.as_of ?? null };
 }
 
-// 2026-12-01 — `PositionsResponse.theoretical_daily_loss` (see backend/api/
-// schemas.py for the field's own docstring) side-channel-published from
-// `positionsStore`'s own `parse()`, the SAME pattern `_publishPositionsRows`
-// already uses for per-symbol tick data. NOT carried through the `meta`
-// option: `extractStaleMeta` (dataStore.svelte.js) hardcodes its return
-// shape to exactly `{degraded, staleAccounts, asOf, fetchFailed}` and drops
-// any other key a `meta()` callback returns, so a scalar field needs its
-// own reactive slot instead.
-let _theoreticalDailyLoss = $state(/** @type {number|null} */ (null));
-/** @param {any} r */
-function _publishTheoreticalDailyLoss(r) {
-  _theoreticalDailyLoss = (typeof r?.theoretical_daily_loss === 'number') ? r.theoretical_daily_loss : null;
-}
-/** Portfolio-wide theoretical Day P&L move (frozen-vol reprice since this
- *  morning's baseline) from the last successful `positionsStore` fetch.
- *  null when never published, or the backend itself has nothing to report
- *  (missing-vs-zero — see the field's own schemas.py docstring). */
-export function getTheoreticalDailyLoss() { return _theoreticalDailyLoss; }
-
 // ── Positions ─────────────────────────────────────────────────────────────
 
 /**
@@ -354,7 +335,6 @@ export const positionsStore = createDataStore({
   parse:   (r) => {
     const rows = r?.rows ?? [];
     _publishPositionsRows(rows);
-    _publishTheoreticalDailyLoss(r);
     return rows;
   },
 });
