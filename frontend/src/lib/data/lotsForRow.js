@@ -85,6 +85,50 @@ function _computeLots(sym, itype, qPos, qHold, inst, row) {
 }
 
 /**
+ * Display quantity for a MarketPulse/Performance position row — mirrors
+ * `legDisplayQty` (derivativesMath.js, the derivatives Legs grid's own
+ * SSOT) for a surface built on the unified Pulse row shape instead of a
+ * candidate-leg object.
+ *
+ * Kite zeroes `quantity` (and `average_price`) once a position's net
+ * qty hits zero, so `row.qty_pos` is a genuine 0 for a CLOSED F&O
+ * position. The backend separately restores the entry lot count on
+ * `PositionRow.lots` for exactly that case (`backend/api/schemas.py` —
+ * "Entry lot count for a CLOSED (quantity == 0) F&O position" — None
+ * for every other row). Before this fix the Pulse Qty/Lots columns
+ * never read that restored value (mergePositionRows never threaded
+ * `lots` onto the unified row at all), so a closed F&O leg showed Qty
+ * blank/0 and Lots 0 while the derivatives Legs grid — which already
+ * reads `c.lots` via `legDisplayQty`/`legLotsValue` — correctly showed
+ * the real entry size. This restores parity.
+ *
+ * Base case is UNCHANGED from the original `qty_pos + qty_hold` sum
+ * (never branches on instrument type to pick one or the other — a row
+ * is either a position or a holding, never both, so summing both is
+ * always safe and matches `lotsForRow`'s own "never both" convention).
+ * Only overridden when that sum is genuinely 0 AND the backend-restored
+ * `row.lots` marker is present — a signal that is, by the backend's own
+ * contract above, NEVER set for an open position or a holding, so this
+ * can never misfire and mask a real (non-derivative, or cold-instruments-
+ * cache) open position's quantity the way branching on `itype` first
+ * would have (an earlier draft of this fix did exactly that, and was
+ * caught before shipping — a cold/unresolved instrument lookup must
+ * never cause a real open qty_pos to be silently dropped).
+ *
+ * @param {any} row - unified MarketPulse row (qty_pos, qty_hold, lots)
+ * @param {any} inst - caller's `getInstrument(symbol)` lookup, used only
+ *   for the closed-F&O lot_size fallback below (never to pick qty_pos
+ *   vs qty_hold — see the "Base case" paragraph above)
+ * @returns {number}
+ */
+export function pulseDisplayQty(row, inst) {
+  const raw = (Number(row?.qty_pos) || 0) + (Number(row?.qty_hold) || 0);
+  if (raw !== 0 || row?.lots == null) return raw;
+  const lot = Number(inst?.ls) || 0;
+  return lot > 0 ? Number(row.lots) * lot : raw;
+}
+
+/**
  * Compute the lot-count for a holdings/positions row.
  * Accepts either:
  *   - the unified MarketPulse row shape (tradingsymbol, qty_pos, qty_hold, _isTotal)

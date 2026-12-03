@@ -17,6 +17,8 @@
 import { aggCompact, ltpDayClass, pctFmtGrid as _pctFmtGrid } from '$lib/format.js';
 import { dayChangePct } from '$lib/data/nav.js';
 import { positionStateBadge } from '$lib/data/positionStateBadge.js';
+import { pulseDisplayQty } from '$lib/data/lotsForRow.js';
+import { getInstrument } from '$lib/data/instruments';
 
 /** Minimal HTML-escape for values interpolated into a cellRenderer's
  *  returned string (ag-Grid sets it via innerHTML) — the glyph is a
@@ -541,9 +543,23 @@ function _pnlPctValueGetter(p) {
 
 // Net qty (positions + holdings combined). Returns null when zero so the
 // cell renders as "—" rather than "0".
+//
+// A closed (qty=0) F&O position falls back to the entry-size restoration
+// `pulseDisplayQty` provides (via the backend-restored `row.lots` —
+// mergePositionRows threads it through) — matching the derivatives Legs
+// grid's own `legDisplayQty`-driven Qty/Lots parity (2026-12-03 fix; see
+// `pulseDisplayQty`'s own doc for the full root-cause writeup). A real
+// open position's qty_pos/qty_hold is used as-is, unaffected.
 function _qtyNetValueGetter(p) {
   if (p.data?._isTotal) return null;
-  const q = (Number(p.data?.qty_pos) || 0) + (Number(p.data?.qty_hold) || 0);
+  const sym  = String(p.data?.tradingsymbol || '').toUpperCase();
+  const inst = sym ? getInstrument(sym) : null;
+  // pulseDisplayQty's base case is the exact original qty_pos+qty_hold
+  // sum, unchanged; it only overrides when that sum is 0 AND the
+  // backend-restored row.lots marker is present (closed F&O leg) — see
+  // that function's own doc for why it never branches on instrument
+  // type first.
+  const q = pulseDisplayQty(p.data, inst);
   return q === 0 ? null : q;
 }
 

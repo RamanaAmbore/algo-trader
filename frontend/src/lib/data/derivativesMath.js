@@ -36,8 +36,15 @@ import { getInstrument } from '$lib/data/instruments';
 /**
  * True when a candidate leg's live quantity is flat (net zero) — the row
  * still renders (CLOSED split tag, realised P&L feeding TOTAL/Day P&L),
- * but its LIVE price feed is frozen (no further ticks read) and its Qty
- * cell renders a literal 0, not the entry-size fallback used elsewhere.
+ * but its LIVE price feed is frozen (no further ticks read).
+ *
+ * 2026-12-03 fix: the Qty cell used to render a hardcoded literal `0`
+ * for a closed leg regardless of `legDisplayQty`'s own restored entry
+ * size — inconsistent with the Lots/Avg/P&L cells on the SAME row,
+ * which already read that restored value. Qty now reads
+ * `legDisplayQty(c)` like every sibling cell; `legIsClosed` itself is
+ * unchanged — still the shared gate for `cand-closed` row dimming,
+ * `isClosable` (Close-button gating), and the frozen-LTP branch above.
  * @param {any} c
  * @returns {boolean}
  */
@@ -80,12 +87,13 @@ export function legChgPct(c, ltp) {
 }
 
 /**
- * Display quantity for a candidate leg — the SAME value the Lots/dir/
- * cost/pnl cells read (NOT what the Qty cell itself renders when closed;
- * that cell shows a literal 0 instead, see `legIsClosed`). Falls back to
- * the entry size for a closed eq row (sold-today, shows opening_qty) or a
- * closed F&O row (backend-restored `c.lots`, multiplied by the
- * instrument's own lot size to get contracts).
+ * Display quantity for a candidate leg — the SAME value the Qty/Lots/
+ * dir/cost/pnl cells all read (2026-12-03: the Qty cell previously showed
+ * a hardcoded literal 0 for a closed leg instead of this value — fixed,
+ * see `legIsClosed`'s doc). Falls back to the entry size for a closed eq
+ * row (sold-today, shows opening_qty) or a closed F&O row (backend-
+ * restored `c.lots`, multiplied by the instrument's own lot size to get
+ * contracts).
  * @param {any} c
  * @returns {number}
  */

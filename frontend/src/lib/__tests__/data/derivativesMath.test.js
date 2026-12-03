@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { annotateOptionCandidates, computeExpiryBands, rollupByUnderlying, perRootReduce, buildStrategyMatcher, interpAt, legPnlDisplay, legPnlTotal, isFOSymbol, equityLinearLeg, curveBasisEqValue, isDraftLegIncluded, legPnlPct, legCaptPct } from '$lib/data/derivativesMath.js';
+import { annotateOptionCandidates, computeExpiryBands, rollupByUnderlying, perRootReduce, buildStrategyMatcher, interpAt, legPnlDisplay, legPnlTotal, isFOSymbol, equityLinearLeg, curveBasisEqValue, isDraftLegIncluded, legPnlPct, legCaptPct, legIsClosed, legDisplayQty } from '$lib/data/derivativesMath.js';
 import { legExtrinsicDisplay } from '$lib/data/expiryPnl.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1179,5 +1179,63 @@ describe('legCaptPct — lifetime P&L as a % of theoretical Exp P&L ("captured s
 
   it('can exceed 100% when the position has already captured more than the current theoretical payoff implies (e.g. decayed from a higher peak)', () => {
     expect(legCaptPct(1000, 500)).toBeCloseTo(200, 6);
+  });
+});
+
+// ── legIsClosed / legDisplayQty — closed-position Qty/Lots fix (2026-12-03) ──
+//
+// Operator: "closed position qty and lots is not correct in positions grids
+// of derivatives... fix the issue in all position surfaces, where the
+// closed positions also show up." Root cause: the Qty cell on the
+// derivatives Legs grid (CandidateLegRow.svelte) used to render a
+// hardcoded literal 0 for a closed leg instead of legDisplayQty's own
+// restored entry size — inconsistent with the Lots/Avg/P&L cells on the
+// SAME row, which already read that value. legIsClosed itself is
+// unchanged (still gates row dimming / Close-button availability); only
+// the Qty cell's own markup (not tested here — see the Playwright spec)
+// now reads legDisplayQty like every sibling cell.
+
+describe('legIsClosed', () => {
+  it('true when qty is exactly 0', () => {
+    expect(legIsClosed({ qty: 0 })).toBe(true);
+  });
+  it('true when qty is absent (treated as 0)', () => {
+    expect(legIsClosed({})).toBe(true);
+  });
+  it('false for a non-zero open long or short position', () => {
+    expect(legIsClosed({ qty: 75 })).toBe(false);
+    expect(legIsClosed({ qty: -75 })).toBe(false);
+  });
+});
+
+describe('legDisplayQty — closed F&O leg restoration (the Qty cell\'s own SSOT)', () => {
+  it('a closed F&O leg (qty=0, backend-restored c.lots present) returns a non-zero entry size, never a bare 0', () => {
+    // Cold/unresolved instruments cache in this Vitest environment falls
+    // back to lot_size=1 (legDisplayQty's own `|| 1` guard) — the
+    // restoration multiplier itself (c.lots * lot_size) is what this test
+    // pins, not a specific real lot_size. See lotsForRow.test.js's
+    // pulseDisplayQty suite for the lot_size-aware parity assertion
+    // against the SAME backend-restored `lots` value.
+    const c = { kind: 'opt', qty: 0, lots: 2, symbol: 'NIFTY26DEC25000CE' };
+    const displayQty = legDisplayQty(c);
+    expect(displayQty).not.toBe(0);
+    expect(displayQty).toBe(2); // 2 lots * cold-cache lot_size fallback (1)
+  });
+
+  it('a closed F&O leg with NO restored lots (lots null/absent) falls back to the real (zero) qty — never fabricates a size', () => {
+    expect(legDisplayQty({ kind: 'opt', qty: 0, lots: null, symbol: 'NIFTY26DEC25000CE' })).toBe(0);
+    expect(legDisplayQty({ kind: 'opt', qty: 0, symbol: 'NIFTY26DEC25000CE' })).toBe(0);
+  });
+
+  it('an OPEN F&O leg (qty != 0) always returns the real raw qty, regardless of any stray `lots` value', () => {
+    expect(legDisplayQty({ kind: 'opt', qty: 75, lots: 999, symbol: 'NIFTY26DEC25000CE' })).toBe(75);
+  });
+
+  it('a closed equity leg (sold today) restores opening_qty, the equity-side sibling of the F&O lots restoration', () => {
+    expect(legDisplayQty({ kind: 'eq', qty: 0, opening_qty: 100, symbol: 'RELIANCE' })).toBe(100);
+  });
+
+  it('_residualQty (expiry-tab MCX netting) always wins over either restoration path', () => {
+    expect(legDisplayQty({ kind: 'opt', qty: 0, lots: 2, _residualQty: 5, symbol: 'NIFTY26DEC25000CE' })).toBe(5);
   });
 });

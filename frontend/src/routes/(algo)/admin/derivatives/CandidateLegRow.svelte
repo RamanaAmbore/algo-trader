@@ -660,9 +660,18 @@
        couldn't resolve this cycle — same bare-field null-guard pattern as
        `c.prev_close` two cells below. -->
   <span class="num cell-muted">{c.model_price != null ? priceFmt(Number(c.model_price)) : '—'}</span>
-  {#if isClosed}
-    <span class="num cell-flat">0</span>
-  {:else if pendingQty > 0}
+  <!-- Qty cell (2026-12-03 fix) — previously hardcoded a literal `0` for
+       a closed leg regardless of `displayQty`'s own restored entry size,
+       even though the Lots/Avg/P&L cells on the SAME row already showed
+       that non-zero entry-size context (legDisplayQty/legLotsValue,
+       derivativesMath.js/lotsForRow.js). Operator: "closed position qty
+       and lots is not correct in positions grids of derivatives." Qty now
+       shows the SAME `displayQty` every sibling cell already reads, so a
+       closed F&O/eq leg's Qty/Lots/Avg/P&L agree with each other instead
+       of Qty alone reading 0 next to a real Lots/Avg/P&L. `isClosed` still
+       dims the whole row (`.cand-row.cand-closed`'s own opacity rule) —
+       this cell no longer needs its own separate flat/muted override. -->
+  {#if pendingQty > 0}
     <!-- Single subgrid cell — both chips are flex children of ONE span so
          the row never emits two direct children for one column track
          (would silently shift every later cell in the subgrid). -->
@@ -673,7 +682,7 @@
       {/if}
     </span>
   {:else}
-    <span class="num {displayQty < 0 ? 'kv-neg' : 'kv-pos'}">{displayQty}</span>
+    <span class="num {displayQty < 0 ? 'kv-neg' : displayQty > 0 ? 'kv-pos' : 'cell-flat'}">{displayQty}</span>
   {/if}
   <span class="num cell-muted" title="Quantity carried overnight from yesterday's session close.">
     {c.overnight_quantity ? qtyFmt(c.overnight_quantity) : (c.opening_qty ? qtyFmt(c.opening_qty) : '—')}

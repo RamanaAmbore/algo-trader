@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkSymColLeft, mkSymColRight } from '../../data/pulseColumns.js';
 // @ts-ignore -- node:fs types are not installed for svelte-check; vitest resolves it at runtime.
 import { readFileSync } from 'node:fs';
@@ -8,6 +8,26 @@ import { readFileSync } from 'node:fs';
 // (mkExpPnlCol/mkExtrinsicCol now take a getDerivedByKey accessor instead,
 // and _dayPnlPctValueGetter computes from row fields) — the vi.mock()
 // calls that used to stand in for those imports were removed as dead code.
+//
+// 2026-12-03 (closed-position Qty/Lots fix): `_qtyNetValueGetter` now
+// calls `getInstrument` ($lib/data/instruments) for the closed-F&O
+// entry-size restoration fallback. Mocked here so the restoration path
+// is deterministically testable; every PRE-EXISTING test in this file
+// that calls mkRightColDefs/qty_net is unaffected — `getInstrument`
+// returns `undefined` by default with no `.mockReturnValue()` set,
+// identical to the "no instruments lookup happens" behavior those tests
+// already ran under before this import existed.
+
+vi.mock('$lib/data/instruments', () => ({
+  getInstrument: vi.fn(),
+}));
+
+import { getInstrument } from '$lib/data/instruments';
+const _getInstrument = vi.mocked(getInstrument);
+
+afterEach(() => {
+  _getInstrument.mockReset();
+});
 
 import { mkRightColDefs, mkPrevCol, dirCls, mkPnlCellClass, mkPosSummaryCols, mkHoldSummaryCols, mkDeltaCol, mkThetaCol, mkLtpCol, mkAcctColTrailing, ltpHeatVs, ltpHeatClasses, mkCaptPctCol } from '../../data/pulseColumns.js';
 import { mergePositionRows, finalizeRows } from '../../data/pulseUnified.js';
@@ -1420,5 +1440,100 @@ describe('mkCaptPctCol — lifetime P&L as a % of theoretical Exp P&L ("Capt %")
     expect(expPnlIdx).toBe(pnlPerShareIdx + 1);
     expect(extrinsicIdx).toBe(expPnlIdx + 1);
     expect(captPctIdx).toBe(extrinsicIdx + 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// qty_net column — closed-position restoration (2026-12-03 fix)
+//
+// Operator: "closed position qty and lots is not correct in positions
+// grids of derivatives... fix the issue in all position surfaces, where
+// the closed positions also show up." Pulse's Qty column previously
+// showed a bare 0/blank for a closed F&O leg because the unified row's
+// qty_pos is a genuine 0 (Kite zeroes it on close) and the backend's
+// restored `lots` field was never threaded onto the row at all — see
+// mergePositionRows' own `lots` passthrough tests below for the other
+// half of this fix.
+// ---------------------------------------------------------------------------
+
+describe('mkRightColDefs — qty_net column (closed F&O restoration, 2026-12-03)', () => {
+  it('an open position renders its real qty_pos unchanged (no instrument lookup needed)', () => {
+    const cols = mkRightColDefs(makeOpts());
+    const col = cols.find(c => c.colId === 'qty_net');
+    expect(col.valueGetter({ data: { qty_pos: 75, qty_hold: 0 } })).toBe(75);
+  });
+
+  it('a confirmed-flat (qty=0, no restored lots) row renders null ("—"), not a fabricated value', () => {
+    const cols = mkRightColDefs(makeOpts());
+    const col = cols.find(c => c.colId === 'qty_net');
+    expect(col.valueGetter({ data: { qty_pos: 0, qty_hold: 0, lots: null } })).toBeNull();
+  });
+
+  it('a closed F&O leg (qty_pos=0, lots restored) renders the real entry size via getInstrument\'s lot_size, never 0', () => {
+    _getInstrument.mockReturnValue({ t: 'CE', ls: 75 });
+    const cols = mkRightColDefs(makeOpts());
+    const col = cols.find(c => c.colId === 'qty_net');
+    const value = col.valueGetter({ data: { tradingsymbol: 'NIFTY26DEC25000CE', qty_pos: 0, qty_hold: 0, lots: 2 } });
+    expect(value).toBe(150);
+  });
+
+  it('TOTAL rows are unaffected — still null regardless of any lots field', () => {
+    const cols = mkRightColDefs(makeOpts());
+    const col = cols.find(c => c.colId === 'qty_net');
+    expect(col.valueGetter({ data: { _isTotal: true, qty_pos: 0, qty_hold: 0, lots: 2 } })).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// mergePositionRows — lots field pass-through (2026-12-03 fix)
+//
+// `PositionRow.lots` (backend/api/schemas.py) is restored ONLY for a
+// CLOSED F&O position — never defaulted to 0, never set when absent, so
+// `lotsForRow`'s/`pulseDisplayQty`'s own "trust this only when non-null"
+// fast path can never misfire for a genuinely open position.
+// ---------------------------------------------------------------------------
+
+describe('mergePositionRows — lots pass-through (2026-12-03)', () => {
+  function _ctx() {
+    return { snapOf: () => null, getInst: () => null, baseDayPnlForPosition: () => 0 };
+  }
+
+  it('carries a real closed-position lots value from the raw row onto the unified row', () => {
+    const byKey = {};
+    const raw = {
+      symbol: 'NIFTY26DEC25000CE', tradingsymbol: 'NIFTY26DEC25000CE',
+      exchange: 'NFO', account: 'ZG0790', quantity: 0, average_price: 0,
+      lots: 2,
+    };
+    mergePositionRows(byKey, [raw], true, {}, _ctx());
+    const row = Object.values(byKey)[0];
+    expect(row.lots).toBe(2);
+  });
+
+  it('stays undefined (never a fabricated 0) for an open position with no restored lots field', () => {
+    const byKey = {};
+    const raw = {
+      symbol: 'NIFTY26DEC25000CE', tradingsymbol: 'NIFTY26DEC25000CE',
+      exchange: 'NFO', account: 'ZG0790', quantity: 75, average_price: 200,
+    };
+    mergePositionRows(byKey, [raw], true, {}, _ctx());
+    const row = Object.values(byKey)[0];
+    expect(row.lots).toBeUndefined();
+  });
+
+  it('a null lots on one leg never clobbers an already-set non-null value from a sibling leg', () => {
+    const byKey = {};
+    const ctx = _ctx();
+    const legA = {
+      symbol: 'NIFTY26DEC25000CE', tradingsymbol: 'NIFTY26DEC25000CE',
+      exchange: 'NFO', account: 'ZG0790', quantity: 0, average_price: 0, lots: 2,
+    };
+    const legB = {
+      symbol: 'NIFTY26DEC25000CE', tradingsymbol: 'NIFTY26DEC25000CE',
+      exchange: 'NFO', account: 'ZG0790', quantity: 0, average_price: 0, lots: null,
+    };
+    mergePositionRows(byKey, [legA, legB], true, {}, ctx);
+    const row = Object.values(byKey)[0];
+    expect(row.lots).toBe(2);
   });
 });

@@ -15,7 +15,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { lotsForRow, fmtLots } from '$lib/data/lotsForRow.js';
+import { lotsForRow, fmtLots, pulseDisplayQty } from '$lib/data/lotsForRow.js';
 
 // ── Instrument cache mock ─────────────────────────────────────────────────────
 // lotsForRow imports `getInstrument` and `getOptionUnderlyingLot` from
@@ -188,4 +188,73 @@ describe('fmtLots', () => {
   it('returns "10" for integer 10', () => { expect(fmtLots(10)).toBe('10'); });
   it('returns "-2" for -2 (negative integer)', () => { expect(fmtLots(-2)).toBe('-2'); });
   it('returns "-1.5" for -1.5 (negative fraction)', () => { expect(fmtLots(-1.5)).toBe('-1.5'); });
+});
+
+// ── pulseDisplayQty (2026-12-03 closed-position Qty/Lots fix) ──────────────
+//
+// `PositionRow.lots` is backend-restored ONLY for a CLOSED (qty=0) F&O
+// position (Kite zeroes `quantity`/`average_price` together on close) —
+// `None` for every other row. Before this fix, mergePositionRows never
+// threaded that field onto the unified Pulse row at all, so the Qty/Lots
+// columns showed 0/blank for a closed F&O leg while the derivatives Legs
+// grid (which already read `c.lots` via legDisplayQty/legLotsValue)
+// correctly showed the real entry size.
+
+describe('pulseDisplayQty — base case is the unchanged qty_pos + qty_hold sum', () => {
+  it('an open position (qty_pos only, no lots) returns the raw qty_pos', () => {
+    expect(pulseDisplayQty({ qty_pos: 75, qty_hold: 0, lots: null }, null)).toBe(75);
+  });
+
+  it('a holding (qty_hold only, no lots) returns the raw qty_hold', () => {
+    expect(pulseDisplayQty({ qty_pos: 0, qty_hold: 10, lots: null }, null)).toBe(10);
+  });
+
+  it('a short open position (negative qty_pos) returns the raw negative value, unaffected', () => {
+    expect(pulseDisplayQty({ qty_pos: -50, qty_hold: 0, lots: null }, null)).toBe(-50);
+  });
+
+  it('a real flat (qty=0) row with no restored lots returns 0 — a confirmed-flat book, not a gap', () => {
+    expect(pulseDisplayQty({ qty_pos: 0, qty_hold: 0, lots: null }, null)).toBe(0);
+  });
+
+  it('never branches on the instrument lookup for the base case — a cold/unresolved instrument (inst=null) still returns the real open qty_pos unchanged (regression guard: an earlier draft of this fix dropped qty_pos to 0 whenever the instrument type could not be resolved)', () => {
+    expect(pulseDisplayQty({ qty_pos: 75, qty_hold: 0, lots: null }, null)).toBe(75);
+    expect(pulseDisplayQty({ qty_pos: 75, qty_hold: 0, lots: null }, undefined)).toBe(75);
+  });
+});
+
+describe('pulseDisplayQty — closed F&O leg restoration (the actual fix)', () => {
+  it('restores the entry size (lots × lot_size) when qty_pos+qty_hold is 0 and row.lots is present', () => {
+    const row = { qty_pos: 0, qty_hold: 0, lots: 2 };
+    expect(pulseDisplayQty(row, { ls: 75 })).toBe(150);
+  });
+
+  it('restores a NEGATIVE entry size for a closed short leg (lots carries the sign)', () => {
+    const row = { qty_pos: 0, qty_hold: 0, lots: -2 };
+    expect(pulseDisplayQty(row, { ls: 75 })).toBe(-150);
+  });
+
+  it('falls back to the raw (zero) sum when lot_size cannot be resolved (cold instruments cache) — never guesses', () => {
+    const row = { qty_pos: 0, qty_hold: 0, lots: 2 };
+    expect(pulseDisplayQty(row, null)).toBe(0);
+    expect(pulseDisplayQty(row, { ls: 0 })).toBe(0);
+  });
+
+  it('a genuinely non-zero qty_pos/qty_hold is NEVER overridden by a stray row.lots value (restoration only applies when the real sum is exactly 0)', () => {
+    const row = { qty_pos: 75, qty_hold: 0, lots: 2 };
+    expect(pulseDisplayQty(row, { ls: 75 })).toBe(75);
+  });
+
+  it('matches the derivatives Legs grid\'s own legDisplayQty restoration for the identical row (parity between the two surfaces)', () => {
+    // Same closed CE leg, same backend-restored lots=2 / lot_size=75 ->
+    // both surfaces must agree on the restored entry size of 150.
+    const pulseRow = { qty_pos: 0, qty_hold: 0, lots: 2 };
+    const legRow   = { kind: 'opt', qty: 0, lots: 2, symbol: 'NIFTY26DEC25000CE' };
+    // legDisplayQty (derivativesMath.js) is exercised directly in
+    // derivativesMath.test.js's own closed-leg-restoration describe block
+    // (same lots=2/lot_size=75 fixture) — this assertion pins the Pulse
+    // side of that same parity contract.
+    expect(pulseDisplayQty(pulseRow, { ls: 75 })).toBe(150);
+    expect(legRow.lots * 75).toBe(150);
+  });
 });

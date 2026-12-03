@@ -508,6 +508,24 @@ export function mergePositionRows(byKey, pos, includePos, cq, ctx) {
     row.is_orphan      = r.is_orphan === true;
     row.pair_group_key = r.pair_group_key ?? null;
     row.has_gtt        = r.has_gtt === true;
+    // lots (2026-12-03 fix) — `PositionRow.lots` (backend/api/schemas.py)
+    // is the backend-restored entry lot count for a CLOSED (quantity==0)
+    // F&O position (Kite zeroes `quantity`/`average_price` together once
+    // net qty hits zero, so the frontend can't re-derive the entry size
+    // from qty/lot_size alone any more) — `None` for every OTHER row by
+    // design. Never defaulted to 0 and never set when absent: a real 0
+    // here would wrongly short-circuit `lotsForRow`'s own `row.lots !=
+    // null` fast-path trust-this-value check for a genuinely-open
+    // position (see that function's own doc). Additive across a rare
+    // same-symbol multi-product merge, same convention as `qty_pos`
+    // above, though in practice at most one contributing leg carries a
+    // non-null `lots` (closed positions don't span products). Previously
+    // never threaded through at all — this is what made the derivatives
+    // Legs grid (which reads `c.lots` directly via `legDisplayQty`/
+    // `legLotsValue`) show a closed F&O leg's real entry size while
+    // MarketPulse's Lots/Qty columns (`lotsForRow`/`pulseDisplayQty`,
+    // pulseColumns.js) showed 0/blank for the exact same position.
+    if (r.lots != null) row.lots = (row.lots ?? 0) + Number(r.lots);
     // model_price (2026-12-03) — raw per-leg model-derived fair value
     // (`PositionRow.model_price`, backend/api/schemas.py). A pure price
     // field (not amount-shaped), so it is never summed across a merged
