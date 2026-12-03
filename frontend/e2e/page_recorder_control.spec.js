@@ -256,6 +256,29 @@ test.describe('PageRecorder — Record -> Pause/Stop -> Resume -> Stop flow', ()
     await expect(elapsed).toContainText(/\d:\d{2}/);
   });
 
+  // 2026-12-04 (operator): keep the row's left-to-right order unchanged,
+  // just make the ACTIVE recording dot harder to miss — a slow pulse,
+  // distinct from the "starting…" blink, that stops while paused.
+  test('the active-recording dot pulses; pausing stops the pulse', async ({ page }) => {
+    await page.setViewportSize(DESKTOP_VIEWPORT);
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    await page.locator('[data-testid="algo-ts-record-start"]').first().click();
+    const dot = page.locator('[data-testid="algo-ts-record-elapsed"] .ats-rec-dot').first();
+    await expect(dot).toBeVisible({ timeout: 10_000 });
+    // Svelte scopes the keyframes name with its own generated prefix
+    // (e.g. "s-LgVjq4WNw7r0-ats-rec-pulse") — match the suffix, not an
+    // exact string.
+    await expect(dot).toHaveCSS('animation-name', /ats-rec-pulse$/);
+
+    await page.locator('[data-testid="algo-ts-record-pause"]').first().click();
+    // Same element, now also carrying .ats-rec-dot-paused — the pulse
+    // must stop (animation-name: none), not merely "pause" visually.
+    await expect(dot).toHaveCSS('animation-name', 'none');
+  });
+
   test('Pause swaps Pause -> Resume IN PLACE (no third button); Stop stays available', async ({ page }) => {
     await page.setViewportSize(DESKTOP_VIEWPORT);
     await installMediaStubs(page);

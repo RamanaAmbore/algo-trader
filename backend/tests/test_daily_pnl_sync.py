@@ -82,6 +82,24 @@ class TestRunPnlSyncStep:
         assert "timed out" in mock_crit.call_args[0][0]
 
     @pytest.mark.asyncio
+    async def test_explicit_timeout_s_overrides_the_module_default(self):
+        """2026-12-04 — the Kite step needs its OWN longer timeout
+        without changing every other step's. `timeout_s` passed
+        explicitly must reach `asyncio.wait_for`, not just the module
+        constant (which a caller can no longer rely on patching after
+        this function is defined, since the default is bound once at
+        def-time, not re-read per call)."""
+        from backend.api import background as bg
+
+        proc = _fake_proc(returncode=0)
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
+            with patch("asyncio.wait_for", AsyncMock(wraps=asyncio.wait_for)) as mock_wait_for:
+                await bg._run_pnl_sync_step(
+                    "label", ["python"], root=pathlib.Path("/tmp"), timeout_s=12345,
+                )
+        assert mock_wait_for.call_args.kwargs["timeout"] == 12345
+
+    @pytest.mark.asyncio
     async def test_launch_failure_logs_critical_never_raises(self):
         from backend.api import background as bg
 
@@ -99,23 +117,28 @@ class TestDailyPnlSyncCycle:
 
         calls = []
 
-        async def _fake_step(label, argv, *, root):
-            calls.append((label, argv))
+        async def _fake_step(label, argv, *, root, timeout_s=None):
+            calls.append((label, argv, timeout_s))
 
         with patch.object(bg, "_run_pnl_sync_step", _fake_step):
             await bg._daily_pnl_sync_cycle()
 
         assert len(calls) == 3
-        # Step 1: Kite --mode sync
+        # Step 1: Kite --mode sync, with the longer one-time-catch-up
+        # timeout (2026-12-04 — the default 900s killed its first-ever
+        # clean run mid-progress).
         assert "kite_console_pnl_sync" in " ".join(calls[0][1])
         assert "sync" in calls[0][1]
-        # Step 2: Dhan bare invocation (incremental default)
+        assert calls[0][2] == bg._PNL_SYNC_KITE_STEP_TIMEOUT_S
+        # Step 2: Dhan bare invocation (incremental default), default timeout.
         assert "dhan_pnl_sync" in " ".join(calls[1][1])
         assert "--mode" not in calls[1][1]
-        # Step 3: Dhan derive-pnl --write
+        assert calls[1][2] == bg._PNL_SYNC_STEP_TIMEOUT_S
+        # Step 3: Dhan derive-pnl --write, default timeout.
         assert "dhan_pnl_sync" in " ".join(calls[2][1])
         assert "derive-pnl" in calls[2][1]
         assert "--write" in calls[2][1]
+        assert calls[2][2] == bg._PNL_SYNC_STEP_TIMEOUT_S
 
     @pytest.mark.asyncio
     async def test_one_step_crashing_never_blocks_the_remaining_steps(self):
@@ -123,7 +146,7 @@ class TestDailyPnlSyncCycle:
 
         calls = []
 
-        async def _flaky_step(label, argv, *, root):
+        async def _flaky_step(label, argv, *, root, timeout_s=None):
             calls.append(label)
             if "kite" in label:
                 raise RuntimeError("simulated crash inside step 1")
@@ -210,4 +233,7 @@ class TestSourceWiring:
         cycle_start = src.index("async def _daily_pnl_sync_cycle(")
         cycle_body = src[cycle_start:cycle_start + 1500]
         assert "steps = [" in cycle_body
-        assert "for label, argv in steps:" in cycle_body
+        # 2026-12-04 — each step tuple grew a third element (its own
+        # timeout_s) once the Kite step needed a longer one-time budget;
+        # the "plain extensible ordered list" shape itself is unchanged.
+        assert "for label, argv, timeout_s in steps:" in cycle_body

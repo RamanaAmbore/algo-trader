@@ -1187,16 +1187,33 @@ _PNL_SYNC_TASK: "asyncio.Task | None" = None
 # step here has no knock-on effect on anything else.
 _PNL_SYNC_STEP_TIMEOUT_S = 900
 
+# 2026-12-04 — the Kite Console step's FIRST-EVER clean run (confirmed
+# live: 2026-12-03, killed at the 900s cap while still making real
+# progress — tradebook/ledger files for both accounts were still
+# landing at 00:11, 11 minutes in) needs far longer than every
+# subsequent run will: `mark_synced_through()` is written only once, at
+# the very end of a successful run, so a run killed mid-way never
+# records progress and the NEXT day's run restarts the SAME large
+# backfill-shaped scrape from scratch — a loop that can never complete
+# on the default 900s budget. Scoped to the Kite step alone (Dhan's
+# steps already complete in seconds) and generous on purpose: this is a
+# background, once-the-marker-exists-never-this-slow-again job, not a
+# repeating cost.
+_PNL_SYNC_KITE_STEP_TIMEOUT_S = 2700
 
-async def _run_pnl_sync_step(label: str, argv: "list[str]", *, root) -> None:
+
+async def _run_pnl_sync_step(
+    label: str, argv: "list[str]", *, root, timeout_s: int = _PNL_SYNC_STEP_TIMEOUT_S,
+) -> None:
     """One subprocess step — launches `argv` (already including the
-    venv python path), waits up to `_PNL_SYNC_STEP_TIMEOUT_S`, logs the
-    outcome. Never raises — a launch failure, a timeout, or a non-zero
-    exit are all logged (CRITICAL, so the existing ERROR_AGENT catch-all
-    alert pipeline picks it up — see CLAUDE.md's alert-pipeline entries
-    for why a bare `logger.critical` is the correct, minimal way to
-    guarantee a failure here is never silent, with no account identity of
-    its own to mask at this level)."""
+    venv python path), waits up to `timeout_s` (defaults to
+    `_PNL_SYNC_STEP_TIMEOUT_S`), logs the outcome. Never raises — a
+    launch failure, a timeout, or a non-zero exit are all logged
+    (CRITICAL, so the existing ERROR_AGENT catch-all alert pipeline
+    picks it up — see CLAUDE.md's alert-pipeline entries for why a bare
+    `logger.critical` is the correct, minimal way to guarantee a failure
+    here is never silent, with no account identity of its own to mask
+    at this level)."""
     logger.info("[PNL-SYNC] %s: %s", label, " ".join(argv))
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -1207,13 +1224,13 @@ async def _run_pnl_sync_step(label: str, argv: "list[str]", *, root) -> None:
         )
         try:
             _stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=_PNL_SYNC_STEP_TIMEOUT_S,
+                proc.communicate(), timeout=timeout_s,
             )
         except asyncio.TimeoutError:
             proc.kill()
             logger.critical(
                 "[PNL-SYNC] %s timed out after %ds — killed",
-                label, _PNL_SYNC_STEP_TIMEOUT_S,
+                label, timeout_s,
             )
             return
     except Exception as exc:
@@ -1244,14 +1261,17 @@ async def _daily_pnl_sync_cycle() -> None:
     # addition here once that script exists, not a redesign.
     steps = [
         ("kite sync (P&L + tradebook + ledger)",
-         [python, "-m", "scripts.kite_console_pnl_sync", "--mode", "sync"]),
+         [python, "-m", "scripts.kite_console_pnl_sync", "--mode", "sync"],
+         _PNL_SYNC_KITE_STEP_TIMEOUT_S),
         ("dhan sync (tradebook + ledger, incremental default)",
-         [python, "-m", "scripts.dhan_pnl_sync"]),
+         [python, "-m", "scripts.dhan_pnl_sync"],
+         _PNL_SYNC_STEP_TIMEOUT_S),
         ("dhan derive-pnl (FIFO P&L from the tradebook just synced)",
-         [python, "-m", "scripts.dhan_pnl_sync", "--mode", "derive-pnl", "--write"]),
+         [python, "-m", "scripts.dhan_pnl_sync", "--mode", "derive-pnl", "--write"],
+         _PNL_SYNC_STEP_TIMEOUT_S),
     ]
-    for label, argv in steps:
-        await _run_pnl_sync_step(label, argv, root=root)
+    for label, argv, timeout_s in steps:
+        await _run_pnl_sync_step(label, argv, root=root, timeout_s=timeout_s)
 
 
 def _spawn_daily_pnl_sync() -> None:

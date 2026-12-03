@@ -270,6 +270,23 @@
   .ats-rec-dot-pending {
     animation: ats-rec-blink 1s steps(2, start) infinite;
   }
+  /* 2026-12-04 (operator feedback, keep the row's current left-to-right
+     order — market badge, clock, recorder — unchanged; just make the
+     ACTIVE recording state harder to miss): a slow glowing pulse on the
+     dot inside `.ats-rec-elapsed` only — the idle "Rec" button's own
+     dot and the "starting…" blink above are untouched. Deliberately a
+     different rhythm/feel (smooth ease, glow) from the sharp on/off
+     "starting" blink, so the two states read as visually distinct:
+     "about to record" vs "recording right now". The paused override
+     below is the COMPOUND `.ats-rec-dot.ats-rec-dot-paused` (same
+     (0,2,0) specificity as this descendant selector), so it wins on
+     source order — it sits later in this file — and correctly stops
+     the pulse. A bare `.ats-rec-dot-paused` alone would NOT have won
+     (lower specificity than this descendant selector), which is the
+     actual mistake this comment is here to prevent repeating. */
+  .ats-rec-elapsed .ats-rec-dot {
+    animation: ats-rec-pulse 1.4s ease-in-out infinite;
+  }
   .ats-rec-elapsed {
     display: inline-flex;
     align-items: center;
@@ -282,7 +299,7 @@
   .ats-rec-elapsed-paused {
     color: var(--c-action);
   }
-  .ats-rec-dot-paused {
+  .ats-rec-dot.ats-rec-dot-paused {
     animation: none;
   }
   .ats-rec-pending {
@@ -295,6 +312,10 @@
   }
   @keyframes ats-rec-blink {
     50% { opacity: 0.25; }
+  }
+  @keyframes ats-rec-pulse {
+    0%, 100% { opacity: 1; box-shadow: 0 0 0 0 currentColor; }
+    50% { opacity: 0.55; box-shadow: 0 0 0.3rem 0.05rem currentColor; }
   }
   /* mm:ss and the Mic.../Share... labels are plain text nodes (not
      wrapped in .ats-rec-label), so the mobile rule below leaves them
