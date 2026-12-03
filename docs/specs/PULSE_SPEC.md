@@ -796,33 +796,41 @@ with account-scoped filters and a pinned TOTAL row at bottom.
 - Live: broker + SSE delta during market hours; `daily_book` snapshot when closed
 - Account filter: MultiSelect on `positionsAccounts` (empty = all); persisted to sessionStorage
 - TOTAL row: pinned bottom, shows sum of filtered positions + live F&O-only expiry value
-- Columns: Symbol (right-aligned account tint) · St · 5d · LTP · Avg · Chg % · Close · P&L · P&L % · Day P&L · Qty · Lots · Account
+- Columns: St · Symbol (account tint) · 5d · LTP · Chg % · Lots · Model · Qty · O/N Qty · Avg · Close · Day P&L · P&L · P&L % · Exp P&L · Extrinsic · Capt % · Open · Vol · OI · Account (exact order in §13)
 
 **Holdings grid** (`gridHoldings`):
 - Rows: `_majorGroup === 'holdings'` + `_includesHoldAcct(account)` filter
 - Source: broker holdings + daily_book snapshot; LTP never intraday-split
 - Account filter: separate MultiSelect on `holdingsAccounts`; persisted independently
 - TOTAL row: sum of filtered holdings (cost basis + current value)
-- Columns: Symbol (account tint) · 5d · LTP · Avg · Chg % · Close · Day P&L · P&L % · P&L · Qty · Lots (immediately before Invested) · Invested · Value · Account
+- Columns: Symbol (account tint) · 5d · LTP · Chg % · Model · Qty · O/N Qty · Avg · Close · Day P&L · P&L · P&L % · P&L/sh · Capt % · Lots (immediately before Invested) · Invested · Value · Open · Vol · OI · Account (exact order in §13)
 - **Note**: St (pos_state) column is filtered out of holdings grid; only visible in positions grid
 
 **Right-grid column order** (via `mkRightColDefs()`):
 
-Positions grid:
+Positions grid (`mkRightColDefs()` minus `pnl_per_share`, `inv_val`, `cur_val` — the
+`positionsColDefs` filter in `MarketPulse.svelte`):
 - Symbol (168px, pinned) — account-tinted background (color per lead account)
 - **St** (30px) — pos_state indicator; displays '○' for all position rows with `quantity` defined;
   fallback rendering for unenriched rows. Not shown in holdings grid.
 - 5d sparkline (44px)
-- Lots (52px) — qty in F&O lot units; via `lotsForRow()` helper; null hidden
 - LTP (77px) — SSE tick + vs-avg/vs-prev heat; snapshot-frozen when is_animating=false
+- Chg % (64px) — `day_pnl_pct`: Day P&L ÷ prior market value (close × qty); tick-flash on poll change
+- **Lots** (52px, immediately after Chg %) — qty in F&O lot units via `lotsForRow()`; null hidden
+- **Model** (68px, 2026-12-03) — `PositionRow.model_price`, the raw per-unit model-derived price;
+  options and futures only. Null renders the grid's null placeholder, never 0. See §17.10.
+- Qty (56px) — net qty, aggregated across accounts; null hidden. A flat closed F&O leg shows its
+  entry size (§17.10).
+- O/N Qty (62px) — overnight qty carried from the prior session; positions only
 - Avg (68px) — weighted average entry (directional tint: long green, short red, flat gray)
-- Day P&L (78px) — today's profit/loss; tick-flash on poll cycles (300ms); pinned TOTAL row reads from `positionsDayPnlStore.total` (commit 27a8e442), regular rows read from `positionsDerivedStore.byKey[sym].day_pnl` (5s cadence)
-- Close (68px) — previous close (muted)
-- P&L (78px) — lifetime profit/loss; directional + tick-flash
+- Close (muted) — previous close
+- Day P&L (58px) — today's profit/loss; tick-flash on poll cycles (300ms); pinned TOTAL row reads from `positionsDayPnlStore.total` (commit 27a8e442), regular rows read from `positionsDerivedStore.byKey[sym].day_pnl` (5s cadence)
+- P&L (58px) — lifetime profit/loss; directional + tick-flash
 - P&L % (64px) — P&L as % of cost basis
 - **Exp P&L** (78px, F&O only, new) — expected P&L at expiry for open option legs; reads from `positionsDerivedStore.byKey[sym].exp_pnl` (5s cadence); blank for holdings/equity rows
 - **Extrinsic** (78px, F&O only, new) — time value remaining: `exp_pnl - (ltp - avg) × qty`; zero for closed legs, zero for FUT/equity; blank for holdings rows
-- Qty (56px) — net qty; aggregated across accounts; null hidden
+- **Capt %** (F&O only) — lifetime P&L as a % of theoretical Exp P&L; null-guarded near zero
+- Open · Vol · OI — caller-supplied columns, appended after Capt %
 - Account (86px) — lead account + "+N" for multi-account rows; STALE@HH:MM badge on circuit-breaker rows
 
 **Account column (trailing) styling in MarketPulse** (Sep 2026, commit 7ccb2e50):
@@ -831,21 +839,27 @@ stripe (CSS class `ag-col-acct` + injected `--acct-stripe` CSS property) instead
 text color. This canonical treatment matches the PerformancePage styling and provides 
 visual distinction between account grouping and data values.
 
-Holdings grid (St column filtered out):
+Holdings grid (`mkRightColDefs()` minus `pos_state`, `exp_pnl`, `extrinsic`; `Lots` moved to sit
+immediately before Invested — the `holdingsColDefs` builder in `MarketPulse.svelte`):
 - Symbol (168px, pinned) — account-tinted background
 - 5d sparkline (44px)
 - LTP (77px)
-- Avg (68px)
 - Chg % (64px)
-- Close (68px)
-- Day P&L (78px)
-- P&L % (64px)
-- P&L (78px)
+- Model (68px) — blank for equity holdings (`model_price` is null when there is no F&O leg to reprice)
 - Qty (56px)
+- O/N Qty — always blank on holdings (positions only)
+- Avg (68px)
+- Close (muted)
+- Day P&L (58px)
+- P&L (58px)
+- P&L % (64px)
+- P&L/sh (78px) — holdings only (`pnl_per_share`, filtered out of the Positions grid)
+- Capt % — kept in the holdings column set by the current filter (open item, §17.10)
 - **Lots** (52px, immediately before Invested) — qty in F&O lot units; via `lotsForRow()` helper.
   Positioned immediately before Invested column for better UX flow (contract quantity → invested basis).
 - Invested (78px) — cost basis (avg × held qty)
 - Value (78px) — current value (LTP × held qty)
+- Open · Vol · OI — caller-supplied columns
 - Account (86px)
 
 **Day P&L recompute** — reads from `positionsDerivedStore.byKey[sym].day_pnl` (5s cadence):
@@ -1179,7 +1193,9 @@ the accessors so cells see current $state values on every redraw (not stale bind
   applied to all grids (MarketPulse left/right panels, Snapshot grid, Derivatives Legs grid)
 
 **Lot display** (F&O only):
-- `lotsForRow(row)` → returns lot count when `row.kind === 'fut'` or `'opt'`; null for equity/cash
+- `lotsForRow(row)` (`frontend/src/lib/data/lotsForRow.js`) → lot count for CE/PE/FUT: `row.lots`
+  when present, else qty ÷ lot size. Equity holdings on an F&O underlying use the underlying lot.
+  Other rows read 0; null only for TOTAL rows. Closed F&O legs: see §17.10
 - Underlying holdings on F&O underlyings use the underlying lot size (not contract)
 - `fmtLots()` formats cleanly (e.g. "2.5" for 2.5 lots) or "—" when null
 
@@ -1986,6 +2002,51 @@ Pulse grids reflect real-time mid-session ticks throughout the MCX trading day
 surfaces.
 
 ---
+
+### 17.10 Legs Column Order, Model Price and Closed-Position Qty/Lots (2026-12-03)
+
+**Derivatives Legs column order.** Header order in `+page.svelte` (~L6276–6422) matches the cell order in
+`CandidateLegRow.svelte`:
+- Symbol · Acct · LTP · Chg % · Lots · Model · Qty · O/N Qty · Avg · P.Close · Day P&L · P&L · P&L % ·
+  Exp P&L · Extrinsic · Capt % · IV · Δ · Γ · Θ · 𝒱 · EV
+- Account sits directly after Symbol (2026-11-28). St is hidden on the default Legs view
+  (`legsTab === 'legs'`).
+- The P&L cluster (Exp P&L · Extrinsic · Capt %) is in the same order on MarketPulse Positions. The
+  Legs grid previously had Capt % before Extrinsic, and the two surfaces disagreed.
+
+**Model price** (`PositionRow.model_price`, `backend/api/schemas.py`):
+- Raw per-unit price on the same scale as `last_price`. Not qty-scaled, not diffed against prev_close.
+- Futures: equals `last_price` (no vol component), available as soon as `last_price` resolves.
+- Options: frozen-vol Black-Scholes/Black-76 reprice at current spot and time. It needs the leg's own
+  calibrated σ, so it is populated or null together with `model_day_pnl`.
+- Null (never 0) for flat rows, equity holdings and legs the reprice could not resolve this cycle.
+- Computed in `routes/positions.py` (`_model_price_futures_leg_now`, `_model_price_option_leg`).
+  Merged onto MarketPulse rows in `pulseUnified.js` (latest non-null leg wins) and passed through
+  by `expiryPnl.js:buildPositionRowFromBroker`.
+- Summing across accounts is not meaningful, so the TOTAL row leaves it blank.
+
+**Closed F&O position Qty and Lots.** A flat (qty=0) F&O leg shows its pre-close entry size, on both
+MarketPulse and the Legs grid. Kite zeroes quantity at net zero, so the backend restores the entry
+lot count separately.
+- Backend: `PositionRow.lots` carries the entry lot count for a closed F&O row; null for every other
+  row, so an open position is never affected.
+- MarketPulse: `mergePositionRows` threads `lots` onto the unified row (`pulseUnified.js`), summed
+  across merged legs. **Lots** uses `lotsForRow()`, which trusts `row.lots` when present. **Qty** uses
+  `pulseDisplayQty()` (`lotsForRow.js`): the base case stays `qty_pos + qty_hold`. Only when that sum
+  is 0 and `row.lots` is set does it return `lots × lot_size`.
+- Legs grid: `legDisplayQty()` and `legLotsValue()` (`derivativesMath.js`, `lotsForRow.js`) follow the
+  same convention. Unchanged by this fix.
+- Qty needs the instrument's lot size from the cache. On a cold cache it falls back to the raw 0 and
+  renders "—". Lots reads `row.lots` and does not depend on the cache.
+- Tests: `frontend/src/lib/__tests__/data/lotsForRow.test.js` (`pulseDisplayQty`),
+  `pulseColumns.test.js`, `derivativesMath.test.js` (`legIsClosed`, `legDisplayQty`).
+
+**Open items.**
+- Holdings Capt %: the MarketPulse holdings filter removes only `exp_pnl` and `extrinsic`, so
+  `capt_pct` stays in the holdings column set. CLAUDE.md's Capt % row says holdings are excluded.
+  Code and CLAUDE.md disagree; operator decision needed.
+- Model column on holdings: present in the holdings column set and blank for equity. It is not
+  filtered out.
 
 ## 18. Sparklines
 
@@ -2846,3 +2907,4 @@ See `PULSE_SPEC.md §9 Known Defects` section (BD1–BD4 fixed in `b1d7654c`, D1
 | 2026-10-22 | v1.28 Draft sweep + unified context menu (commits `e8ca302b`, `85a275cd`): §4.4.1 amended. A draft surviving to the next trading-day 08:00 IST boundary after its creation is auto-cleared (no new UI). Long-press/right-click on a draft row no longer selects it directly — it opens the same unified `SymbolContextMenu.svelte` every other row type opens, with "Select for clear"/"Promote to real" as draft-only menu items. MarketPulse's separate hand-rolled context menu is removed; all six of its buckets now use the shared component. Also fixes the derivatives Legs grid's "No candidates" empty-state rendering shifted off the visible scroll viewport in fullscreen. |
 | 2026-12-01 | v1.29 Legs grid closed-leg checkbox: §17.7a new. The dim on `cand-closed` rows now targets every direct child cell except the payoff checkbox (`.cand-pin-cb`), so a closed leg's checkbox reads as a live control. Visual only; payoff and TOTAL-row inclusion logic unchanged. Files: `frontend/src/routes/(algo)/admin/derivatives/CandidateLegRow.svelte`. |
 | 2026-12-02 | v1.30 Real settlement-anchor contract supersedes front-month for a HELD GOLD/GOLDM/SILVER/SILVERM position, everywhere: §17.1 rewritten. Snapshot/NavStrip/Pulse now show the same real anchor contract the Payoff marker already used, for any held position — front-month is unchanged for an unheld/browsing root. New `PositionRow.underlying_anchor_contract` field; new shared resolver `resolveAnchorContractSpot()`/`pickHeldAnchorContract()`/`resolveDisplayUnderlyingTs()` (`resolveUnderlying.js`). Files: `backend/api/schemas.py`, `backend/api/routes/positions.py`, `backend/api/background.py`, `frontend/src/lib/data/resolveUnderlying.js`, `frontend/src/lib/data/underlyingSpotStore.svelte.js`, `frontend/src/lib/data/pulseLoad.js`, `frontend/src/lib/data/portfolioStore.svelte.js`, `frontend/src/lib/PositionStrip.svelte`, `frontend/src/routes/(algo)/admin/derivatives/+page.svelte`. |
+| 2026-12-03 | v1.31 Model Price column, P&L-cluster reorder, closed F&O Qty/Lots fix: §13 Positions and Holdings column lists rewritten to the actual `mkRightColDefs()` order (the prior lists were stale and omitted Chg %, O/N Qty, Capt %, Open/Vol/OI). §14 `lotsForRow` description corrected. §17.10 new (Legs column order, Model price, closed-position Qty/Lots). Files: `frontend/src/lib/data/pulseColumns.js`, `frontend/src/lib/data/pulseUnified.js`, `frontend/src/lib/data/lotsForRow.js`, `frontend/src/lib/data/expiryPnl.js`, `frontend/src/routes/(algo)/admin/derivatives/+page.svelte`, `frontend/src/routes/(algo)/admin/derivatives/CandidateLegRow.svelte`, `backend/api/schemas.py`, `backend/api/routes/positions.py`. |
