@@ -138,9 +138,26 @@ class RemoteBroker(Broker):
             # Transport / 5xx — surface as BrokerNetworkError so existing
             # try/except in callers (broker_apis, routes/orders, etc.)
             # catches it the same way a local SDK failure would.
-            raise BrokerNetworkError(
+            #
+            # 2026-12 real-money audit fix: this message string embeds
+            # `method` (e.g. "...basket_order_margins: ..."), so for a
+            # margin-related call the text UNAVOIDABLY contains the word
+            # "margin" purely because that's the method's own name — never
+            # because this RPC transport/5xx failure said anything about
+            # margin. A caller-side keyword classifier (e.g.
+            # `actions_preflight.py`'s margin-shortfall gate) must never
+            # read this string and conclude a margin answer was confirmed.
+            # `_rpc_transport_failure` tags this unambiguously at the
+            # source so that classifier can route it to "inconclusive"
+            # without having to guess from the message text. The
+            # exception class, message and raise behaviour are otherwise
+            # unchanged — callers already matching on
+            # `BrokerNetworkError`/`"conn_service unreachable"` keep working.
+            _net_exc = BrokerNetworkError(
                 f"conn_service unreachable for {self._account}.{method}: {e}"
-            ) from e
+            )
+            _net_exc._rpc_transport_failure = True
+            raise _net_exc from e
 
         payload = resp.json() or {}
         if not payload.get("ok", False):
@@ -165,6 +182,20 @@ class RemoteBroker(Broker):
                 # conn_service already logged this (retry-then-escalate); tell the
                 # API caller not to log it again.
                 _exc._recovery_logged = True
+            # 2026-12 real-money audit fix: preserve the broker's own
+            # un-prefixed error text/type separately from `_exc`'s own
+            # message above (which, like the transport branch, embeds
+            # `method` — same "basket_order_margins" hazard). A caller-
+            # side keyword classifier should scan THIS text, not the
+            # wrapper's own wording, so a method name never contaminates
+            # the classification. `_exc_cls` itself already carries the
+            # BrokerNetworkError/BrokerAuthError/BrokerRateLimitError
+            # distinction whenever conn_service's own adapter call
+            # wrapped its exception in one of those types (see
+            # `kite.py:_kite_exc`, `basket_order_margins`).
+            _exc._rpc_broker_message = _error_msg
+            _exc._rpc_error_type = _error_type
+            _exc._rpc_method = method
             raise _exc
         return payload.get("result")
 

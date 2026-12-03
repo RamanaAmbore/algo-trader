@@ -145,6 +145,93 @@ class TestRemoteBrokerCall:
             result = broker._call("profile")
             assert result == {"account_id": "ZG0790", "name": "Test"}
 
+    def test_call_tags_transport_failure_with_rpc_transport_failure_flag(self):
+        """2026-12 real-money audit fix: a genuine conn_service RPC/
+        transport failure (timeout, connection drop, 5xx) must be
+        tagged `_rpc_transport_failure = True` on the raised
+        `BrokerNetworkError`, distinct from a real broker-returned
+        answer — so a caller-side classifier (e.g. actions_preflight.py's
+        margin-shortfall gate) can tell "no real answer at all" apart
+        from "the broker answered" WITHOUT reading the message text
+        (which, for `basket_order_margins`, always contains the word
+        "margin" purely because that's the method's own name)."""
+        broker = RemoteBroker("ZG0790")
+
+        with patch("backend.brokers.client.remote_broker._get_client") as mock_get_client:
+            mock_client = MagicMock()
+            mock_get_client.return_value = mock_client
+            mock_client.post.side_effect = httpx.ConnectTimeout("conn_service timed out")
+
+            with pytest.raises(BrokerNetworkError) as exc_info:
+                broker._call("basket_order_margins", [{"exchange": "MCX"}])
+
+        assert exc_info.value._rpc_transport_failure is True
+
+    def test_call_ok_false_payload_tags_broker_message_type_and_method(self):
+        """2026-12 real-money audit fix: the `{ok: false}` branch must
+        preserve the broker's own UN-prefixed error text/type on the
+        raised exception (`_rpc_broker_message`/`_rpc_error_type`/
+        `_rpc_method`), separate from the wrapper's own message (which
+        embeds the method name, e.g. "ZG0790.basket_order_margins
+        failed: ..."). A caller-side keyword classifier should scan the
+        un-prefixed text, never the wrapper's own wording, so the
+        method name can never contaminate the classification."""
+        broker = RemoteBroker("ZG0790")
+
+        with patch("backend.brokers.client.remote_broker._get_client") as mock_get_client:
+            mock_client = MagicMock()
+            mock_get_client.return_value = mock_client
+            mock_client.post.return_value = MagicMock(
+                status_code=200,
+                is_success=True,
+                json=lambda: {
+                    "ok": False,
+                    "error": "Gateway timed out talking to Kite",
+                    "error_type": "BrokerNetworkError",
+                },
+            )
+
+            with pytest.raises(BrokerNetworkError) as exc_info:
+                broker._call("basket_order_margins", [{"exchange": "MCX"}])
+
+        exc = exc_info.value
+        assert exc._rpc_broker_message == "Gateway timed out talking to Kite"
+        assert exc._rpc_error_type == "BrokerNetworkError"
+        assert exc._rpc_method == "basket_order_margins"
+        # `_rpc_transport_failure` must NEVER be set on this branch — it
+        # is exclusive to the httpx.HTTPError (true transport) path.
+        assert not getattr(exc, "_rpc_transport_failure", False)
+
+    def test_call_ok_false_payload_with_margin_shortfall_error_type_is_not_network(self):
+        """A genuine broker-reported margin-shortfall answer (mapped to
+        `BrokerInputError`, as Kite's real `InputException` is) must
+        never carry `_rpc_transport_failure` and is NOT one of the
+        network/auth/rate-limit types — the real-detection path through
+        this exception must remain intact."""
+        from backend.brokers.errors import BrokerInputError
+
+        broker = RemoteBroker("ZG0790")
+
+        with patch("backend.brokers.client.remote_broker._get_client") as mock_get_client:
+            mock_client = MagicMock()
+            mock_get_client.return_value = mock_client
+            mock_client.post.return_value = MagicMock(
+                status_code=200,
+                is_success=True,
+                json=lambda: {
+                    "ok": False,
+                    "error": "Insufficient funds. Margin required: 650000.00.",
+                    "error_type": "BrokerInputError",
+                },
+            )
+
+            with pytest.raises(BrokerInputError) as exc_info:
+                broker._call("basket_order_margins", [{"exchange": "MCX"}])
+
+        exc = exc_info.value
+        assert exc._rpc_broker_message == "Insufficient funds. Margin required: 650000.00."
+        assert not getattr(exc, "_rpc_transport_failure", False)
+
     def test_call_uses_shared_default_timeout_when_no_override(self):
         """_call() with no `_rpc_timeout` passes the shared `_TIMEOUT`
         default to the httpx client — unchanged behaviour for every

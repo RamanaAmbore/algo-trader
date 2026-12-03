@@ -413,7 +413,22 @@ class KiteBroker(Broker):
     # ── Order entry ───────────────────────────────────────────────────
 
     def basket_order_margins(self, orders: list[dict]) -> list[dict]:
-        return self.kite.basket_order_margins(orders)
+        # Wrap the raw kiteconnect SDK exception the same way place_order
+        # does (2026-12 real-money audit fix). Without this, a genuine
+        # network/token/rate-limit failure talking to Kite surfaces with
+        # its raw SDK class name (e.g. "NetworkException") as conn_
+        # service's `error_type`, which RemoteBroker's `_ERROR_TYPE_MAP`
+        # doesn't recognise (that map expects already-typed `BrokerError`
+        # subclass names) — so it would fall through to a generic,
+        # untyped `BrokerError` instead of the specific `BrokerNetworkError`
+        # / `BrokerAuthError` / `BrokerRateLimitError` the preflight
+        # margin-gate classifier (actions_preflight.py) relies on to
+        # recognise a transport/infra failure as INCONCLUSIVE rather than
+        # a confirmed margin shortfall. See `_kite_exc`'s own docstring.
+        try:
+            return self.kite.basket_order_margins(orders)
+        except Exception as e:
+            raise _kite_exc(e) from e
 
     def place_order(self, *, intent: str | None = None, **kwargs: Any) -> str:
         _truncate_tag(kwargs)

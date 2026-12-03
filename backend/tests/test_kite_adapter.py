@@ -342,6 +342,95 @@ class TestKiteBrokerPlaceOrder:
         assert result == "order_999"
 
 
+class TestKiteBrokerBasketOrderMargins:
+    """2026-12 real-money audit fix: `basket_order_margins` now wraps the
+    raw kiteconnect SDK exception via `_kite_exc`, the same way
+    `place_order` already does — a raw kiteconnect SDK exception
+    (`NetworkException`, `TokenException`, ...) must not cross the
+    conn_service RPC boundary as an unrecognised, unmapped exception
+    class. Without this, `RemoteBroker._call` (backend/brokers/client/
+    remote_broker.py) sees only `type(e).__name__` for an UNWRAPPED
+    exception, which is never one of the Broker* type names its own
+    `_ERROR_TYPE_MAP` recognises, so a genuine Kite-side network/auth
+    failure would be misreported as a generic, untyped `BrokerError`
+    instead of `BrokerNetworkError`/`BrokerAuthError` — exactly the
+    distinction the preflight margin-gate classifier
+    (actions_preflight.py:_pf_margin_exception_is_rpc_infra_failure)
+    needs to tell "no real margin answer" apart from "broker answered."
+    """
+
+    @staticmethod
+    def _fake_sdk_exc(class_name: str, message: str) -> Exception:
+        """A real Exception INSTANCE (so `mock.side_effect` actually
+        raises it, not calls it) whose class is dynamically named to
+        match a real kiteconnect SDK exception class name — exercises
+        `_kite_exc`'s `type(e).__name__` lookup exactly like the real
+        SDK would, without needing a live kiteconnect error."""
+        cls = type(class_name, (Exception,), {})
+        return cls(message)
+
+    def test_network_exception_is_wrapped_as_broker_network_error(self):
+        mock_conn = MagicMock()
+        mock_kite = MagicMock()
+        mock_kite.basket_order_margins = MagicMock(
+            side_effect=self._fake_sdk_exc(
+                "NetworkException", "Network error since response code is None",
+            )
+        )
+        mock_conn.get_kite_conn = MagicMock(return_value=mock_kite)
+        broker = KiteBroker(mock_conn)
+
+        with pytest.raises(BrokerNetworkError) as exc_info:
+            broker.basket_order_margins([{"exchange": "MCX", "tradingsymbol": "GOLD26OCT146000PE"}])
+        assert "Network error" in str(exc_info.value)
+
+    def test_token_exception_is_wrapped_as_broker_auth_error(self):
+        mock_conn = MagicMock()
+        mock_kite = MagicMock()
+        mock_kite.basket_order_margins = MagicMock(
+            side_effect=self._fake_sdk_exc(
+                "TokenException", "Incorrect api_key or access_token",
+            )
+        )
+        mock_conn.get_kite_conn = MagicMock(return_value=mock_kite)
+        broker = KiteBroker(mock_conn)
+
+        with pytest.raises(BrokerAuthError):
+            broker.basket_order_margins([{"exchange": "NFO"}])
+
+    def test_genuine_margin_shortfall_is_wrapped_as_broker_input_error_text_preserved(self):
+        """A REAL margin-shortfall exception (Kite's `InputException`,
+        confirmed shape from CLAUDE.md's live-incident text) must still
+        surface as `BrokerInputError` with the real figures intact — the
+        wrapping must never swallow or alter genuine margin-shortfall
+        content."""
+        mock_conn = MagicMock()
+        mock_kite = MagicMock()
+        mock_kite.basket_order_margins = MagicMock(
+            side_effect=self._fake_sdk_exc(
+                "InputException",
+                "Insufficient funds. Margin required: 10469428.00. "
+                "Margin available: 10333759.74.",
+            )
+        )
+        mock_conn.get_kite_conn = MagicMock(return_value=mock_kite)
+        broker = KiteBroker(mock_conn)
+
+        with pytest.raises(BrokerInputError) as exc_info:
+            broker.basket_order_margins([{"exchange": "MCX"}])
+        assert "10469428.00" in str(exc_info.value)
+
+    def test_success_passes_through_unwrapped(self):
+        mock_conn = MagicMock()
+        mock_kite = MagicMock()
+        mock_kite.basket_order_margins = MagicMock(return_value=[{"total": 400000.0}])
+        mock_conn.get_kite_conn = MagicMock(return_value=mock_kite)
+        broker = KiteBroker(mock_conn)
+
+        result = broker.basket_order_margins([{"exchange": "NFO"}])
+        assert result == [{"total": 400000.0}]
+
+
 class TestKiteBrokerCancelOrder:
     """Regression coverage for the 2026-10-01 prod incident (AlgoOrder #1119,
     CRUDEOIL26OCT8400CE / MCX): chase.py's cancel-and-replace flow calls

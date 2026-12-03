@@ -831,6 +831,110 @@ async def _preflight_handle_positive_margin(
     return new_blockers, diag
 
 
+# ── RPC/transport-failure vs real-margin-answer classification ──────────
+# 2026-12 real-money audit fix. `RemoteBroker._call` (backend/brokers/
+# client/remote_broker.py) — the proxy every broker call goes through
+# when `RAMBOQ_USE_CONN_SERVICE=1` (prod cutover mode) — builds its own
+# error message in the shape "{account}.basket_order_margins failed:
+# ..." (or "conn_service unreachable for {account}.basket_order_margins:
+# ...") for EVERY failure of that call: a conn_service timeout, a 5xx, a
+# bad/expired auth token, a genuine connection drop, OR an actual
+# broker-reported margin issue. Because the method name
+# `basket_order_margins` is baked into that wrapper message, the string
+# form of ANY of these failures contains the word "margin" regardless
+# of cause. The two keyword classifiers below (`_preflight_check_margin`
+# and `diagnose_live_failure`) used to read that string and confirm a
+# MARGIN_SHORTFALL purely because of this method-name coincidence — a
+# transient infra blip could then block a real, placeable close/order
+# as if margin had been confirmed insufficient. This mirrors, and
+# reuses, the EXISTING "a leg `error` makes the margin check
+# inconclusive, never a confirmed shortfall" mechanism just above
+# (`required is None or _leg_errors`) for the analogous "the whole
+# basket-margin CALL raised" case.
+def _pf_margin_exception_is_rpc_infra_failure(e: Exception) -> bool:
+    """
+    True when `e` is a transport/infra-layer failure of the basket-
+    margin broker call itself — never a genuine broker-reported answer
+    about margin sufficiency. Two sources, both set exclusively by
+    `RemoteBroker._call`:
+
+      1. `_rpc_transport_failure` — the conn_service RPC itself failed
+         (timeout, 5xx, connection drop) before any broker adapter code
+         ever ran. Set unconditionally on the `httpx.HTTPError` branch.
+      2. `BrokerNetworkError` / `BrokerAuthError` / `BrokerRateLimitError`
+         — the RPC succeeded, but the real adapter call inside
+         conn_service (e.g. Kite's `basket_order_margins`) itself hit a
+         network/auth/rate-limit failure, typed via conn_service's
+         `error_type` mapping. Requires the adapter to have wrapped its
+         own SDK exception in one of these types — see
+         `kite.py:basket_order_margins` / `_kite_exc`, which this fix
+         also adds.
+
+    A plain, untyped `Exception` — the direct (non-cutover) Kite SDK
+    call path, or any test double — is NEVER treated as an infra
+    failure here; only these specifically-typed/tagged cases are. A
+    genuine Kite-side exception that DOES carry real margin-shortfall
+    text (e.g. wrapped as `BrokerInputError`) still falls through to the
+    keyword classifier unchanged — this function narrows ONLY the
+    network/auth/rate-limit subset that can never be a real margin
+    answer.
+    """
+    if getattr(e, "_rpc_transport_failure", False):
+        return True
+    from backend.brokers.errors import (
+        BrokerAuthError, BrokerNetworkError, BrokerRateLimitError,
+    )
+    return isinstance(e, (BrokerNetworkError, BrokerAuthError, BrokerRateLimitError))
+
+
+def _pf_margin_exception_text(e: Exception) -> str:
+    """
+    The text a keyword classifier should scan for a RAISED basket-margin
+    exception. Prefers `_rpc_broker_message` — the broker's own
+    un-prefixed error text, set by `RemoteBroker._call` on its `{ok:
+    false}` payload branch — over `str(e)`, which for every
+    RemoteBroker-wrapped exception embeds the method name
+    ("{account}.basket_order_margins failed: ...") and would otherwise
+    let that name alone influence a keyword match. Falls back to
+    `str(e)` for a plain/untyped exception that never went through
+    `RemoteBroker._call` (direct non-cutover SDK calls, test doubles) —
+    identical to the pre-fix behaviour for that case.
+    """
+    return str(getattr(e, "_rpc_broker_message", None) or e)
+
+
+def _pf_mark_margin_inconclusive_for_raised_exception(
+    diag: dict, *, account: str, symbol: str, e: Exception,
+) -> None:
+    """
+    Apply the SAME inconclusive-diagnostics shape the leg-error branch
+    above (`required is None or _leg_errors`) already uses, for the
+    case where the basket-margin CALL ITSELF raised an RPC/transport
+    failure. No blocker, no `margin_would_block` entry (this was never
+    a would-have-blocked outcome) — the broker's own place_order remains
+    the real backstop. The account code is masked before it reaches
+    `diag["margin_check_inconclusive"]`, which surfaces into the HTTP
+    preflight response — the same masking convention every alert/
+    notification path in this codebase already applies before text
+    leaves the backend.
+    """
+    from backend.shared.helpers.utils import mask_account_in_text
+
+    err_text = _pf_margin_exception_text(e)[:240]
+    masked_err_text = mask_account_in_text(err_text) or err_text
+    diag["basket_margin_used"] = None
+    diag["available_margin"]   = None
+    diag["margin_shortfall"]   = None
+    diag["margin_check_inconclusive"] = masked_err_text
+    logger.warning(
+        f"[PREFLIGHT] margin check inconclusive for {account}/{symbol} "
+        f"(basket_margin call failed — transport/RPC error, not a "
+        f"margin answer: {masked_err_text}) — NOT treated as a "
+        f"confirmed shortfall; skipping margin-shortfall gate, broker's "
+        f"own place_order remains the real backstop."
+    )
+
+
 async def _preflight_check_margin(
     bm_res: object,
     margins_res: tuple,
@@ -981,22 +1085,41 @@ async def _preflight_check_margin(
             new_blockers.extend(_pm_blockers)
             diag.update(_pm_diag)
     except Exception as e:
-        bm_msg = str(e).lower()
         # basket_margin raised — interpret the error signal.
-        if any(k in bm_msg for k in ("margin", "fund", "shortfall", "balance")):
-            await _preflight_emit_margin_blocker(
-                new_blockers, diag,
-                {
-                    "code":   "MARGIN_SHORTFALL",
-                    "reason": f"Margin check failed: {str(e)[:160]}",
-                    "fix":    "Add margin to the account or reduce quantity",
-                    "data":   {"broker_error": str(e)[:240]},
-                },
-                margin_ctx=margin_ctx, account=account, symbol=symbol,
-                exchange=exchange, qty=qty,
+        #
+        # 2026-12 real-money audit fix: a transport/RPC-layer failure
+        # (conn_service timeout, 5xx, auth/rate-limit — see
+        # `_pf_margin_exception_is_rpc_infra_failure`'s own docstring)
+        # is never a real margin answer, and must be checked BEFORE the
+        # keyword classifier below — its wrapper message always
+        # contains "margin" purely because the failing method is named
+        # `basket_order_margins`, which the pre-fix code read as a
+        # confirmed shortfall. Route it through the same inconclusive
+        # treatment the leg-error branch above already uses.
+        if _pf_margin_exception_is_rpc_infra_failure(e):
+            _pf_mark_margin_inconclusive_for_raised_exception(
+                diag, account=account, symbol=symbol, e=e,
             )
         else:
-            logger.debug(f"[PREFLIGHT] basket_margin raised for {account}: {e}")
+            bm_msg = _pf_margin_exception_text(e).lower()
+            if any(k in bm_msg for k in ("margin", "fund", "shortfall", "balance")):
+                from backend.shared.helpers.utils import mask_account_in_text
+
+                _masked_reason = mask_account_in_text(str(e)[:160]) or str(e)[:160]
+                _masked_data   = mask_account_in_text(str(e)[:240]) or str(e)[:240]
+                await _preflight_emit_margin_blocker(
+                    new_blockers, diag,
+                    {
+                        "code":   "MARGIN_SHORTFALL",
+                        "reason": f"Margin check failed: {_masked_reason}",
+                        "fix":    "Add margin to the account or reduce quantity",
+                        "data":   {"broker_error": _masked_data},
+                    },
+                    margin_ctx=margin_ctx, account=account, symbol=symbol,
+                    exchange=exchange, qty=qty,
+                )
+            else:
+                logger.debug(f"[PREFLIGHT] basket_margin raised for {account}: {e}")
 
     return new_blockers, diag
 
@@ -1590,12 +1713,38 @@ async def diagnose_live_failure(
     except Exception as bm_e:
         # Kite's basket_order_margins CAN raise (unlike Dhan/Groww,
         # which catch internally — see _dlf_inconclusive_message above).
-        # Unchanged from the pre-2026-11 behaviour aside from close_note.
-        bm_msg = str(bm_e)
+        #
+        # 2026-12 real-money audit fix: a transport/RPC-layer failure on
+        # THIS re-check call (conn_service timeout, 5xx, auth/rate-limit
+        # — see `_pf_margin_exception_is_rpc_infra_failure`'s own
+        # docstring) is never a real margin answer. The pre-fix code ran
+        # this exception's message — which, via RemoteBroker, always
+        # contains "margin" purely because the method is named
+        # `basket_order_margins` — through the same keyword classifier
+        # just below and reported "margin shortfall", a misleading
+        # diagnosis for what was actually an infra blip. Checked first,
+        # so it can never reach that classifier. Also restores `orig`
+        # (Kite's original error) on EVERY branch here — the pre-fix
+        # code dropped it on both, despite this function's own docstring
+        # promising it is preserved — and masks the account code before
+        # this text reaches the caller (it flows into an HTTP response
+        # `detail`/log line, same convention every alert path already
+        # applies before text leaves the backend).
+        from backend.shared.helpers.utils import mask_account_in_text
+
+        _dlf_err_text = _pf_margin_exception_text(bm_e)
+        bm_msg = mask_account_in_text(_dlf_err_text) or _dlf_err_text
         low = bm_msg.lower()
+        if _pf_margin_exception_is_rpc_infra_failure(bm_e):
+            return (
+                f"margin re-check inconclusive — the broker/conn_service "
+                f"call itself failed ({bm_msg[:160]}); this does NOT mean "
+                f"margin is sufficient, and is NOT a confirmed "
+                f"shortfall.{close_note}{orig}"
+            )
         if any(k in low for k in ("margin", "fund", "shortfall", "balance")):
-            return f"margin shortfall (basket_margin: {bm_msg[:160]}){close_note}"
-        return f"basket_margin also failed ({bm_msg[:160]}); cause unclear{close_note}"
+            return f"margin shortfall (basket_margin: {bm_msg[:160]}){close_note}{orig}"
+        return f"basket_margin also failed ({bm_msg[:160]}); cause unclear{close_note}{orig}"
 
     required = _preflight_parse_basket_margin(bm_result)
     # A leg can carry a genuine `error` string AND a parsed total of
