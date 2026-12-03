@@ -5,10 +5,11 @@
   immediately shows the data that matches the NavStrip pill value the
   operator just clicked:
 
-    P — Day P&L (positionsDayPnlStore.total — matches NavStrip P:1) + Lifetime P&L (Σ pnl) + Expiry P&L (lognormal projection)
-        + Theoretical Day P&L (PositionStrip's P pill slot 2, renamed 2026-12-02 from "Adjusted Market Change"; per-account
-        breakdown added 2026-12-03 once the backend redesign made `theoretical_day_pnl` a real per-row field — see
-        CLAUDE.md's "Theoretical Day P&L redesigned" entry — summed per account, skipping unresolved rows, never zero-filled).
+    P — Day Market P&L (positionsDayPnlStore.total — matches NavStrip P:1) + Lifetime P&L (Σ pnl) + Expiry P&L (lognormal projection)
+        + Day Model P&L (PositionStrip's P pill slot 2, renamed 2026-12-02 from "Adjusted Market Change", then relabeled
+        2026-12-03 from "Theoretical Day P&L"; per-account breakdown added 2026-12-03 once the backend redesign made
+        `model_day_pnl` a real per-row field — see CLAUDE.md's "Theoretical Day P&L redesigned" entry — summed per
+        account, skipping unresolved rows, never zero-filled).
     M — Available Margin + Total Margin (used + avail) + Available Cash (live_cash ?? cash —
         2026-12: folded into the M pill from the now-removed standalone NavStrip C pill, so
         this popup's M view shows the same "limits for buying options" figure)
@@ -223,7 +224,7 @@
   /** Sum only the finite numbers in `values` — never zero-fill a gapped
    *  leg. Returns `null` (not 0) when none of them resolved. Shared by
    *  `_pByAcct` (per-account) and `_pTotal` (across accounts) so both
-   *  levels of the Theoretical Day P&L breakdown use the identical
+   *  levels of the Day Model P&L breakdown use the identical
    *  missing-vs-zero rule. */
   function _sumResolved(values) {
     let total = null;
@@ -239,15 +240,15 @@
       const dayPnl      = positionsDayPnlStore.byAccount[acct.toUpperCase()] ?? 0;
       const lifetimePnl = rows.reduce((s, p) => s + Number(p.pnl ?? 0), 0);
       const expiryPnl   = expiryByAcct.get(acct) ?? _expiryFallback.get(acct) ?? null;
-      // Theoretical Day P&L per account (2026-12-03, operator: "the
+      // Day Model P&L per account (2026-12-03, operator: "the
       // position group popup window does not show 2nd slot breakup in
-      // the grid") — `theoretical_day_pnl` is now a PER-ROW field
+      // the grid") — `model_day_pnl` is now a PER-ROW field
       // (backend/api/schemas.py:PositionRow, computed fresh per request
       // from the durable daily_book baseline — see CLAUDE.md's
       // "Theoretical Day P&L redesigned" entry), so a real per-account
       // breakdown is now possible.
-      const theoreticalDayPnl = _sumResolved(rows.map(p => p?.theoretical_day_pnl));
-      return { account: acct, dayPnl, lifetimePnl, expiryPnl, theoreticalDayPnl };
+      const modelDayPnl = _sumResolved(rows.map(p => p?.model_day_pnl));
+      return { account: acct, dayPnl, lifetimePnl, expiryPnl, modelDayPnl };
     });
   });
 
@@ -264,7 +265,7 @@
     dayPnl:      positionsDayPnlStore.total,
     lifetimePnl: _pByAcct.reduce((s, r) => s + r.lifetimePnl, 0),
     expiryPnl:   _pByAcct.reduce((s, r) => s + (r.expiryPnl ?? 0), 0),
-    theoreticalDayPnl: _sumResolved(_pByAcct.map(r => r.theoreticalDayPnl)),
+    modelDayPnl: _sumResolved(_pByAcct.map(r => r.modelDayPnl)),
   }));
 
   // ── M slot — per-account Avail Margin + Used Margin + Total Margin +
@@ -430,7 +431,7 @@
   // Width-only — decoration (ag-col-acct stripe/tint) is unchanged.
   // Column order (2026-12-04, operator): "that columns should appear in
   // position slot order in navstrip" — matches PositionStrip's own P
-  // pill left-to-right order exactly: Day P&L -> Theoretical -> P&L
+  // pill left-to-right order exactly: Day P&L -> Model -> P&L
   // (lifetime) -> Expiry P&L.
   const _pCols = [
     { field: 'account',  headerName: 'Account',   width: 90, minWidth: 70, maxWidth: 110,
@@ -438,7 +439,7 @@
     { field: 'day_pnl',  headerName: 'Day P&L',   minWidth: 64, flex: 1,
       type: 'numericColumn', headerClass: NUMERIC_HDR,
       cellClass: _pnlLossRed, valueFormatter: agAggFmt },
-    { field: 'theoretical', headerName: 'Theoretical', minWidth: 72, flex: 1,
+    { field: 'model', headerName: 'Model', minWidth: 72, flex: 1,
       type: 'numericColumn', headerClass: NUMERIC_HDR,
       cellClass: _pnlLossRed, valueFormatter: agAggFmt },
     { field: 'lifetime', headerName: 'P&L',         minWidth: 64, flex: 1,
@@ -536,12 +537,12 @@
     if (!_pGrid) return;
     _pGrid.setGridOption('rowData', _pByAcct.map(r => ({
       account: r.account, day_pnl: r.dayPnl, lifetime: r.lifetimePnl, expiry: r.expiryPnl,
-      theoretical: r.theoreticalDayPnl,
+      model: r.modelDayPnl,
     })));
     _pGrid.setGridOption('pinnedBottomRowData', [{
       account: 'TOTAL', day_pnl: _pTotal.dayPnl,
       lifetime: _pTotal.lifetimePnl, expiry: _pTotal.expiryPnl,
-      theoretical: _pTotal.theoreticalDayPnl,
+      model: _pTotal.modelDayPnl,
     }]);
   });
   $effect(() => {
@@ -580,16 +581,17 @@
   const _caption = $derived.by(() => {
     if (activeSlot === 'P') {
       // 2026-12-02 (operator): the popup opened by the P pill must also
-      // reference "Theoretical Day P&L" (PositionStrip slot 2, renamed
-      // from "Adjusted Market Change"). Originally a portfolio-wide-only
+      // reference "Day Model P&L" (PositionStrip slot 2, renamed
+      // from "Adjusted Market Change", then relabeled from "Theoretical
+      // Day P&L" 2026-12-03). Originally a portfolio-wide-only
       // scalar with no per-account breakdown, surfaced only in this
       // caption — superseded 2026-12-03 (operator: "the position group
       // popup window does not show 2nd slot breakup in the grid") once
-      // the backend redesign made `theoretical_day_pnl` a real per-row
-      // field: it is now its own grid column (`_pByAcct.theoreticalDayPnl`)
+      // the backend redesign made `model_day_pnl` a real per-row
+      // field: it is now its own grid column (`_pByAcct.modelDayPnl`)
       // too, so the caption documents the formula rather than a figure
       // the grid itself now shows.
-      return 'Day P&L | P&L (Σ pnl) | Expiry P&L (lognormal projection) | Theoretical (F&O, frozen-vol reprice since this morning\'s baseline)';
+      return 'Day Market P&L | P&L (Σ pnl) | Expiry P&L (lognormal projection) | Day Model P&L (F&O, frozen-vol reprice since this morning\'s baseline)';
     }
     if (activeSlot === 'M') return 'Available = Total − used margin | Total = used + available | Cash = live deployable cash (buying power)';
     if (activeSlot === 'C') return 'Cash Avail (CA) = live deployable cash | Total = CA + long option premiums';
@@ -603,14 +605,14 @@
       const rows = [
         ..._pByAcct,
         { account: 'TOTAL', dayPnl: _pTotal.dayPnl, lifetimePnl: _pTotal.lifetimePnl,
-          expiryPnl: _pTotal.expiryPnl, theoreticalDayPnl: _pTotal.theoreticalDayPnl },
+          expiryPnl: _pTotal.expiryPnl, modelDayPnl: _pTotal.modelDayPnl },
       ];
       // Column order matches PositionStrip's own P pill order (see the
-      // _pCols comment above): Day P&L -> Theoretical -> P&L -> Expiry P&L.
+      // _pCols comment above): Day P&L -> Model -> P&L -> Expiry P&L.
       exportRowsToCsv(rows, [
         { header: 'Account',      key: 'account' },
-        { header: 'Day P&L',      key: 'dayPnl',      format: (v) => v == null ? '' : String(v) },
-        { header: 'Theoretical Day P&L', key: 'theoreticalDayPnl', format: (v) => v == null ? '' : String(v) },
+        { header: 'Day Market P&L', key: 'dayPnl',      format: (v) => v == null ? '' : String(v) },
+        { header: 'Day Model P&L', key: 'modelDayPnl', format: (v) => v == null ? '' : String(v) },
         { header: 'P&L',          key: 'lifetimePnl', format: (v) => v == null ? '' : String(v) },
         { header: 'Expiry P&L',   key: 'expiryPnl',   format: (v) => v == null ? '' : String(v) },
       ], 'nav-p-breakdown.csv');

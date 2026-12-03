@@ -126,8 +126,9 @@ test.describe('NavStrip data completeness', () => {
     }, { timeout: 30_000 });
 
     // P pill (first .ps-agg) must have exactly 4 .ps-agg-v slots — Day P&L,
-    // Theoretical Day P&L (renamed from "Adjusted Market Change" 2026-12-02;
-    // theoretical — .ps-theo, wired 2026-12-01 to
+    // Day Model P&L (renamed from "Adjusted Market Change" 2026-12-02,
+    // then relabeled from "Theoretical Day P&L" 2026-12-03;
+    // model-derived — .ps-model, wired 2026-12-01 to
     // PositionsResponse.theoretical_daily_loss), Lifetime P&L, Expiry P&L.
     const pPillVals = page.locator('.ps-agg').first().locator('.ps-agg-v');
     await expect(pPillVals).toHaveCount(4, { timeout: 10_000 });
@@ -137,7 +138,7 @@ test.describe('NavStrip data completeness', () => {
     await expect(pPillSeps).toHaveCount(3, { timeout: 5_000 });
 
     // Slots 0, 2, 3 (Day/Lifetime/Expiry) must be non-blank. Slot 1
-    // (Theoretical Day P&L) is wired to a real backend field but
+    // (Day Model P&L) is wired to a real backend field but
     // legitimately renders '—' (not blank) whenever no live tick has
     // published yet this process — still covered by the loop below
     // (an em-dash is non-blank text).
@@ -218,8 +219,9 @@ test.describe('NavStrip data completeness', () => {
     ).toBeGreaterThanOrEqual(8);
 
     // No value slot should be a literal dash (that indicates null/failed data)
-    // EXCEPT the P pill's Theoretical Day P&L slot (.ps-theo, renamed from
-    // "Adjusted Market Change" 2026-12-02) — wired
+    // EXCEPT the P pill's Day Model P&L slot (.ps-model, renamed from
+    // "Adjusted Market Change" 2026-12-02, then relabeled from
+    // "Theoretical Day P&L" 2026-12-03) — wired
     // 2026-12-01 to a real backend field, but that field's own missing-vs-
     // zero contract (get_live_theoretical_daily_loss, agent_engine.py)
     // legitimately returns null whenever no live (non-sim/replay) tick has
@@ -227,7 +229,7 @@ test.describe('NavStrip data completeness', () => {
     // a closed-hours snapshot read with an idle engine. '—' here is a real
     // "unknown", not a stub placeholder, but is kept exempt from this
     // general "no dashes" check for that reason.
-    const dashVals = await page.locator('.ps-agg-v:not(.ps-theo)').allInnerTexts();
+    const dashVals = await page.locator('.ps-agg-v:not(.ps-model)').allInnerTexts();
     const dashCount = dashVals.filter(v => v.trim() === '—').length;
     expect(
       dashCount,

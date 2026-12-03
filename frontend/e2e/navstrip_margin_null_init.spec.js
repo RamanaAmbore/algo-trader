@@ -146,8 +146,9 @@ test.describe('NavStrip — M pill (incl. its 3rd/cash value) renders "—" (not
 
     // Confirm the positions poll DID land (sanity check — proves the page
     // is actually live and reactive, not just frozen at initial markup).
-    // P pill slot 2 (index 1) is "Theoretical Day P&L" (renamed from
-    // "Adjusted Market Change" 2026-12-02 — see .ps-theo), so lifetime
+    // P pill slot 2 (index 1) is "Day Model P&L" (renamed from
+    // "Adjusted Market Change" 2026-12-02, then relabeled from
+    // "Theoretical Day P&L" 2026-12-03 — see .ps-model), so lifetime
     // P&L is slot 3 (index 2).
     const pLifetimeCell = strip.locator('.ps-agg').first().locator('.ps-agg-v').nth(2);
     // aggCompact(475) → _decFmt(475) → |475| >= 100 → integer-collapse → "475".

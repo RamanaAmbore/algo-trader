@@ -204,37 +204,38 @@ test.describe('NavBreakdown P&L sign colour (A6)', () => {
   });
 });
 
-// ── 2026-12-03: P-slot grid gains a real Theoretical Day P&L column ─────
+// ── 2026-12-03: P-slot grid gains a real Day Model P&L column ─────
 // Operator: "the position group popup window does not show 2nd slot
 // breakup in the grid." Before the backend redesign (b699a7e6f,
-// theoretical_day_pnl as a per-row field), this value was portfolio-
+// model_day_pnl as a per-row field), this value was portfolio-
 // wide-only and surfaced as a caption figure. Now that every position
 // row carries its own value, the grid shows a real per-account column —
-// the caption no longer carries the figure itself.
-test.describe('NavBreakdown P-slot — Theoretical Day P&L grid column (2026-12-03)', () => {
+// the caption no longer carries the figure itself. Relabeled from
+// "Theoretical Day P&L" to "Day Model P&L" 2026-12-03 (same metric).
+test.describe('NavBreakdown P-slot — Day Model P&L grid column (2026-12-03)', () => {
   const NAV_BREAKDOWN_PATH =
     '/Users/ramanambore/projects/ramboq/frontend/src/lib/NavBreakdown.svelte';
 
-  test('_pCols has a theoretical column, numeric-formatted like its siblings', () => {
+  test('_pCols has a model column, numeric-formatted like its siblings', () => {
     const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
     const pColsStart = source.indexOf('const _pCols');
     const pColsEnd = source.indexOf('];', pColsStart);
     const pColsBlock = source.slice(pColsStart, pColsEnd);
-    expect(pColsBlock, '_pCols must define a theoretical field').toMatch(/field:\s*'theoretical'/);
+    expect(pColsBlock, '_pCols must define a model field').toMatch(/field:\s*'model'/);
     expect(pColsBlock).toMatch(/type:\s*'numericColumn'/);
   });
 
   // 2026-12-04 (operator): "that columns should appear in position slot
   // order in navstrip" — the popup grid's column order (and the CSV
   // export's) must match PositionStrip's own P pill left-to-right order:
-  // Day P&L -> Theoretical -> P&L (lifetime) -> Expiry P&L.
+  // Day P&L -> Model -> P&L (lifetime) -> Expiry P&L.
   test('_pCols column order matches the PositionStrip P pill order exactly', () => {
     const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
     const pColsStart = source.indexOf('const _pCols');
     const pColsEnd = source.indexOf('];', pColsStart);
     const pColsBlock = source.slice(pColsStart, pColsEnd);
     const fieldOrder = [...pColsBlock.matchAll(/field:\s*'([a-z_]+)'/g)].map((m) => m[1]);
-    expect(fieldOrder).toEqual(['account', 'day_pnl', 'theoretical', 'lifetime', 'expiry']);
+    expect(fieldOrder).toEqual(['account', 'day_pnl', 'model', 'lifetime', 'expiry']);
   });
 
   test('CSV export column order matches the PositionStrip P pill order exactly', () => {
@@ -243,28 +244,28 @@ test.describe('NavBreakdown P-slot — Theoretical Day P&L grid column (2026-12-
     const csvEnd = source.indexOf("} else if (activeSlot === 'M')", csvStart);
     const csvBlock = source.slice(csvStart, csvEnd);
     const headerOrder = [...csvBlock.matchAll(/header:\s*'([^']+)'/g)].map((m) => m[1]);
-    expect(headerOrder).toEqual(['Account', 'Day P&L', 'Theoretical Day P&L', 'P&L', 'Expiry P&L']);
+    expect(headerOrder).toEqual(['Account', 'Day Market P&L', 'Day Model P&L', 'P&L', 'Expiry P&L']);
   });
 
-  test('_pByAcct computes theoreticalDayPnl per account via the shared _sumResolved helper', () => {
+  test('_pByAcct computes modelDayPnl per account via the shared _sumResolved helper', () => {
     const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
     expect(source).toMatch(/function _sumResolved\(values\)/);
     const pByAcctStart = source.indexOf('const _pByAcct');
     const pByAcctEnd = source.indexOf('});', pByAcctStart);
     const pByAcctBlock = source.slice(pByAcctStart, pByAcctEnd);
-    expect(pByAcctBlock, '_pByAcct must compute theoreticalDayPnl via _sumResolved').toMatch(
-      /theoreticalDayPnl\s*=\s*_sumResolved\(rows\.map\(p\s*=>\s*p\?\.theoretical_day_pnl\)\)/
+    expect(pByAcctBlock, '_pByAcct must compute modelDayPnl via _sumResolved').toMatch(
+      /modelDayPnl\s*=\s*_sumResolved\(rows\.map\(p\s*=>\s*p\?\.model_day_pnl\)\)/
     );
-    expect(pByAcctBlock).toMatch(/theoreticalDayPnl/);
+    expect(pByAcctBlock).toMatch(/modelDayPnl/);
   });
 
-  test('_pTotal sums per-account theoreticalDayPnl via the same shared helper (no double derivation)', () => {
+  test('_pTotal sums per-account modelDayPnl via the same shared helper (no double derivation)', () => {
     const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
     const pTotalStart = source.indexOf('const _pTotal');
     const pTotalEnd = source.indexOf('}));', pTotalStart);
     const pTotalBlock = source.slice(pTotalStart, pTotalEnd + 4);
-    expect(pTotalBlock, '_pTotal.theoreticalDayPnl must use _sumResolved over _pByAcct').toMatch(
-      /theoreticalDayPnl:\s*_sumResolved\(_pByAcct\.map\(r\s*=>\s*r\.theoreticalDayPnl\)\)/
+    expect(pTotalBlock, '_pTotal.modelDayPnl must use _sumResolved over _pByAcct').toMatch(
+      /modelDayPnl:\s*_sumResolved\(_pByAcct\.map\(r\s*=>\s*r\.modelDayPnl\)\)/
     );
   });
 
@@ -279,32 +280,32 @@ test.describe('NavBreakdown P-slot — Theoretical Day P&L grid column (2026-12-
     );
   });
 
-  test('the P-slot row-data effect threads theoretical into both rowData and the TOTAL pinned row', () => {
+  test('the P-slot row-data effect threads model into both rowData and the TOTAL pinned row', () => {
     const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
     const effectStart = source.indexOf("_pGrid.setGridOption('rowData'");
     const effectEnd = source.indexOf('});', effectStart);
     const effectBlock = source.slice(effectStart, effectEnd);
-    expect(effectBlock, 'rowData mapping must include theoretical').toMatch(/theoretical:\s*r\.theoreticalDayPnl/);
-    expect(effectBlock, 'pinnedBottomRowData (TOTAL) must include theoretical').toMatch(
-      /theoretical:\s*_pTotal\.theoreticalDayPnl/
+    expect(effectBlock, 'rowData mapping must include model').toMatch(/model:\s*r\.modelDayPnl/);
+    expect(effectBlock, 'pinnedBottomRowData (TOTAL) must include model').toMatch(
+      /model:\s*_pTotal\.modelDayPnl/
     );
   });
 
-  test('CSV export for the P slot includes the Theoretical Day P&L column', () => {
+  test('CSV export for the P slot includes the Day Model P&L column', () => {
     const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
     const csvStart = source.indexOf("if (activeSlot === 'P') {", source.indexOf('_downloadCsv'));
     const csvEnd = source.indexOf("} else if (activeSlot === 'M')", csvStart);
     const csvBlock = source.slice(csvStart, csvEnd);
-    expect(csvBlock, 'CSV rows must carry theoreticalDayPnl on TOTAL').toMatch(/theoreticalDayPnl:\s*_pTotal\.theoreticalDayPnl/);
-    expect(csvBlock, 'CSV column headers must include Theoretical Day P&L').toMatch(
-      /header:\s*'Theoretical Day P&L',\s*key:\s*'theoreticalDayPnl'/
+    expect(csvBlock, 'CSV rows must carry modelDayPnl on TOTAL').toMatch(/modelDayPnl:\s*_pTotal\.modelDayPnl/);
+    expect(csvBlock, 'CSV column headers must include Day Model P&L').toMatch(
+      /header:\s*'Day Model P&L',\s*key:\s*'modelDayPnl'/
     );
   });
 
   test('the stale "no per-account breakdown available" framing is gone from the P-slot caption', () => {
     const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
     expect(source).not.toMatch(/no per-account breakdown available/);
-    expect(source).not.toMatch(/portfolioAggregates\.theoreticalDailyLoss/);
+    expect(source).not.toMatch(/portfolioAggregates\.modelDayPnl/);
     // The now-unused import must be gone too (would otherwise be dead code).
     expect(source).not.toMatch(/import\s*\{\s*portfolioAggregates\s*\}/);
   });

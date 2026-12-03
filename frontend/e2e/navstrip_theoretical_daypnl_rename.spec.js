@@ -12,17 +12,22 @@
  * only the actual/raw Day P&L breakdown with no mention of the theoretical
  * counterpart at all.
  *
- * Theoretical Day P&L (`portfolioAggregates.theoreticalDailyLoss`) is a
+ * Relabeled again 2026-12-03 (pure rename, no logic change): "Theoretical
+ * Day P&L" -> "Day Model P&L" (mirrors "mark-to-market vs mark-to-model"
+ * trading terminology), and slot 1's label became "Day Market P&L" so the
+ * two labels form an explicit, parallel pair. `.ps-theo` -> `.ps-model`.
+ *
+ * Day Model P&L (`portfolioAggregates.modelDayPnl`) is a
  * PORTFOLIO-WIDE scalar (`get_live_theoretical_daily_loss()`,
  * backend/api/algo/agent_engine.py) with no per-account breakdown, so it is
  * surfaced as a caption figure, not a 4th grid column.
  *
  * Verifies:
- *   1. The P pill's InfoHint popup text says "Theoretical Day P&L", never
+ *   1. The P pill's InfoHint popup text says "Day Model P&L", never
  *      "Adjusted Market Change".
  *   2. The P pill slot 2 value span's `title` attribute says the same.
  *   3. Clicking a P pill value opens NavBreakdown, whose caption mentions
- *      "Theoretical Day P&L" (reconciled below).
+ *      "Day Model P&L" (reconciled below).
  *
  * Run:
  *   cd frontend && npx playwright test navstrip_theoretical_daypnl_rename
@@ -61,8 +66,8 @@ async function requirePsStrip(page) {
   return strip;
 }
 
-test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
-  test('InfoHint popup text says Theoretical Day P&L, never Adjusted Market Change', async ({ page }) => {
+test.describe('NavStrip P pill — Day Model P&L rename', () => {
+  test('InfoHint popup text says Day Model P&L, never Adjusted Market Change', async ({ page }) => {
     test.setTimeout(60000);
     await loginAsAdmin(page);
     await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
@@ -77,31 +82,31 @@ test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
     await expect(infoPopout).toBeVisible();
 
     const popoutText = await infoPopout.innerText();
-    expect(popoutText).toContain('Theoretical Day P&L');
+    expect(popoutText).toContain('Day Model P&L');
     expect(popoutText).not.toContain('Adjusted Market Change');
 
     await chip.click(); // close, so it doesn't bleed into the next test
   });
 
-  test('P pill slot 2 (.ps-theo) title attribute says Theoretical Day P&L', async ({ page }) => {
+  test('P pill slot 2 (.ps-model) title attribute says Day Model P&L', async ({ page }) => {
     test.setTimeout(60000);
     await loginAsAdmin(page);
     await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
 
     await requirePsStrip(page);
 
-    // .ps-theo is NOT gated behind any {#if} in PositionStrip.svelte —
+    // .ps-model is NOT gated behind any {#if} in PositionStrip.svelte —
     // it renders unconditionally as part of the P pill's fixed 4-slot
     // layout (confirmed by reading the component source), so once the
     // strip itself is visible this slot always is too.
-    const theoSlot = page.locator('.ps-strip .ps-agg').first().locator('.ps-theo');
-    await expect(theoSlot).toBeVisible({ timeout: 10000 });
+    const modelSlot = page.locator('.ps-strip .ps-agg').first().locator('.ps-model');
+    await expect(modelSlot).toBeVisible({ timeout: 10000 });
 
-    await expect(theoSlot).toHaveAttribute('title', /Theoretical Day P&L/);
-    await expect(theoSlot).not.toHaveAttribute('title', /Adjusted Market Change/);
+    await expect(modelSlot).toHaveAttribute('title', /Day Model P&L/);
+    await expect(modelSlot).not.toHaveAttribute('title', /Adjusted Market Change/);
   });
 
-  test('P pill breakdown popup caption references Theoretical Day P&L', async ({ page }) => {
+  test('P pill breakdown popup caption references Day Model P&L', async ({ page }) => {
     test.setTimeout(60000);
     await loginAsAdmin(page);
     await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
@@ -110,7 +115,7 @@ test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
 
     // Any value span in the P pill opens the same shared breakdown popup
     // (all four slots call the identical _openBreakdown(e, 'P')) — use
-    // slot 1 (Day P&L, always real data, never a stub).
+    // slot 1 (Day Market P&L, always real data, never a stub).
     const pValue = page.locator('.ps-strip .ps-agg').first().locator('.ps-agg-v').first();
     await expect(pValue).toBeVisible({ timeout: 10000 });
 
@@ -121,17 +126,17 @@ test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
     const caption = panel.locator('.nav-bd-caption');
     await expect(caption).toBeVisible();
     const captionText = await caption.innerText();
-    expect(captionText).toContain('Theoretical Day P&L');
+    expect(captionText).toContain('Day Model P&L');
   });
 
-  test('no stray ">" character before the Theoretical Day P&L slot, and no dashed underline', async ({ page }) => {
+  test('no stray ">" character before the Day Model P&L slot, and no dashed underline', async ({ page }) => {
     // Regression test for a whitespace-control artifact (2026-12-02):
     // a multi-line HTML comment inserted between two Svelte
     // dangling-bracket elements left an orphaned `>` that rendered as a
-    // literal text node right before the .ps-theo span. Operator: "the
+    // literal text node right before the .ps-model span. Operator: "the
     // 2nd node of position in navstrip shows > symbol. it should be
     // removed... there is also dotted bar below the field. remove that
-    // too" (the dashed underline, .ps-theo's own text-decoration).
+    // too" (the dashed underline, .ps-model's own text-decoration).
     test.setTimeout(60000);
     await loginAsAdmin(page);
     await page.goto('/pulse', { waitUntil: 'domcontentloaded' }).catch(() => {});
@@ -147,13 +152,13 @@ test.describe('NavStrip P pill — Theoretical Day P&L rename', () => {
     const pillText = await pPill.innerText();
     expect(pillText).not.toContain('>');
 
-    // .ps-theo is NOT gated behind any {#if} in PositionStrip.svelte
+    // .ps-model is NOT gated behind any {#if} in PositionStrip.svelte
     // (same confirmed-unconditional render as the title-attribute test
     // above) — once the pill is visible, this assertion always runs; it
-    // is never silently skipped by a false `theoVisible` read.
-    const theoSlot = pPill.locator('.ps-theo');
-    await expect(theoSlot).toBeVisible({ timeout: 10000 });
-    const textDecoration = await theoSlot.evaluate((el) => getComputedStyle(el).textDecorationLine);
+    // is never silently skipped by a false `modelVisible` read.
+    const modelSlot = pPill.locator('.ps-model');
+    await expect(modelSlot).toBeVisible({ timeout: 10000 });
+    const textDecoration = await modelSlot.evaluate((el) => getComputedStyle(el).textDecorationLine);
     expect(textDecoration).not.toContain('underline');
   });
 });

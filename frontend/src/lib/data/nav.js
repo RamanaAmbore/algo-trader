@@ -204,10 +204,10 @@ export function aggregateDayPnlForPositions(rows) {
 }
 
 /**
- * Portfolio-wide theoretical Day P&L move — Σ `row.theoretical_day_pnl`
+ * Portfolio-wide model Day P&L move — Σ `row.model_day_pnl`
  * across every row that carries a real resolvable number.
  *
- * Per-row `theoretical_day_pnl` (`PositionRow.theoretical_day_pnl`, backend/
+ * Per-row `model_day_pnl` (`PositionRow.model_day_pnl`, backend/
  * api/schemas.py) is `null` for a pure-equity row (the metric is F&O-only)
  * and for an F&O leg the backend's frozen-vol reprice couldn't resolve this
  * cycle (missing average_price, cold Greeks cache, etc.) — "skip the gapped
@@ -222,14 +222,14 @@ export function aggregateDayPnlForPositions(rows) {
  * fundsAggregate.js). Returns the real summed `0` only when at least one
  * row resolved and the contributing values happen to net to zero.
  *
- * @param {Array<{theoretical_day_pnl?: number|null}>|null|undefined} rows
+ * @param {Array<{model_day_pnl?: number|null}>|null|undefined} rows
  * @returns {number|null}
  */
-export function sumTheoreticalDayPnl(rows) {
+export function sumModelDayPnl(rows) {
   let sum = 0;
   let hadAny = false;
   for (const r of (rows ?? [])) {
-    const v = r?.theoretical_day_pnl;
+    const v = r?.model_day_pnl;
     if (typeof v === 'number' && Number.isFinite(v)) {
       sum += v;
       hadAny = true;

@@ -490,13 +490,14 @@
   // Moved to portfolioAggregates (portfolioStore.svelte.js) — reads from SSOT.
   const _livePositionsPnl = $derived(portfolioAggregates.livePositionsPnl);
 
-  // P pill slot 2 — "Theoretical Day P&L" (2026-12, operator request;
-  // renamed from "Adjusted Market Change" on 2026-12-02 — same metric,
-  // clearer label, since what it shows IS a theoretical day P&L figure,
-  // not a generic "market change").
-  // THEORETICAL counterpart to slot 1's raw/actual Day P&L: the frozen-vol
-  // Black-Scholes/Black-76 reprice delta since this morning's baseline
-  // (backend: per-row `theoretical_day_pnl` on each `PositionRow` — built
+  // P pill slot 2 — "Day Model P&L" (2026-12, operator request;
+  // renamed from "Adjusted Market Change" on 2026-12-02, then relabeled
+  // from "Theoretical Day P&L" to "Day Model P&L" on 2026-12-03 — same
+  // metric, clearer label, forming an explicit pair with slot 1's "Day
+  // Market P&L").
+  // MODEL-DERIVED counterpart to slot 1's raw/actual Day Market P&L: the
+  // frozen-vol Black-Scholes/Black-76 reprice delta since this morning's
+  // baseline (backend: per-row `model_day_pnl` on each `PositionRow` — built
   // for the `loss-positions-total` guard redesign). Portfolio-wide (summed
   // across every row), matching this pill's own aggregate-across-accounts
   // shape — F&O only, so it is blind to equity P&L and to vega moves
@@ -505,16 +506,16 @@
   // 2026-12-01 redesign (per explicit operator decision — "it should be
   // derived in store, and used in navstrip"): no longer a backend-cached,
   // restart-fragile portfolio-wide scalar. The backend now attaches
-  // `theoretical_day_pnl` directly to EACH position row (`PositionRow.
-  // theoretical_day_pnl`, backend/api/schemas.py), and this pill reads
-  // `portfolioAggregates.theoreticalDailyLoss` (portfolioStore.svelte.js),
+  // `model_day_pnl` directly to EACH position row (`PositionRow.
+  // model_day_pnl`, backend/api/schemas.py), and this pill reads
+  // `portfolioAggregates.modelDayPnl` (portfolioStore.svelte.js),
   // a frontend-derived `$derived.by` that sums that per-row field itself
-  // (via `sumTheoreticalDayPnl` in nav.js) — a gapped leg is skipped, never
+  // (via `sumModelDayPnl` in nav.js) — a gapped leg is skipped, never
   // zero-filled. Null (not 0) while no positions poll has ever landed this
   // session, or a real poll landed with zero rows resolvable (e.g. a
   // pure-equity book) — renders '—', never a fabricated 0 (same rule as
   // the other null-until-first-poll values on this strip).
-  const _theoDayPnl = $derived(portfolioAggregates.theoreticalDailyLoss);
+  const _modelDayPnl = $derived(portfolioAggregates.modelDayPnl);
   // Holdings day P&L SSOT: holdingsDayPnlStore is the module-level singleton
   // that aggregates at 4 Hz via symbolTickCount throttle, mirroring the
   // positionsDayPnlStore pattern. Replaces the former inline _liveHoldingsToday
@@ -722,7 +723,7 @@
     _pollCycleStamp;
     untrack(() => {
       flash.update('P',    _livePositionsPnl);
-      flash.update('Pt',   _theoDayPnl);
+      flash.update('Pt',   _modelDayPnl);
       flash.update('PE',   positionsDerivedStore.expiryTotal);
       flash.update('M',    marginAvail);
       flash.update('Mt',   marginTotal);
@@ -815,7 +816,7 @@
   <span class="ps-agg">
     <span class="ps-agg-k ps-k-p"><InfoHint popup panel label="P" accentColor="#fbbf24"
       title="P — Positions P&L"
-      text="<b>Day P&L:</b> (realised + unrealised) − prior settlement snapshot, all accounts.<br><br><b>Theoretical Day P&L:</b> Theoretical F&O-only counterpart to Day P&L — frozen-vol (Black-Scholes/Black-76) reprice delta since this morning's baseline. Blind to equity P&L and to vega (volatility) moves, since the vol input is frozen at this morning's value.<br><br><b>Lifetime P&L:</b> Cumulative since position opened. Includes realised + unrealised.<br><br><b>Expiry P&L:</b> Projected F&O value at expiry — intrinsic value (option payoff at spot, or spot itself for futures) minus cost basis, plus any realised P&L on the position." /></span>
+      text="<b>Day Market P&L:</b> (realised + unrealised) − prior settlement snapshot, all accounts.<br><br><b>Day Model P&L:</b> Model-derived (mark-to-model) F&O-only counterpart to Day Market P&L — frozen-vol (Black-Scholes/Black-76) reprice delta since this morning's baseline. Blind to equity P&L and to vega (volatility) moves, since the vol input is frozen at this morning's value.<br><br><b>Lifetime P&L:</b> Cumulative since position opened. Includes realised + unrealised.<br><br><b>Expiry P&L:</b> Projected F&O value at expiry — intrinsic value (option payoff at spot, or spot itself for futures) minus cost basis, plus any realised P&L on the position." /></span>
     <span class={'ps-agg-v ' + (dispPositionsToday > 0 ? 'ps-pos' : dispPositionsToday < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pd')}
       style="cursor:pointer"
       role="button"
@@ -825,22 +826,23 @@
       onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'P')}
       >{fmtMoney(dispPositionsToday)}</span
     ><span class="ps-agg-sep">|</span
-    ><!-- Theoretical Day P&L — THEORETICAL (frozen-vol reprice), distinct
-         from the raw/actual Day P&L to its left. .ps-theo signals
-         "theoretical, not actual" without borrowing another pill's hue.
-         Renamed from "Adjusted Market Change" 2026-12-02 (clearer label,
-         same metric). Wired to `portfolioAggregates.theoreticalDailyLoss`
+    ><!-- Day Model P&L — MODEL-DERIVED (frozen-vol reprice), distinct
+         from the raw/actual Day Market P&L to its left. .ps-model signals
+         "model, not actual" without borrowing another pill's hue.
+         Renamed from "Adjusted Market Change" 2026-12-02, then relabeled
+         from "Theoretical Day P&L" 2026-12-03 (clearer label, same metric).
+         Wired to `portfolioAggregates.modelDayPnl`
          (portfolioStore.svelte.js) — a per-request, frontend-derived sum
-         of each position row's own `theoretical_day_pnl` field, no longer
+         of each position row's own `model_day_pnl` field, no longer
          dependent on a backend live-tick cache or a process restart.
          null (never a fabricated 0) whenever no positions poll has ever
          landed this session, or a real poll landed and zero rows had a
-         resolvable value (e.g. the book holds no F&O underlying). --><span class={'ps-agg-v ps-theo ' + (_theoDayPnl > 0 ? 'ps-pos' : _theoDayPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pt')}
+         resolvable value (e.g. the book holds no F&O underlying). --><span class={'ps-agg-v ps-model ' + (_modelDayPnl > 0 ? 'ps-pos' : _modelDayPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('Pt')}
       style="cursor:pointer" role="button" tabindex="0"
-      title="Theoretical Day P&L — theoretical, F&O only"
+      title="Day Model P&L — model-derived, F&O only"
       onclick={(e) => _openBreakdown(e, 'P')}
       onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && _openBreakdown(e, 'P')}
-      >{fmtMoney(_theoDayPnl)}</span
+      >{fmtMoney(_modelDayPnl)}</span
     ><span class="ps-agg-sep">|</span
     ><span class={'ps-agg-v ' + (_livePositionsPnl > 0 ? 'ps-pos' : _livePositionsPnl < 0 ? 'ps-neg' : 'ps-flat') + ' ' + flash.classOf('P')}
       style="cursor:pointer" role="button" tabindex="0"
@@ -1134,12 +1136,13 @@
   .ps-margin-dim { color: var(--algo-violet-text); }      /* slot 2: total capacity (pastel violet) */
   /* Expiry profit — amber action palette; signals a time-bound outcome. */
   .ps-exp  { color: var(--c-action); }
-  /* Theoretical Day P&L (P pill slot 2, renamed from "Adjusted Market
-     Change" 2026-12-02) — THEORETICAL, distinct from the raw/actual Day
-     P&L beside it. Italic + a dashed underline signal "model estimate"
+  /* Day Model P&L (P pill slot 2, renamed from "Adjusted Market
+     Change" 2026-12-02; relabeled from "Theoretical Day P&L" 2026-12-03) —
+     MODEL-DERIVED, distinct from the raw/actual Day Market P&L beside it.
+     Italic + a dashed underline signal "model estimate"
      without borrowing another pill's hue (amber/violet/sky/cyan are all
      already spoken for). Sign-aware color (ps-pos/ps-neg/ps-flat). */
-  .ps-theo {
+  .ps-model {
     /* Operator (2026-12-02): "there is also dotted bar below the
        field. remove that too." — the dashed underline this used to
        signal "model estimate" is removed; italic + reduced opacity

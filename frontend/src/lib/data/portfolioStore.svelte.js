@@ -19,7 +19,7 @@ import { browser } from '$app/environment';
 import { untrack } from 'svelte';
 import { symbolTickCount, getSnapshot, liveSnap } from '$lib/data/symbolStore.svelte.js';
 import { positionsStore, pulseHoldingsStore, fundsStore } from '$lib/data/marketDataStores.svelte.js';
-import { baseDayPnlForPosition, dayChangePct, positionUnrealizedOnly, sumTheoreticalDayPnl } from '$lib/data/nav.js';
+import { baseDayPnlForPosition, dayChangePct, positionUnrealizedOnly, sumModelDayPnl } from '$lib/data/nav.js';
 import { getUnderlyingSpot } from '$lib/data/underlyingSpotStore.svelte.js';
 import { resolveExpiryAnchor, legExtrinsicDisplay, positionExpPnl, positionExpPnlPieces, isExpiredHeldContract, expiredPositionExpPnl, expiredPositionExpPnlPieces } from '$lib/data/expiryPnl.js';
 import { decomposeSymbol } from '$lib/data/decomposeSymbol.js';
@@ -1110,15 +1110,15 @@ const _marginTotal = $derived.by(() => {
   return sumMarginTotal(fundRows);
 });
 
-// Portfolio-wide theoretical Day P&L move (frozen-vol Black-Scholes/Black-76
+// Portfolio-wide model Day P&L move (frozen-vol Black-Scholes/Black-76
 // reprice since this morning's baseline). 2026-12-01 redesign: previously a
 // backend-cached, restart-fragile scalar (`PositionsResponse.
 // theoretical_daily_loss`) side-channel-published from marketDataStores.js.
 // Per explicit operator decision ("it should be derived in store, and used
 // in navstrip"), this is now derived entirely client-side from the per-row
-// `theoretical_day_pnl` field the backend now attaches to each
+// `model_day_pnl` field the backend now attaches to each
 // `positionsStore` row — same SSOT shape as `_livePositionsPnl` and its
-// siblings above, via the pure `sumTheoreticalDayPnl` helper (nav.js) so
+// siblings above, via the pure `sumModelDayPnl` helper (nav.js) so
 // Vitest can exercise the real summation logic directly.
 //
 // Freeze guard matches `_livePositionsPnl`: only the transient `posRows ===
@@ -1127,18 +1127,18 @@ const _marginTotal = $derived.by(() => {
 // on `positionsStore.meta?.degraded` — per CLAUDE.md's "Cross-account
 // aggregates must not freeze on single-account degradation": the backend
 // already substitutes a stale account's own last-known-good row, and each
-// row's own `theoretical_day_pnl` null already covers a genuinely gapped
+// row's own `model_day_pnl` null already covers a genuinely gapped
 // leg (skipped from the sum below, never zero-filled). On every real poll
 // the computed result — including a legitimate `null` when zero rows have
 // a resolvable value (e.g. a pure-equity book) — overwrites the frozen
 // value; that is a confirmed state, not a gap.
-let _lastTheoreticalDailyLoss = /** @type {number|null} */ (null);
-const _theoreticalDailyLoss = $derived.by(() => {
+let _lastModelDayPnl = /** @type {number|null} */ (null);
+const _modelDayPnl = $derived.by(() => {
   // Tracked read — see _livePositionsPnl's comment above.
   const posRows = positionsStore.value;
-  if (!posRows) return _lastTheoreticalDailyLoss;
-  const result = sumTheoreticalDayPnl(posRows);
-  _lastTheoreticalDailyLoss = result;
+  if (!posRows) return _lastModelDayPnl;
+  const result = sumModelDayPnl(posRows);
+  _lastModelDayPnl = result;
   return result;
 });
 
@@ -1200,14 +1200,15 @@ export const portfolioAggregates = {
   /** Per-account mirror of `todaysClosedRealized`. null until the first
    *  positions poll lands this session. */
   get todaysClosedRealizedByAccount(){ return _todaysClosedRealizedByAccount; },
-  /** Portfolio-wide theoretical Day P&L move (frozen-vol Black-Scholes/
+  /** Portfolio-wide model Day P&L move (frozen-vol Black-Scholes/
    *  Black-76 reprice since this morning's baseline) — Σ each position
-   *  row's own `theoretical_day_pnl` field (null-skipped per row; see
-   *  `sumTheoreticalDayPnl` in nav.js for the exact missing-vs-zero
+   *  row's own `model_day_pnl` field (null-skipped per row; see
+   *  `sumModelDayPnl` in nav.js for the exact missing-vs-zero
    *  semantics). null when no positions poll has ever landed THIS
    *  session, or a real poll landed but zero rows had a resolvable value
    *  (e.g. a pure-equity book) — both render `—`, never `₹0`. Feeds
-   *  PositionStrip's "Theoretical Day P&L" node (2026-12-01; renamed
-   *  from "Adjusted Market Change" 2026-12-02). */
-  get theoreticalDailyLoss(){ return _theoreticalDailyLoss; },
+   *  PositionStrip's "Day Model P&L" node (2026-12-01; renamed
+   *  from "Adjusted Market Change" 2026-12-02; relabeled from
+   *  "Theoretical Day P&L" 2026-12-03). */
+  get modelDayPnl(){ return _modelDayPnl; },
 };

@@ -32,7 +32,8 @@ test.describe('P pill — three values present', () => {
    *   [label "P"] [value today] [sep "/"] [value adjusted-market-change]
    *   [sep "/"] [value lifetime] [sep "/"] [value expiry]
    * i.e. 3 separators and 4 .ps-agg-v spans. (2026-12: "Adjusted Market
-   * Change" — a theoretical stub, .ps-theo — inserted as the 2nd value.)
+   * Change" — a model-derived stub, .ps-model — inserted as the 2nd value.
+   * Relabeled from "Theoretical Day P&L" to "Day Model P&L" 2026-12-03.)
    */
   async function assertPPillFourValues(page, route) {
     await page.goto(route);
@@ -55,16 +56,16 @@ test.describe('P pill — three values present', () => {
     const label = pPill.locator('.ps-agg-k');
     await expect(label).toHaveText('P');
 
-    // Second value carries the ps-theo class (theoretical stub)
-    const theoVal = vals.nth(1);
-    await expect(theoVal).toHaveClass(/ps-theo/);
+    // Second value carries the ps-model class (model-derived stub)
+    const modelVal = vals.nth(1);
+    await expect(modelVal).toHaveClass(/ps-model/);
 
     // Fourth value carries the ps-exp class (expiry profit — amber)
     const expiryVal = vals.nth(3);
     await expect(expiryVal).toHaveClass(/ps-exp/);
 
     // All values are non-empty strings (may be "0", or "—" for the
-    // still-stubbed theoretical slot).
+    // still-stubbed model slot).
     for (let i = 0; i < 4; i++) {
       await expect(vals.nth(i)).not.toBeEmpty();
     }
