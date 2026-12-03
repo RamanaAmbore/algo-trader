@@ -162,6 +162,41 @@ Design (see `.claude/PLAN.md` for the full design history):
       in `reconstruct_position_timeline()` applies the identical
       registered-only filter before building `masked_accounts`, for
       the same reason.
+
+- **Chart-parity enhancements (2026-12-03).** Six additive items bringing
+  each rendered frame closer to the live Payoff chart
+  (`frontend/src/lib/OptionsPayoff.svelte`), all explicitly scoped by the
+  operator to EXCLUDE any "today curve" / historical-implied-vol work --
+  that remains a separate, deferred design decision and nothing here
+  touches it (see "No fabricated historical volatility" above, unchanged).
+    1. A legend labelling the expiry curve "Exp P&L" -- the exact label
+       text the live chart's own legend uses for that curve.
+    2. Breakeven marker(s), computed by `_compute_breakevens()` from the
+       frame's own curve via the IDENTICAL linear-interpolation-between-
+       bracketing-points derivation `OptionsPayoff.svelte`'s
+       `adjustedBreakevens` uses (never snapped to the nearest grid
+       point), each drawn with its ₹ spot level.
+    3. A position overlay showing the leg(s) that actually CAUSED each
+       frame's transition -- NOT the full held book. A trading-day
+       transition is (almost always) one real trade/settlement/
+       devolvement on one symbol, so `TimelineFrame.changed_legs`
+       (built by diffing consecutive snapshots via `_changed_leg_keys()`,
+       the same per-key test `_legs_changed()` already used) carries
+       just that. `render_frame_curve()`'s `transition_legs` masks the
+       account via `mask_account()` before anything reaches
+       `_build_frame_figure()`. The curve itself is unaffected -- it is
+       always built from the frame's FULL `legs` (the combined book),
+       never narrowed to just what changed.
+    4. The zero-P&L line -- already present; re-verified correctly
+       positioned/styled (now the live chart's own literal
+       `rgba(255,255,255,0.25)` solid, not an approximation).
+    5. Colour/style polish pulled from `OptionsPayoff.svelte`'s own
+       literals, never guessed: expiry curve `#7dd3fc` dashed, breakeven
+       `#fbbf24` dashed, muted axis labels `#7e97b8`.
+    6. The spot vertical line -- changed from amber/dotted to cyan
+       `#22d3ee` solid to match the live chart's own spot line. This is
+       a real fix, not just polish: amber/dotted was visually
+       indistinguishable from the (also amber) breakeven marker above.
 """
 
 from __future__ import annotations
@@ -169,7 +204,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -208,6 +243,17 @@ class TimelineFrame:
     as_of: date
     event_type: str            # 'seed' | 'trade' | 'settlement' | 'today'
     legs: list[dict]           # [{account, symbol, qty, avg_cost, exchange, ltp}, ...]
+    # The leg(s) that actually CAUSED this frame -- i.e. the one(s) whose
+    # (qty, avg_cost) genuinely differ from the PRIOR frame's state (see
+    # `_changed_leg_keys()`). A real-world transition day is overwhelmingly
+    # a single trade/settlement/devolvement on ONE symbol, so this is almost
+    # always a one-element list; `render_frame_curve()`'s position overlay
+    # shows exactly these legs, never the full currently-held book in
+    # `legs` above (that full list is still what the PAYOFF CURVE itself is
+    # built from -- the combined book, not just what moved today). Always
+    # `[]` for the 'seed' frame, which represents the starting snapshot,
+    # not a transition caused by any one leg.
+    changed_legs: list[dict] = field(default_factory=list)
 
 
 def _row_to_leg(row) -> dict:
@@ -229,26 +275,45 @@ def _row_to_leg(row) -> dict:
     }
 
 
-def _legs_changed(prev: dict, curr: dict) -> bool:
-    """True iff the (qty, avg_cost) pair for any key differs between two
+def _changed_leg_keys(prev: dict, curr: dict) -> list:
+    """Every key whose (qty, avg_cost) pair genuinely differs between two
     `{key: leg_dict}` snapshots (`key` is a bare `symbol` in a
     single-account caller or a `(account, symbol)` tuple in the
     multi-account path -- this function only ever compares dict keys
     generically, so it works unchanged either way). A key present in only
-    one side counts as changed."""
-    keys = set(prev) | set(curr)
-    for k in keys:
+    one side counts as changed.
+
+    This is the SAME per-key test `_legs_changed()` used to perform
+    inline (collapsing to a bool at the first hit); it now returns every
+    changed key instead, because `_build_history_frames()` /
+    `reconstruct_position_timeline()` need to know WHICH leg(s) actually
+    caused a given day's frame -- see `TimelineFrame.changed_legs`'s own
+    docstring for why. Deterministic (sorted) key order, never
+    dict/set iteration order -- matters because this becomes the display
+    order of the position-overlay rows."""
+    changed: list = []
+    for k in sorted(set(prev) | set(curr), key=lambda t: tuple(str(x) for x in t) if isinstance(t, tuple) else (str(t),)):
         a = prev.get(k)
         b = curr.get(k)
         aq = int(a["qty"]) if a else 0
         bq = int(b["qty"]) if b else 0
         if aq != bq:
-            return True
+            changed.append(k)
+            continue
         aa = round(float(a["avg_cost"]), 4) if a else 0.0
         ba = round(float(b["avg_cost"]), 4) if b else 0.0
         if aq != 0 and aa != ba:
-            return True
-    return False
+            changed.append(k)
+    return changed
+
+
+def _legs_changed(prev: dict, curr: dict) -> bool:
+    """True iff ANY leg's (qty, avg_cost) pair differs between two
+    `{key: leg_dict}` snapshots -- a thin wrapper over
+    `_changed_leg_keys()`, which both this function and the per-leg
+    `TimelineFrame.changed_legs` builder now share, so the two can never
+    disagree about what counts as "changed"."""
+    return bool(_changed_leg_keys(prev, curr))
 
 
 def _expire_past_dated_legs(running: dict, as_of: date) -> bool:
@@ -766,9 +831,13 @@ def _build_history_frames(
         _expire_past_dated_legs(running, d)
         for row in by_date[d]:
             running[(row.account, row.symbol)] = _row_to_leg(row)
-        if _legs_changed(prev_snapshot, running):
+        changed_keys = _changed_leg_keys(prev_snapshot, running)
+        if changed_keys:
             event_type = "trade" if trade_dates.get(d) else "settlement"
-            frames.append(TimelineFrame(d, event_type, [dict(v) for v in running.values()]))
+            changed_legs = [dict(running[k]) for k in changed_keys]
+            frames.append(TimelineFrame(
+                d, event_type, [dict(v) for v in running.values()], changed_legs,
+            ))
         if len(frames) > MAX_FRAMES:
             raise FrameCapExceeded(len(frames))
 
@@ -848,8 +917,13 @@ async def reconstruct_position_timeline(
             prev_snapshot = {k: dict(v) for k, v in running.items()}
             _expire_past_dated_legs(running, today)
             today_state = await _apply_today_fills(session, accounts, underlying, running, today)
-            if today_state is not None and _legs_changed(prev_snapshot, today_state):
-                frames.append(TimelineFrame(today, "today", [dict(v) for v in today_state.values()]))
+            if today_state is not None:
+                changed_keys = _changed_leg_keys(prev_snapshot, today_state)
+                if changed_keys:
+                    changed_legs = [dict(today_state[k]) for k in changed_keys]
+                    frames.append(TimelineFrame(
+                        today, "today", [dict(v) for v in today_state.values()], changed_legs,
+                    ))
 
     if len(frames) > MAX_FRAMES:
         raise FrameCapExceeded(len(frames))
@@ -1040,13 +1114,91 @@ def _resolve_curve_spot(classified: _ClassifiedCurveLegs) -> tuple[Optional[floa
     return None, False
 
 
-def render_frame_curve(legs: list[dict]) -> Optional[dict]:
-    """Build one frame's at-expiry payoff curve from its leg list.
+def _compute_breakevens(curve: list[dict]) -> list[float]:
+    """Breakeven spot level(s) where the curve's own `expiry_value`
+    crosses zero -- mirrors `OptionsPayoff.svelte`'s `adjustedBreakevens`
+    derivation exactly (see that component's `<script>` block): linear
+    interpolation between the two curve SAMPLE POINTS that bracket each
+    zero-crossing, never snapped to the nearest grid point. This module
+    never applies a realised-P&L vertical offset to its curve (unlike the
+    live chart, which recomputes breakevens from an OFFSET curve when
+    `realizedPnl`/`expiryPnlOffset` are nonzero) -- there is nothing to
+    shift here, so this always reads the curve exactly as rendered.
+
+    When a sample point lands exactly on zero, both the segment before
+    it and the segment after it satisfy the bracket test and would
+    otherwise yield the identical breakeven twice (the JS reference has
+    this same property -- it never dedupes either, since a chart marker
+    rendered twice at the same pixel is invisible there); dedupe here so
+    the clip's overlay never draws two markers/labels on top of each
+    other for one spot level."""
+    bes: list[float] = []
+    for i in range(1, len(curve)):
+        a, b = curve[i - 1], curve[i]
+        ay, by = a["expiry_value"], b["expiry_value"]
+        if (ay <= 0 and by >= 0) or (ay >= 0 and by <= 0):
+            dy = by - ay
+            if dy == 0:
+                continue
+            t = -ay / dy
+            be = a["spot"] + t * (b["spot"] - a["spot"])
+            if not any(abs(be - existing) < 1e-6 for existing in bes):
+                bes.append(be)
+    return bes
+
+
+MAX_TRANSITION_LEGS = 4
+
+
+def _build_transition_rows(changed_legs: list[dict]) -> list[dict]:
+    """Display-safe rows for the frame's TRANSITION leg(s) -- the one(s)
+    that actually caused this frame (`TimelineFrame.changed_legs`), never
+    the full currently-held book. `account` is masked via `mask_account()`
+    BEFORE anything leaves this function -- the raw account code must
+    never reach `_build_frame_figure()` (same guarantee the rest of this
+    module already gives its masked-account callers).
+
+    The overwhelmingly common case is exactly one row (one real trade /
+    settlement / devolvement on one symbol). `MAX_TRANSITION_LEGS` is a
+    defensive cap only, for the rare day that genuinely touches more than
+    one symbol for the same underlying (e.g. two separate fills) -- it is
+    never the expected path, and the excess is summarised as one
+    '+N more' pseudo-row rather than silently dropped."""
+    from backend.shared.helpers.utils import mask_account
+
+    rows: list[dict] = []
+    for leg in changed_legs[:MAX_TRANSITION_LEGS]:
+        qty = int(leg.get("qty") or 0)
+        side = "BUY" if qty > 0 else ("SELL" if qty < 0 else "CLOSED")
+        rows.append({
+            "symbol": str(leg.get("symbol") or ""),
+            "qty": qty,
+            "avg_cost": float(leg.get("avg_cost") or 0.0),
+            "side": side,
+            "account": mask_account(str(leg.get("account") or "")),
+        })
+    extra = len(changed_legs) - MAX_TRANSITION_LEGS
+    if extra > 0:
+        rows.append({"symbol": f"+{extra} more", "qty": None, "avg_cost": None, "side": "", "account": ""})
+    return rows
+
+
+def render_frame_curve(legs: list[dict], changed_legs: Optional[list[dict]] = None) -> Optional[dict]:
+    """Build one frame's at-expiry payoff curve from its FULL combined
+    leg list (`legs`) -- the curve always reflects the whole held book,
+    never just whatever changed this frame.
 
     `legs` carries the lightweight shape `_row_to_leg()`/`_apply_today_fills()`
     produce: `{symbol, qty, avg_cost, exchange, ltp}`. Returns None when
     no leg has a nonzero quantity (nothing to draw) or when none of the
     legs parse as F&O (equity-only -- out of scope for a payoff curve).
+
+    `changed_legs` (default `None`, treated as empty) is the SEPARATE,
+    much narrower list of just the leg(s) that actually caused this
+    frame's transition (`TimelineFrame.changed_legs`) -- it drives only
+    the returned `transition_legs` display rows (via
+    `_build_transition_rows()`), never the curve/spot math above, which
+    always reads `legs` in full.
 
     Reuses `multileg_payoff_curve()` with `eval_T=None` -- see the module
     docstring's "No fabricated historical volatility" section. Only
@@ -1078,12 +1230,165 @@ def render_frame_curve(legs: list[dict]) -> Optional[dict]:
     )
     if not curve:
         return None
+    curve_for_payload = [{"spot": c["spot"], "expiry_value": c["expiry_value"]} for c in curve]
     return {
         "spot": spot,
         "spot_is_real": spot_is_real,
-        "curve": [{"spot": c["spot"], "expiry_value": c["expiry_value"]} for c in curve],
+        "curve": curve_for_payload,
         "active_legs": len(classified.curve_legs),
+        "breakevens": _compute_breakevens(curve_for_payload),
+        "transition_legs": _build_transition_rows(changed_legs or []),
     }
+
+
+# Fixed figure-fraction geometry reserved at the bottom of a frame for
+# the transition-leg overlay, drawn via `fig.text()` OUTSIDE the plot
+# Axes. FIXED regardless of how many rows a given frame actually has
+# (almost always exactly one -- see `TimelineFrame.changed_legs`), so
+# the plot area's own size never jitters frame-to-frame in the finished
+# clip. `_OVERLAY_BAND` is sized to comfortably fit the WORST case --
+# the header line plus every row `_build_transition_rows()` can ever
+# return (`MAX_TRANSITION_LEGS` real rows + one optional "+N more" row)
+# -- never just the common one-row case, so a rare multi-leg transition
+# day never has its bottom row clipped off the bottom of the frame.
+_OVERLAY_TOP_PAD = 0.02
+_OVERLAY_HEADER_H = 0.035
+_OVERLAY_ROW_H = 0.028
+_OVERLAY_BOTTOM_PAD = 0.02
+_OVERLAY_MAX_ROWS = MAX_TRANSITION_LEGS + 1
+_OVERLAY_BAND = (
+    _OVERLAY_TOP_PAD + _OVERLAY_HEADER_H
+    + _OVERLAY_MAX_ROWS * _OVERLAY_ROW_H + _OVERLAY_BOTTOM_PAD
+)
+
+
+def _draw_curve_and_refs(ax, payload: dict) -> None:
+    """Plot the expiry curve + zero-P&L reference line. Colours/styles
+    are read directly from `OptionsPayoff.svelte`'s own literals, never
+    guessed: the expiry curve is `#7dd3fc` dashed (`pathExpiry`, the
+    live chart's "Exp P&L" curve -- same label used in the `label=`
+    here, so the clip's legend matches the live chart's legend text
+    exactly), and the zero-P&L baseline is solid white at 0.25 alpha
+    (the live chart's own literal `stroke="rgba(255,255,255,0.25)"` for
+    that exact line, not the shared `.chart-grid-zero` CSS token other
+    charts use)."""
+    xs = [c["spot"] for c in payload["curve"]]
+    ys = [c["expiry_value"] for c in payload["curve"]]
+    ax.plot(
+        xs, ys, color="#7dd3fc", linewidth=1.8, linestyle=(0, (4, 3)),
+        alpha=0.9, label="Exp P&L", gid="exp-curve",
+    )
+    ax.axhline(0, color="white", linewidth=1.1, alpha=0.25, gid="zero-line")
+
+
+def _draw_breakevens(ax, payload: dict) -> None:
+    """Draw every computed breakeven as a vertical marker plus a
+    ₹-labelled price -- amber `#fbbf24` dashed, matching
+    `OptionsPayoff.svelte`'s own breakeven vertical
+    (`stroke="#fbbf24" ... stroke-dasharray="6 3"`). Only the FIRST
+    marker carries a `label=`, so the legend shows one "Breakeven" entry
+    no matter how many markers this frame draws -- the live chart's own
+    legend never advertises a marker count, just the marker kind, and
+    it never shows a "Breakeven" entry at all for a frame with none
+    (see `_style_axes()`'s legend, which only ever shows what was
+    actually drawn)."""
+    from matplotlib.transforms import blended_transform_factory
+
+    trans = blended_transform_factory(ax.transData, ax.transAxes)
+    for i, be in enumerate(payload.get("breakevens") or []):
+        ax.axvline(
+            be, color="#fbbf24", linewidth=1.4, alpha=0.65, linestyle=(0, (6, 3)),
+            label="Breakeven" if i == 0 else None, gid=f"breakeven-{i}",
+        )
+        ax.text(
+            be, 0.93, f"₹{be:,.0f}", transform=trans, color="#fbbf24",
+            fontsize=8, ha="center", va="top",
+            bbox={"boxstyle": "round,pad=0.2", "facecolor": "#0b0f14", "edgecolor": "none", "alpha": 0.7},
+        )
+
+
+def _draw_spot_marker(ax, payload: dict) -> None:
+    """Vertical spot reference -- cyan `#22d3ee` solid, matching the
+    live chart's own current-spot vertical line exactly. The prior
+    version of this renderer drew the spot marker amber + dotted, which
+    is the SAME colour as the breakeven marker above -- the two were
+    visually indistinguishable on a rendered frame. This is a real fix,
+    not merely a cosmetic pass."""
+    if payload.get("spot_is_real"):
+        ax.axvline(
+            payload["spot"], color="#22d3ee", linewidth=1.5, alpha=0.65,
+            label="Spot", gid="spot-marker",
+        )
+
+
+def _style_axes(ax, payload: dict, *, underlying: str, masked_account: str) -> None:
+    """Title/axis/legend chrome. `masked_account` MUST already be
+    masked (`mask_account()`) -- rendered verbatim into the title,
+    never consulting any other account source (same guarantee the
+    pre-existing title logic always carried). The legend only ever
+    shows labels actually set on a drawn artist (see
+    `_draw_curve_and_refs()` / `_draw_breakevens()` / `_draw_spot_marker()`),
+    so it never advertises a marker this frame didn't draw."""
+    ax.set_title(
+        f"{underlying} — {masked_account} — {payload.get('as_of', '')} "
+        f"({payload.get('event_type', '')})",
+        color="#e2e8f0", fontsize=13,
+    )
+    ax.set_xlabel("Spot (approx.)" if not payload.get("spot_is_real") else "Spot", color="#7e97b8")
+    ax.set_ylabel("P&L at expiry", color="#7e97b8")
+    ax.tick_params(colors="#7e97b8")
+    for spine in ax.spines.values():
+        spine.set_color("#334155")
+    legend = ax.legend(
+        loc="upper right", fontsize=8.5, facecolor="#0b0f14", edgecolor="#334155",
+        labelcolor="#e2e8f0", framealpha=0.85,
+    )
+    if legend is not None:
+        legend.set_zorder(5)
+
+
+def _format_transition_row(row: dict) -> str:
+    """One monospace display line for a single transition-leg row. The
+    '+N more' pseudo-row (`qty is None`) renders as just its own
+    `symbol` text. `qty` is ALREADY in contracts, never lots (see
+    `_row_to_leg()`'s own docstring) -- labelled plainly "qty" here, not
+    "lot", so this overlay can never be misread as a lot count (see
+    CLAUDE.md's "Option qty vs lot_size" guard)."""
+    if row.get("qty") is None:
+        return str(row.get("symbol") or "")
+    qty = row["qty"]
+    avg = row.get("avg_cost") or 0.0
+    return (
+        f"{row.get('symbol', ''):<16} qty {qty:>+6d}  avg ₹{avg:,.2f}  "
+        f"{row.get('side', ''):<6} {row.get('account', '')}"
+    )
+
+
+def _draw_transition_overlay(fig, rows: list[dict]) -> None:
+    """Draw the frame's TRANSITION leg(s) -- the one(s) that actually
+    caused it (`render_frame_curve()`'s `transition_legs`, already
+    masked by `_build_transition_rows()`) -- as plain `fig.text()` lines
+    in the bottom margin, OUTSIDE the plot Axes. Deliberately never an
+    `ax.table()`: with almost always exactly one row, a couple of text
+    lines is simpler and reads more clearly on a 720p video frame than
+    a table widget would."""
+    if not rows:
+        return
+    header_y = _OVERLAY_BAND - _OVERLAY_TOP_PAD
+    fig.text(
+        0.02, header_y, "Position change this frame:",
+        color="#7e97b8", fontsize=9, fontweight="bold",
+        va="top", ha="left", family="monospace",
+    )
+    for i, row in enumerate(rows):
+        y = header_y - _OVERLAY_HEADER_H - i * _OVERLAY_ROW_H
+        if y < _OVERLAY_BOTTOM_PAD:
+            break  # defensive only -- `_OVERLAY_BAND` is sized for `_OVERLAY_MAX_ROWS`,
+            # so this never fires for any row `_build_transition_rows()` can actually return.
+        fig.text(
+            0.02, y, _format_transition_row(row),
+            color="#e2e8f0", fontsize=9.5, va="top", ha="left", family="monospace",
+        )
 
 
 def _build_frame_figure(payload: dict, *, masked_account: str, underlying: str):
@@ -1091,32 +1396,27 @@ def _build_frame_figure(payload: dict, *, masked_account: str, underlying: str):
     `generate_clip_video()` purely so a test can call
     `fig.findobj(matplotlib.text.Text)` and assert no raw account code
     ever reaches a text object — `masked_account` MUST already be
-    masked (`mask_account()`); this function renders it verbatim into
-    the title and never consults any other account source."""
+    masked (`mask_account()`); `_style_axes()` renders it verbatim into
+    the title and never consults any other account source. The real
+    drawing work is split across `_draw_curve_and_refs()` /
+    `_draw_breakevens()` / `_draw_spot_marker()` / `_style_axes()` /
+    `_draw_transition_overlay()` purely to keep this function itself
+    (and each of theirs) under the complexity gate -- no behavioural
+    seam at any of those splits."""
     from matplotlib.figure import Figure
 
     fig = Figure(figsize=(VIDEO_W / 100, VIDEO_H / 100), dpi=100, facecolor="#0b0f14")
     ax = fig.add_subplot(111)
     ax.set_facecolor("#0b0f14")
 
-    xs = [c["spot"] for c in payload["curve"]]
-    ys = [c["expiry_value"] for c in payload["curve"]]
-    ax.plot(xs, ys, color="#38bdf8", linewidth=2.2)
-    ax.axhline(0, color="#64748b", linewidth=1.0, linestyle="--")
-    if payload.get("spot_is_real"):
-        ax.axvline(payload["spot"], color="#fbbf24", linewidth=1.2, linestyle=":")
+    _draw_curve_and_refs(ax, payload)
+    _draw_breakevens(ax, payload)
+    _draw_spot_marker(ax, payload)
+    _style_axes(ax, payload, underlying=underlying, masked_account=masked_account)
 
-    ax.set_title(
-        f"{underlying} — {masked_account} — {payload.get('as_of', '')} "
-        f"({payload.get('event_type', '')})",
-        color="#e2e8f0", fontsize=13,
-    )
-    ax.set_xlabel("Spot (approx.)" if not payload.get("spot_is_real") else "Spot", color="#94a3b8")
-    ax.set_ylabel("P&L at expiry", color="#94a3b8")
-    ax.tick_params(colors="#94a3b8")
-    for spine in ax.spines.values():
-        spine.set_color("#334155")
-    fig.tight_layout()
+    rows = payload.get("transition_legs") or []
+    fig.tight_layout(rect=(0, _OVERLAY_BAND if rows else 0.02, 1, 1))
+    _draw_transition_overlay(fig, rows)
     return fig
 
 

@@ -1096,6 +1096,403 @@ class TestAccountMaskingInFrames:
 
 
 # ---------------------------------------------------------------------------
+# reconstruct_position_timeline — changed_legs (transition-leg diffing)
+# ---------------------------------------------------------------------------
+
+class TestChangedLegsTransitionDiff:
+    """`TimelineFrame.changed_legs` must carry ONLY the leg(s) that
+    actually caused a given frame -- never the full currently-held book
+    (`legs`, which stays unaffected and still carries the combined
+    state -- see `TestMultiAccountCombining` above, which already pins
+    that `legs` is unchanged)."""
+
+    @pytest.mark.asyncio
+    async def test_seed_frame_has_no_changed_legs(self, clip_session_factory):
+        acct = "ZG0790"
+        sym = "GOLD26NOV123000CE"
+        await _seed(clip_session_factory, [
+            _dbook(acct, date(2026, 11, 20), sym, -100, 2805.5, ltp=700.0),
+        ])
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 26)):
+            frames = await pc.reconstruct_position_timeline(
+                [acct], "GOLD", date(2026, 11, 25), date(2026, 11, 25),
+            )
+        seed_frame = next(f for f in frames if f.event_type == "seed")
+        assert seed_frame.changed_legs == []
+        # `legs` on the seed frame still carries the full seeded state.
+        assert len(seed_frame.legs) == 1
+
+    @pytest.mark.asyncio
+    async def test_only_the_account_that_actually_changed_is_in_changed_legs(
+        self, clip_session_factory,
+    ):
+        """Mirrors `TestMultiAccountCombining::test_a_day_only_one_account_changes_...`
+        -- same fixture shape, but asserting `changed_legs` instead of
+        `legs`. Account B's leg is unchanged on the requested day and
+        must NOT appear in `changed_legs`, even though it still appears
+        (correctly) in `legs`."""
+        acct_a, acct_b = "ZG0790", "ZJ6294"
+        sym_a, sym_b = "GOLD26NOV123000CE", "GOLD26NOV124000PE"
+        await _seed(clip_session_factory, [
+            _dbook(acct_a, date(2026, 11, 24), sym_a, -100, 2805.5, ltp=700.0),
+            _dbook(acct_b, date(2026, 11, 24), sym_b, 50, 610.0, ltp=600.0),
+            _dbook(acct_a, date(2026, 11, 25), sym_a, -150, 2805.5, ltp=720.0),
+            _dbook(acct_b, date(2026, 11, 25), sym_b, 50, 610.0, ltp=605.0),
+        ])
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 26)):
+            frames = await pc.reconstruct_position_timeline(
+                [acct_a, acct_b], "GOLD", date(2026, 11, 25), date(2026, 11, 25),
+            )
+        changed_frame = frames[-1]
+        assert len(changed_frame.legs) == 2            # full combined state, both accounts
+        assert len(changed_frame.changed_legs) == 1    # only the leg that moved
+        only_changed = changed_frame.changed_legs[0]
+        assert only_changed["account"] == acct_a
+        assert only_changed["symbol"] == sym_a
+        assert only_changed["qty"] == -150
+
+    @pytest.mark.asyncio
+    async def test_both_accounts_opening_on_the_same_day_both_appear_in_changed_legs(
+        self, clip_session_factory,
+    ):
+        """When two accounts genuinely open on the SAME day (both moved
+        from flat to a real position), both legitimately count as
+        "changed" -- `changed_legs` is a real diff, not hardcoded to
+        length 1."""
+        acct_a, acct_b = "ZG0790", "ZJ6294"
+        d = date(2026, 11, 26)
+        await _seed(clip_session_factory, [
+            _dbook(acct_a, d, "GOLD26DECFUT", -40, 125001.0, ltp=125000.0, lot_size=10),
+            _dbook(acct_b, d, "GOLD26NOV123000CE", -100, 2805.5, ltp=713.0),
+        ])
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 27)):
+            frames = await pc.reconstruct_position_timeline([acct_a, acct_b], "GOLD", d, d)
+        assert len(frames) == 1
+        assert len(frames[0].changed_legs) == 2
+        accounts_changed = {l["account"] for l in frames[0].changed_legs}
+        assert accounts_changed == {acct_a, acct_b}
+
+    @pytest.mark.asyncio
+    async def test_today_frame_changed_legs_is_only_todays_fill_not_carried_legs(
+        self, clip_session_factory,
+    ):
+        """The 'today' frame (extended via live AlgoOrder fills) must
+        narrow `changed_legs` to just the symbol that actually filled
+        today -- a different, already-held, unchanged symbol for the
+        same account must not appear in it."""
+        acct = "ZG0790"
+        held_sym = "GOLD26NOV123000CE"       # already held, unchanged today
+        new_sym = "GOLD26NOV124000PE"        # fills today
+        await _seed(clip_session_factory, [
+            _dbook(acct, date(2026, 11, 25), held_sym, -100, 2805.5, ltp=700.0),
+        ])
+        async with clip_session_factory() as session:
+            session.add(AlgoOrder(
+                account=acct, symbol=new_sym, exchange="MCX",
+                transaction_type="BUY", quantity=50, filled_quantity=50,
+                fill_price=610.0, status="FILLED", mode="live", engine="manual",
+                created_at=datetime(2026, 11, 26, 10, 0, tzinfo=timezone.utc),
+                filled_at=datetime(2026, 11, 26, 10, 0, tzinfo=timezone.utc),
+            ))
+            await session.commit()
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 26)):
+            frames = await pc.reconstruct_position_timeline(
+                [acct], "GOLD", date(2026, 11, 25), date(2026, 11, 26),
+            )
+        today_frame = next(f for f in frames if f.event_type == "today")
+        assert len(today_frame.changed_legs) == 1
+        assert today_frame.changed_legs[0]["symbol"] == new_sym
+        # The held, unchanged leg is still part of the full combined
+        # book for the curve, just not in changed_legs.
+        held_in_legs = [l for l in today_frame.legs if l["symbol"] == held_sym]
+        assert len(held_in_legs) == 1
+
+
+# ---------------------------------------------------------------------------
+# _compute_breakevens — pure interpolation, mirrors OptionsPayoff.svelte's
+# adjustedBreakevens derivation exactly
+# ---------------------------------------------------------------------------
+
+class TestComputeBreakevens:
+    def test_long_call_breakeven_matches_hand_computed_strike_plus_premium(self):
+        # max(spot-100, 0) - 10 -> breakeven at spot=110.
+        curve = [{"spot": float(s), "expiry_value": max(s - 100, 0) - 10}
+                  for s in range(80, 141, 2)]
+        assert pc._compute_breakevens(curve) == pytest.approx([110.0])
+
+    def test_long_put_breakeven_matches_hand_computed_strike_minus_premium(self):
+        # max(100-spot, 0) - 10 -> breakeven at spot=90.
+        curve = [{"spot": float(s), "expiry_value": max(100 - s, 0) - 10}
+                  for s in range(60, 121, 2)]
+        assert pc._compute_breakevens(curve) == pytest.approx([90.0])
+
+    def test_straddle_has_two_breakevens(self):
+        curve = [{"spot": float(s), "expiry_value": max(s - 100, 0) + max(100 - s, 0) - 20}
+                  for s in range(50, 151, 2)]
+        assert pc._compute_breakevens(curve) == pytest.approx([80.0, 120.0])
+
+    def test_exact_zero_grid_point_is_deduped_not_emitted_twice(self):
+        curve = [
+            {"spot": 98.0, "expiry_value": -2.0},
+            {"spot": 100.0, "expiry_value": 0.0},
+            {"spot": 102.0, "expiry_value": 2.0},
+        ]
+        assert pc._compute_breakevens(curve) == pytest.approx([100.0])
+
+    def test_no_crossing_returns_empty_list(self):
+        curve = [{"spot": float(s), "expiry_value": 10.0 + s} for s in range(0, 10)]
+        assert pc._compute_breakevens(curve) == []
+
+    def test_degenerate_curve_under_two_points_returns_empty_list(self):
+        assert pc._compute_breakevens([]) == []
+        assert pc._compute_breakevens([{"spot": 1.0, "expiry_value": 0.0}]) == []
+
+
+# ---------------------------------------------------------------------------
+# _build_transition_rows — masked, capped display rows for changed_legs
+# ---------------------------------------------------------------------------
+
+class TestBuildTransitionRows:
+    def test_single_leg_is_masked_and_side_derived_from_qty_sign(self):
+        from backend.shared.helpers.utils import mask_account
+
+        raw_account = "ZG0790"
+        rows = pc._build_transition_rows([
+            {"account": raw_account, "symbol": "GOLD26DECFUT", "qty": 10, "avg_cost": 125000.0},
+        ])
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["symbol"] == "GOLD26DECFUT"
+        assert row["qty"] == 10
+        assert row["avg_cost"] == 125000.0
+        assert row["side"] == "BUY"
+        assert row["account"] == mask_account(raw_account)
+        assert raw_account not in row["account"]
+
+    def test_negative_qty_is_sell(self):
+        rows = pc._build_transition_rows(
+            [{"account": "ZG0790", "symbol": "X", "qty": -10, "avg_cost": 1.0}],
+        )
+        assert rows[0]["side"] == "SELL"
+
+    def test_zero_qty_is_closed(self):
+        rows = pc._build_transition_rows(
+            [{"account": "ZG0790", "symbol": "X", "qty": 0, "avg_cost": 1.0}],
+        )
+        assert rows[0]["side"] == "CLOSED"
+
+    def test_empty_input_returns_empty_list(self):
+        assert pc._build_transition_rows([]) == []
+
+    def test_many_legs_respects_the_cap_with_a_plus_n_more_row(self):
+        changed = [
+            {"account": "ZG0790", "symbol": f"SYM{i}", "qty": i + 1, "avg_cost": 1.0}
+            for i in range(pc.MAX_TRANSITION_LEGS + 3)
+        ]
+        rows = pc._build_transition_rows(changed)
+        assert len(rows) == pc.MAX_TRANSITION_LEGS + 1
+        assert rows[-1]["symbol"] == "+3 more"
+        assert rows[-1]["qty"] is None
+        assert rows[-1]["account"] == ""
+        # Every real row is still masked; nothing silently dropped
+        # without accounting for it in the "+N more" count.
+        for row in rows[:-1]:
+            assert row["account"] != "ZG0790"
+
+    def test_missing_account_key_does_not_crash_and_masks_to_empty(self):
+        # Mirrors the shape used elsewhere in this test file where a
+        # leg dict carries no "account" key at all.
+        rows = pc._build_transition_rows(
+            [{"symbol": "GOLDM26DECFUT", "qty": -40, "avg_cost": 125001.0}],
+        )
+        assert rows[0]["account"] == ""
+
+
+# ---------------------------------------------------------------------------
+# render_frame_curve — transition_legs / breakevens wiring
+# ---------------------------------------------------------------------------
+
+class TestRenderFrameCurveTransitionWiring:
+    def test_changed_legs_defaults_to_none_and_yields_empty_transition_legs(self):
+        """Backward-compat: every PRE-EXISTING call site/test in this
+        file calls `render_frame_curve(legs)` with a single positional
+        arg -- must keep working unchanged, with an empty overlay."""
+        legs = [{"symbol": "GOLD26DECFUT", "qty": 10, "avg_cost": 125000.0, "ltp": 126000.0}]
+        result = pc.render_frame_curve(legs)
+        assert result is not None
+        assert result["transition_legs"] == []
+
+    def test_changed_legs_produces_masked_transition_rows(self):
+        raw_account = "ZG0790"
+        legs = [{"account": raw_account, "symbol": "GOLD26DECFUT", "qty": 10,
+                  "avg_cost": 125000.0, "ltp": 126000.0}]
+        result = pc.render_frame_curve(legs, changed_legs=[dict(legs[0])])
+        assert result is not None
+        assert len(result["transition_legs"]) == 1
+        row = result["transition_legs"][0]
+        assert row["symbol"] == "GOLD26DECFUT"
+        assert raw_account not in row["account"]
+        assert raw_account not in repr(result)
+
+    def test_breakevens_present_for_a_single_future_leg_at_its_own_entry_price(self):
+        # A pure futures leg's payoff is qty*(spot-entry) -- a straight
+        # line crossing zero exactly at its own entry price.
+        legs = [{"symbol": "GOLD26DECFUT", "qty": 10, "avg_cost": 125000.0, "ltp": 125000.0}]
+        result = pc.render_frame_curve(legs)
+        assert result is not None
+        assert result["breakevens"] == pytest.approx([125000.0], abs=1.0)
+
+
+# ---------------------------------------------------------------------------
+# _build_frame_figure — legend, breakeven markers, spot/zero styling
+# ---------------------------------------------------------------------------
+
+class TestFrameFigureLegendAndMarkers:
+    def _payload(self, **overrides):
+        base = {
+            "spot": 125000.0, "spot_is_real": True,
+            "curve": [{"spot": float(s), "expiry_value": float(s) - 125000.0}
+                      for s in range(120000, 131000, 1000)],
+            "breakevens": [125000.0],
+            "transition_legs": [],
+            "as_of": "2026-11-27", "event_type": "settlement",
+        }
+        base.update(overrides)
+        return base
+
+    def test_legend_shows_exp_pnl_label(self):
+        fig = pc._build_frame_figure(self._payload(), masked_account="ZG####", underlying="GOLD")
+        ax = fig.axes[0]
+        labels = [t.get_text() for t in ax.get_legend().get_texts()]
+        assert "Exp P&L" in labels
+
+    def test_legend_shows_breakeven_once_even_with_two_markers(self):
+        payload = self._payload(breakevens=[122000.0, 128000.0])
+        fig = pc._build_frame_figure(payload, masked_account="ZG####", underlying="GOLD")
+        ax = fig.axes[0]
+        labels = [t.get_text() for t in ax.get_legend().get_texts()]
+        assert labels.count("Breakeven") == 1
+        breakeven_lines = [a for a in ax.get_lines() if (a.get_gid() or "").startswith("breakeven-")]
+        assert len(breakeven_lines) == 2
+
+    def test_legend_omits_breakeven_and_spot_when_neither_is_drawn(self):
+        payload = self._payload(breakevens=[], spot_is_real=False)
+        fig = pc._build_frame_figure(payload, masked_account="ZG####", underlying="GOLD")
+        ax = fig.axes[0]
+        labels = [t.get_text() for t in ax.get_legend().get_texts()]
+        assert "Breakeven" not in labels
+        assert "Spot" not in labels
+        assert "Exp P&L" in labels
+
+    def test_spot_marker_is_cyan_not_amber_and_distinct_from_breakeven(self):
+        """Regression: the spot marker used to be amber/dotted, the
+        SAME colour as the breakeven marker -- indistinguishable on a
+        rendered frame. Must now be cyan, and never equal to the
+        breakeven marker's colour."""
+        fig = pc._build_frame_figure(self._payload(), masked_account="ZG####", underlying="GOLD")
+        ax = fig.axes[0]
+        spot_lines = [a for a in ax.get_lines() if a.get_gid() == "spot-marker"]
+        breakeven_lines = [a for a in ax.get_lines() if (a.get_gid() or "").startswith("breakeven-")]
+        assert len(spot_lines) == 1
+        assert len(breakeven_lines) == 1
+        assert spot_lines[0].get_color().lower() == "#22d3ee"
+        assert breakeven_lines[0].get_color().lower() != spot_lines[0].get_color().lower()
+
+    def test_zero_pnl_line_still_drawn(self):
+        """Regression guard for item 4 -- the zero-P&L reference line
+        must still be present after the legend/breakeven/overlay work."""
+        fig = pc._build_frame_figure(self._payload(), masked_account="ZG####", underlying="GOLD")
+        ax = fig.axes[0]
+        zero_lines = [a for a in ax.get_lines() if a.get_gid() == "zero-line"]
+        assert len(zero_lines) == 1
+        assert zero_lines[0].get_ydata()[0] == 0
+
+    def test_breakeven_label_text_shows_rupee_spot_level(self):
+        fig = pc._build_frame_figure(self._payload(), masked_account="ZG####", underlying="GOLD")
+        import matplotlib.text
+        texts = [t.get_text() for t in fig.findobj(matplotlib.text.Text)]
+        assert any("₹125,000" in t for t in texts)
+
+
+# ---------------------------------------------------------------------------
+# Position overlay — transition-leg rows render; account always masked
+# ---------------------------------------------------------------------------
+
+class TestTransitionOverlayRendering:
+    def test_single_transition_leg_renders_symbol_qty_avg_side_masked_account(self):
+        from backend.shared.helpers.utils import mask_account
+        import matplotlib.text
+
+        raw_account = "ZG0790"
+        legs = [{"account": raw_account, "symbol": "GOLD26DECFUT", "qty": 10,
+                  "avg_cost": 125000.0, "ltp": 126000.0}]
+        payload = pc.render_frame_curve(legs, changed_legs=[dict(legs[0])])
+        payload["as_of"] = "2026-11-27"
+        payload["event_type"] = "trade"
+
+        fig = pc._build_frame_figure(payload, masked_account=mask_account(raw_account), underlying="GOLD")
+        texts = [t.get_text() for t in fig.findobj(matplotlib.text.Text)]
+        joined = "\n".join(texts)
+
+        assert raw_account not in joined
+        assert mask_account(raw_account) in joined
+        assert "GOLD26DECFUT" in joined
+        assert "BUY" in joined
+        # qty is in CONTRACTS, never mislabelled as "lot" (see
+        # CLAUDE.md's "Option qty vs lot_size" guard).
+        assert "lot" not in joined.lower()
+
+    def test_no_transition_legs_draws_no_overlay_text(self):
+        import matplotlib.text
+
+        legs = [{"symbol": "GOLD26DECFUT", "qty": 10, "avg_cost": 125000.0, "ltp": 126000.0}]
+        payload = pc.render_frame_curve(legs)  # no changed_legs -> empty overlay
+        payload["as_of"] = "2026-11-27"
+        payload["event_type"] = "seed"
+
+        fig = pc._build_frame_figure(payload, masked_account="ZG####", underlying="GOLD")
+        texts = [t.get_text() for t in fig.findobj(matplotlib.text.Text)]
+        assert not any("Position change" in t for t in texts)
+
+    def test_many_changed_legs_respects_cap_without_crashing_or_leaking_raw_accounts(self):
+        """A rare multi-symbol-same-day transition must still render
+        (never crash), stay capped, and never leak ANY of the extra,
+        dropped legs' raw account codes either."""
+        import matplotlib.text
+        from backend.shared.helpers.utils import mask_account
+
+        raw_accounts = [f"ZG07{90 + i}" for i in range(pc.MAX_TRANSITION_LEGS + 3)]
+        changed_legs = [
+            {"account": acct, "symbol": f"GOLD26DEC{12000 + i * 100}CE", "qty": i + 1, "avg_cost": 100.0}
+            for i, acct in enumerate(raw_accounts)
+        ]
+        legs = changed_legs  # full book == the changed legs here, for simplicity
+        payload = pc.render_frame_curve(legs, changed_legs=changed_legs)
+        assert payload is not None
+        payload["as_of"] = "2026-11-27"
+        payload["event_type"] = "trade"
+
+        fig = pc._build_frame_figure(payload, masked_account="ZG####", underlying="GOLD")
+        texts = [t.get_text() for t in fig.findobj(matplotlib.text.Text)]
+        joined = "\n".join(texts)
+        for raw in raw_accounts:
+            assert raw not in joined
+        assert "+3 more" in joined
+
+        canvas = _canvas_draw(fig)
+        assert canvas.shape == (pc.VIDEO_H, pc.VIDEO_W, 4)
+
+
+def _canvas_draw(fig):
+    import numpy as np
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    canvas = FigureCanvasAgg(fig)
+    canvas.draw()
+    return np.asarray(canvas.buffer_rgba())
+
+
+# ---------------------------------------------------------------------------
 # Route-level auth + RBAC (backend/api/routes/derivatives.py)
 # ---------------------------------------------------------------------------
 

@@ -205,7 +205,15 @@ class DerivativesController(Controller):
 
         payloads = []
         for fr in frames:
-            curve = render_frame_curve(fr.legs)
+            # `fr.changed_legs` is the (almost always single) leg that
+            # actually caused THIS frame's transition -- see
+            # `TimelineFrame.changed_legs`'s own docstring. The curve
+            # itself is still built from `fr.legs` (the FULL combined
+            # book), only the position-overlay display narrows to what
+            # changed. `render_frame_curve()` masks it before it ever
+            # reaches `_build_frame_figure()` -- the raw account never
+            # passes through this route.
+            curve = render_frame_curve(fr.legs, changed_legs=fr.changed_legs)
             if curve is None:
                 continue
             curve["as_of"] = fr.as_of.isoformat()
