@@ -104,12 +104,20 @@ export function recordingFilenameStamp(date) {
   return `${parts.year}-${parts.month}-${parts.day}-${parts.hour}${parts.minute}${parts.second}`;
 }
 
-/** @param {string} pathname @param {Date} date @param {string} mime the
- *  actual recorded MIME type (e.g. 'video/webm;codecs=vp9,opus') — the
- *  downloaded file's extension always matches what was actually used,
- *  never a hardcoded '.webm'. @returns {string} */
-export function recordingFilename(pathname, date, mime) {
-  return `${slugifyPagePath(pathname)}-${recordingFilenameStamp(date)}.${extForMime(mime)}`;
+/** @param {Date} date @param {string} mime the actual recorded MIME type
+ *  (e.g. 'video/webm;codecs=vp9,opus') — the downloaded file's extension
+ *  always matches what was actually used, never a hardcoded '.webm'.
+ *  @returns {string} e.g. "ramboq_clip_2026-12-01-143022.webm"
+ *
+ *  2026-12-04 (operator): "the saved clip has some browser specific file
+ *  name. can we call it as ramboq_clip with timestamp suffixed" — was
+ *  `${slugifyPagePath(pathname)}-${stamp}.${ext}` (e.g.
+ *  "admin-derivatives-2026-12-01-143022.webm"); every recording now
+ *  shares the one fixed `ramboq_clip_` prefix regardless of which page
+ *  it was taken on. `slugifyPagePath` stays exported/tested — it's a
+ *  generic utility, just no longer read by this function. */
+export function recordingFilename(date, mime) {
+  return `ramboq_clip_${recordingFilenameStamp(date)}.${extForMime(mime)}`;
 }
 
 /**
@@ -465,7 +473,7 @@ export function createPageRecorder({
   function _finalize() {
     currentVideoTrack?.removeEventListener?.('ended', _onDisplayEnded);
     const blob = new Blob(chunks, { type: mimeUsed || 'video/webm' });
-    const filename = recordingFilename(pagePathCaptured, new Date(now()), mimeUsed || 'video/webm');
+    const filename = recordingFilename(new Date(now()), mimeUsed || 'video/webm');
     try {
       download?.(blob, filename);
       notify.success?.(`Saved — ${filename}`);

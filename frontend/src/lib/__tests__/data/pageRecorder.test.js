@@ -176,12 +176,23 @@ describe('recordingFilenameStamp + recordingFilename', () => {
     expect(recordingFilenameStamp(d)).toBe('2026-12-01-140022');
   });
 
-  it('assembles slug + stamp + the ACTUAL recorded extension, not a hardcoded .webm', () => {
+  // 2026-12-04 (operator): "the saved clip has some browser specific file
+  // name. can we call it as ramboq_clip with timestamp suffixed" — the
+  // page-slug prefix is gone; every recording shares one fixed name.
+  it('assembles the fixed ramboq_clip_ prefix + stamp + the ACTUAL recorded extension, not a hardcoded .webm', () => {
     const d = new Date('2026-12-01T08:30:22.000Z');
-    expect(recordingFilename('/admin/derivatives', d, 'video/mp4;codecs=h264,aac'))
-      .toBe('admin-derivatives-2026-12-01-140022.mp4');
-    expect(recordingFilename('/pulse', d, 'video/webm;codecs=vp9,opus'))
-      .toBe('pulse-2026-12-01-140022.webm');
+    expect(recordingFilename(d, 'video/mp4;codecs=h264,aac'))
+      .toBe('ramboq_clip_2026-12-01-140022.mp4');
+    expect(recordingFilename(d, 'video/webm;codecs=vp9,opus'))
+      .toBe('ramboq_clip_2026-12-01-140022.webm');
+  });
+
+  it('is identical regardless of which page the recording was taken on', () => {
+    const d = new Date('2026-12-01T08:30:22.000Z');
+    // recordingFilename no longer takes a pathname — this pins that the
+    // filename has no page-specific component at all, matching the
+    // operator's "call it ramboq_clip" decision.
+    expect(recordingFilename.length).toBe(2);
   });
 });
 
@@ -247,7 +258,7 @@ describe('createPageRecorder — happy path', () => {
     expect(download).toHaveBeenCalledTimes(1);
     const [blob, filename] = download.mock.calls[0];
     expect(blob).toBeInstanceOf(Blob);
-    expect(filename).toMatch(/^admin-derivatives-\d{4}-\d{2}-\d{2}-\d{6}\.(webm|mp4)$/);
+    expect(filename).toMatch(/^ramboq_clip_\d{4}-\d{2}-\d{2}-\d{6}\.(webm|mp4)$/);
     expect(micTrack.stopped).toBe(true);
     expect(videoTrack.stopped).toBe(true);
     expect(notify.error).not.toHaveBeenCalled();

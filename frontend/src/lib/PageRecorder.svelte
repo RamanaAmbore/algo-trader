@@ -311,4 +311,22 @@
       justify-content: center;
     }
   }
+  /* 2026-12-04 (operator): "the recording options don't have space on
+     mobile ... you show pause and stop buttons in hover button group on
+     mobile" — reconsidered per operator's own follow-up decision: mobile
+     has no hover state, and this app has no existing tap-reveal/overflow
+     component to repurpose for this. Simpler and lower-risk: drop Pause/
+     Resume from the mobile layout entirely (desktop is untouched below).
+     Starting and stopping are the two essential actions; pausing a quick
+     screen capture is rarely needed. This also substantially closes the
+     companion "scroll not available to see Stop" complaint — the row
+     (market badge + clock + dot/timer + Stop) now fits in far less width,
+     so reaching `.ats-scroll`'s own already-functional-but-invisible
+     (`scrollbar-width: none`, app.css `.scroll-x`) horizontal scroll is
+     needed far less often, not because the scroll mechanism itself was
+     broken. */
+  @media (max-width: 640px) {
+    .ats-rec-btn.ats-rec-pause,
+    .ats-rec-btn.ats-rec-resume { display: none; }
+  }
 </style>

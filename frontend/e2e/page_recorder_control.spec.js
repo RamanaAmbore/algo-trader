@@ -183,6 +183,36 @@ test.describe('PageRecorder — mobile icon-only (2026-12-01 revision)', () => {
     await expect(label).toBeHidden();
   });
 
+  // 2026-12-04 (operator): "the recording options don't have space on
+  // mobile ... show pause and stop buttons in hover button group on
+  // mobile" — resolved by dropping Pause/Resume from mobile entirely
+  // (desktop unaffected) rather than building a new tap-reveal
+  // component. Starting and stopping are the two essential actions;
+  // pausing a quick capture is rarely needed. This also closes most of
+  // the companion "can't scroll to see Stop" complaint by shrinking the
+  // row's real content width.
+  test('a recording STARTED at mobile width shows Stop but never Pause; the row stays reachable without scrolling', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 800 });
+    await installMediaStubs(page);
+    await loginAsAdmin(page);
+    await page.goto(`${BASE}/pulse`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+    await page.locator('[data-testid="algo-ts-record-start"]').first().click();
+    const stopBtn = page.locator('[data-testid="algo-ts-record-stop"]').first();
+    await expect(stopBtn).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('[data-testid="algo-ts-record-pause"]').first()).toBeHidden();
+
+    // Stop must be reachable WITHOUT needing the row's own horizontal
+    // scroll — i.e. it sits within the visible viewport, not just
+    // present-but-scrolled-off. `.ats-scroll`'s own scroll affordance is
+    // real but deliberately invisible (hidden scrollbar, app-wide
+    // convention) and must not be the only way to reach Stop.
+    const box = await stopBtn.boundingBox();
+    expect(box, 'Stop button must have a real bounding box').not.toBeNull();
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(375);
+  });
+
   test('an IN-PROGRESS recording (started at desktop width) keeps Stop reachable after the window narrows below 640px', async ({ page }) => {
     await page.setViewportSize(DESKTOP_VIEWPORT);
     await installMediaStubs(page);
@@ -195,10 +225,14 @@ test.describe('PageRecorder — mobile icon-only (2026-12-01 revision)', () => {
     // Narrow below the mobile breakpoint mid-recording — the 2-minute
     // cap and the browser's own "stop sharing" control are backstops,
     // not the only way out; the operator must still be able to press
-    // Stop from the page itself.
+    // Stop from the page itself. Pause is intentionally DROPPED on
+    // mobile (2026-12-04, operator: no room for it, and Stop must
+    // never be buried) — it existing at desktop width before the
+    // narrow is irrelevant; the CSS hides it unconditionally below
+    // 640px regardless of when recording started.
     await page.setViewportSize({ width: 375, height: 800 });
     await expect(page.locator('[data-testid="algo-ts-record-stop"]').first()).toBeVisible();
-    await expect(page.locator('[data-testid="algo-ts-record-pause"]').first()).toBeVisible();
+    await expect(page.locator('[data-testid="algo-ts-record-pause"]').first()).toBeHidden();
   });
 });
 
@@ -257,7 +291,8 @@ test.describe('PageRecorder — Record -> Pause/Stop -> Resume -> Stop flow', ()
       page.locator('[data-testid="algo-ts-record-stop"]').first().click(),
     ]);
 
-    expect(download.suggestedFilename()).toMatch(/^admin-derivatives-\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
+    // 2026-12-04 (operator): fixed "ramboq_clip_" prefix, no page-slug.
+    expect(download.suggestedFilename()).toMatch(/^ramboq_clip_\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
 
     await expect(page.locator('[data-testid="algo-ts-record-start"]').first()).toBeVisible({ timeout: 10_000 });
     await expect(page.locator('[data-testid="algo-ts-record-elapsed"]')).toHaveCount(0);
@@ -284,7 +319,7 @@ test.describe('PageRecorder — Record -> Pause/Stop -> Resume -> Stop flow', ()
 });
 
 test.describe('PageRecorder — module-level singleton survives a client-side route nav', () => {
-  test('an in-progress recording (and its captured page-slug) survives navigating via the in-app navbar, not a full reload', async ({ page }) => {
+  test('an in-progress recording survives navigating via the in-app navbar, not a full reload', async ({ page }) => {
     await page.setViewportSize(DESKTOP_VIEWPORT);
     await installMediaStubs(page);
     await loginAsAdmin(page);
@@ -308,14 +343,14 @@ test.describe('PageRecorder — module-level singleton survives a client-side ro
     await expect(page.locator('[data-testid="algo-ts-record-stop"]').first()).toBeVisible();
     await expect(page.locator('[data-testid="algo-ts-record-elapsed"]').first()).toContainText(/\d:\d{2}/);
 
-    // The filename slug was captured from `/pulse` at Record-click time
-    // — it must stay "pulse-..." even though Stop is pressed from
-    // /dashboard.
+    // 2026-12-04 (operator): the filename has no page-slug component at
+    // all anymore (fixed "ramboq_clip_" prefix) — this just confirms
+    // Stop pressed from /dashboard still finalizes correctly.
     const [download] = await Promise.all([
       page.waitForEvent('download', { timeout: 10_000 }),
       page.locator('[data-testid="algo-ts-record-stop"]').first().click(),
     ]);
-    expect(download.suggestedFilename()).toMatch(/^pulse-\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
+    expect(download.suggestedFilename()).toMatch(/^ramboq_clip_\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
   });
 });
 
