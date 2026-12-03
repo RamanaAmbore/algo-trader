@@ -33,6 +33,7 @@ from backend.api.algo.nav import (
     _resolve_broker_kind_for_account,
     _funds_from_df,
     _funds_kite_cash_from_df,
+    _positions_from_df,
     _positions_kite_mtm_from_df,
     _kite_nonoption_term,
     compute_firm_nav,
@@ -130,17 +131,22 @@ class TestPositionsKiteMtmFromDf:
         total, _ = _positions_kite_mtm_from_df(df)
         assert total == pytest.approx(0.0)
 
-    def test_future_uses_pnl_ungated_defect_b_fix(self):
-        """Defect B fix: a future (or any non-option row) uses `pnl`
-        ungated — i.e. for ANY quantity, so a same-day-closed future
-        still contributes its full M2M gain/loss."""
+    def test_future_opened_today_uses_pnl_ungated_defect_b_fix(self):
+        """Defect B fix: a future opened THIS session
+        (overnight_quantity == 0) uses `pnl` ungated — i.e. for ANY
+        quantity, so a same-day-closed future still contributes its
+        full M2M gain/loss. `pnl` == today-only M2M here by
+        construction (no prior-day carry), so this is also the correct
+        value under the overnight-carry branch's own assumption."""
         open_future = pd.DataFrame([
             {"account": "ZG0790", "tradingsymbol": "GOLDM27JANFUT",
-             "quantity": 20.0, "last_price": 128929.0, "pnl": -4920.0},
+             "quantity": 20.0, "last_price": 128929.0, "pnl": -4920.0,
+             "overnight_quantity": 0.0},
         ])
         closed_future = pd.DataFrame([
             {"account": "ZG0790", "tradingsymbol": "GOLDM27JANFUT",
-             "quantity": 0.0, "last_price": 128929.0, "pnl": -4920.0},
+             "quantity": 0.0, "last_price": 128929.0, "pnl": -4920.0,
+             "overnight_quantity": 0.0},
         ])
         total_open, _ = _positions_kite_mtm_from_df(open_future)
         total_closed, _ = _positions_kite_mtm_from_df(closed_future)
@@ -150,6 +156,46 @@ class TestPositionsKiteMtmFromDf:
             "open one — unlike the closed-option case above, there is "
             "no quantity gate for a non-option row"
         )
+
+    def test_future_carried_overnight_uses_today_only_m2m(self):
+        """2026-12-04 refinement: a future CARRIED from a prior session
+        (`overnight_quantity != 0`) uses today-only M2M — the raw `m2m`
+        column when present — NOT `pnl` (since-entry), to avoid
+        double-counting a prior day's move already absorbed into SOD
+        cash under the working settlement assumption (see
+        `_kite_nonoption_term`'s own docstring)."""
+        df = pd.DataFrame([
+            {"account": "ZG0790", "tradingsymbol": "GOLDM27JANFUT",
+             "quantity": 20.0, "overnight_quantity": 20.0,
+             "pnl": -50000.0, "m2m": -4920.0},
+        ])
+        total, _ = _positions_kite_mtm_from_df(df)
+        assert total == pytest.approx(-4920.0), (
+            "must use today-only m2m, not the since-entry pnl, for a "
+            "carried leg"
+        )
+
+    def test_carried_future_falls_back_to_day_change_val_when_m2m_absent(self):
+        """Snapshot path: PositionRow has no raw `m2m` field, so the
+        carried-leg branch falls back to `day_change_val` (the
+        enriched, snapshot-persisted today-only equivalent)."""
+        df = pd.DataFrame([
+            {"account": "ZG0790", "tradingsymbol": "GOLDM27JANFUT",
+             "quantity": 20.0, "overnight_quantity": 20.0,
+             "pnl": -50000.0, "day_change_val": -4920.0},
+        ])
+        total, _ = _positions_kite_mtm_from_df(df)
+        assert total == pytest.approx(-4920.0)
+
+    def test_carried_future_falls_back_to_pnl_when_neither_today_only_field_present(self):
+        """A synthetic/test frame with no `m2m` and no `day_change_val`
+        falls through to `pnl` as a last resort — never silently 0."""
+        df = pd.DataFrame([
+            {"account": "ZG0790", "tradingsymbol": "GOLDM27JANFUT",
+             "quantity": 20.0, "overnight_quantity": 20.0, "pnl": -50000.0},
+        ])
+        total, _ = _positions_kite_mtm_from_df(df)
+        assert total == pytest.approx(-50000.0)
 
     def test_unclassifiable_symbol_falls_to_nonoption_term(self):
         df = pd.DataFrame([
@@ -291,6 +337,15 @@ class TestLiveShapedKiteFix:
         summed = sum(v["nav"] for v in snap["by_account"].values())
         assert summed == pytest.approx(snap["nav"], abs=0.5)
 
+        # Decomposition reconciliation (coordinator-requested): the two
+        # exposed terms a row's nav was ACTUALLY built from must sum to
+        # it, universally — unlike the informational cash/pos_m2m pair,
+        # which deliberately do NOT sum to nav for a Kite row anymore.
+        for row in (zg, zj):
+            assert row["nav"] == pytest.approx(
+                row["nav_cash"] + row["nav_positions"] + row["holdings_mtm"], abs=0.5,
+            )
+
     @pytest.mark.asyncio
     async def test_old_formula_on_the_same_inputs_was_understated(self):
         """Proves the OLD (pre-fix) v5 formula — holdings + unrealised
@@ -339,102 +394,143 @@ class TestSymmetricPremiumCashFlow:
     `nav` by exactly 0 — the entry/exit premium is NAV-neutral by
     construction (operator principle; see nav.py module docstring and
     CLAUDE.md's "Option premium cash flow is NAV-neutral" entry), for
-    BOTH directions (long and short), checked directly against the
-    Kite-only helpers (no `compute_firm_nav()` plumbing needed for this
-    pure-math check)."""
+    BOTH directions (long and short). Routed through
+    `_funds_kite_cash_from_df()` for the cash side (not hand-computed —
+    a hand-computed `cash = opening_balance - premium` would pass even
+    with the OLD, wrong `+` sign if the test also hand-picked the wrong
+    expected total; going through the real function pins the real
+    sign). `util option_premium`'s direction is confirmed live
+    2026-12-03 on both ZG0790 (short-only, negative) and ZJ6294 (whose
+    same-day buyback of a prior short entered `util` with the OPPOSITE
+    sign to its sells) — i.e. a SELL (short open / long close) credits
+    `util` negative, a BUY (long open / short close) credits it
+    positive. `X` is an arbitrary pre-trade opening balance."""
 
-    @pytest.mark.parametrize("qty,avg,premium_received_or_paid", [
-        (-100, 50.0, 5000.0),   # short 100 @ 50 -> receives 5000 premium
-        (100, 50.0, -5000.0),   # long 100 @ 50 -> pays 5000 premium
+    @pytest.mark.parametrize("qty,avg,util_sign", [
+        (-100, 50.0, -1),  # short 100 @ 50 -> sell -> util negative
+        (100, 50.0, 1),    # long 100 @ 50 -> buy -> util positive
     ])
-    def test_opening_at_entry_price_is_nav_neutral(self, qty, avg, premium_received_or_paid):
-        # Before the trade: no position, cash unaffected by this trade yet.
-        cash_before = 0.0
-        pos_before = 0.0
-        # After the trade, at the SAME price (ltp == avg): cash moves by
-        # the real premium flow; the position's qty×ltp term appears.
-        cash_after = cash_before + premium_received_or_paid
-        df = pd.DataFrame([{"account": "A", "tradingsymbol": "NIFTY24DEC20000CE",
-                              "quantity": float(qty), "last_price": avg}])
-        pos_after, _ = _positions_kite_mtm_from_df(df)
-        nav_before = cash_before + pos_before
-        nav_after = cash_after + pos_after
-        assert nav_after == pytest.approx(nav_before, abs=0.01), (
-            "opening a position at its own entry price must not move nav "
-            "by itself — long and short alike"
+    def test_opening_at_entry_price_is_nav_neutral(self, qty, avg, util_sign):
+        X = 200000.0
+        premium = abs(qty) * avg  # 5000
+        funds_df = pd.DataFrame([
+            {"account": "A", "avail opening_balance": X,
+             "util option_premium": util_sign * premium},
+        ])
+        positions_df = pd.DataFrame([
+            {"account": "A", "tradingsymbol": "NIFTY24DEC20000CE",
+             "quantity": float(qty), "last_price": avg},
+        ])
+        kite_cash, _ = _funds_kite_cash_from_df(funds_df)
+        pos_mtm, _ = _positions_kite_mtm_from_df(positions_df)
+        nav = kite_cash + pos_mtm
+        assert nav == pytest.approx(X, abs=0.01), (
+            "opening a position at its own entry price must leave nav "
+            "exactly at the pre-trade opening balance — long and short "
+            "alike, using the real _funds_kite_cash_from_df sign"
         )
 
     @pytest.mark.parametrize("qty,avg", [(-100, 50.0), (100, 50.0)])
-    def test_closing_at_entry_price_is_nav_neutral(self, qty, avg):
-        """Closing (qty -> 0) at the SAME price it was opened at: the
-        closed-row `pnl` is 0 (no price move since entry), so
-        `_kite_nonoption_term`-shaped fallback (via the closed-option
-        quantity==0 zero-market-value rule) also contributes 0 — cash
-        was already adjusted once, at entry, and is not adjusted again
-        merely by closing at an unchanged price."""
-        closed_df = pd.DataFrame([{"account": "A", "tradingsymbol": "NIFTY24DEC20000CE",
-                                     "quantity": 0.0, "last_price": avg, "pnl": 0.0}])
-        pos_after_close, _ = _positions_kite_mtm_from_df(closed_df)
-        assert pos_after_close == pytest.approx(0.0)
+    def test_round_trip_same_day_at_entry_price_is_nav_neutral(self, qty, avg):
+        """Opening AND closing (quantity -> 0) the SAME day, at the
+        SAME price: the two trades' premium flows are equal and
+        opposite (sell then buy back, or buy then sell back, at an
+        unchanged price), so `util option_premium` nets to 0 for the
+        day — `opening_balance` is untouched (both trades happened
+        today) — and the closed row's market value is 0 (quantity ==
+        0). `kite_cash` alone must carry the full pre-trade opening
+        balance, with zero contribution from the round trip."""
+        X = 200000.0
+        funds_df = pd.DataFrame([
+            {"account": "A", "avail opening_balance": X, "util option_premium": 0.0},
+        ])
+        closed_df = pd.DataFrame([
+            {"account": "A", "tradingsymbol": "NIFTY24DEC20000CE",
+             "quantity": 0.0, "last_price": avg, "pnl": 0.0},
+        ])
+        kite_cash, _ = _funds_kite_cash_from_df(funds_df)
+        pos_mtm, _ = _positions_kite_mtm_from_df(closed_df)
+        assert pos_mtm == pytest.approx(0.0)
+        nav = kite_cash + pos_mtm
+        assert nav == pytest.approx(X, abs=0.01)
 
 
 # ---------------------------------------------------------------------------
-# Day-boundary continuity — old formula swings, new formula does not
+# Day-boundary continuity — old formula swings 2x the premium, new formula does not
 # ---------------------------------------------------------------------------
 
 class TestDayBoundaryContinuity:
-    """Entry day vs. the next day, SAME price, NO trades on day N+1 —
-    must give equal `nav` under the NEW Kite formula. Also pins the
-    REAL, observed `nav_daily` artifact size on the OLD informational
-    `cash_total` figure (2026-11-20→21, see CLAUDE.md's dated NAV
-    entry) from the actual recorded numbers, rather than a derived
-    hypothetical — the exact mechanism behind that specific swing
-    (whether Kite's `opening_balance` re-settles an open position's
-    premium a second time, or some other broker-side timing effect)
-    was NOT independently re-derivable from today's live probe data
-    alone and is deliberately NOT asserted as "proven" here; only the
-    historical fact and its size are pinned."""
+    """Entry day vs. the next day, SAME price, NO new trades on day
+    N+1 — must give equal `nav` under the NEW Kite formula, and does
+    NOT under the OLD (`_funds_from_df` + `_positions_from_df`,
+    additive-premium) formula. `util option_premium` reflects ONLY
+    the day's OWN flow — it resets to 0 the day after a trade when no
+    new trade happens (confirmed live: it is a flow figure, not a
+    persistent per-position obligation) — while `opening_balance`
+    catches up by the settled amount. This exact mechanism is the
+    2026-11-20->21 swing documented in CLAUDE.md's dated NAV entry
+    (cash_total 10.40L -> 30.97L, +20.6L nav jump, ~2x that day's
+    premium, with holdings/positions unchanged)."""
+
+    def test_new_formula_is_invariant_old_formula_swings_by_2x_premium(self):
+        X = 200000.0
+        C = 5000.0  # premium received, short 100 @ 50
+        qty, avg = -100.0, 50.0
+
+        day_n_funds = pd.DataFrame([
+            {"account": "A", "avail opening_balance": X, "util option_premium": -C},
+        ])
+        day_n1_funds = pd.DataFrame([
+            {"account": "A", "avail opening_balance": X + C, "util option_premium": 0.0},
+        ])
+        positions_df = pd.DataFrame([  # same position, same price, both days
+            {"account": "A", "tradingsymbol": "NIFTY24DEC20000CE",
+             "quantity": qty, "last_price": avg, "unrealised": 0.0, "realised": 0.0},
+        ])
+
+        # NEW formula.
+        new_cash_n, _ = _funds_kite_cash_from_df(day_n_funds)
+        new_cash_n1, _ = _funds_kite_cash_from_df(day_n1_funds)
+        pos_mtm, _ = _positions_kite_mtm_from_df(positions_df)
+        new_nav_n = new_cash_n + pos_mtm
+        new_nav_n1 = new_cash_n1 + pos_mtm
+        assert new_nav_n == pytest.approx(X, abs=0.01)
+        assert new_nav_n1 == pytest.approx(X, abs=0.01)
+        assert new_nav_n == pytest.approx(new_nav_n1, abs=0.01), (
+            "the new Kite formula is invariant across this exact "
+            "day boundary — no swing despite opening_balance moving "
+            "by +C and util resetting to 0"
+        )
+
+        # OLD formula (still used informationally / for Dhan-Groww).
+        old_cash_n, _ = _funds_from_df(day_n_funds)
+        old_cash_n1, _ = _funds_from_df(day_n1_funds)
+        old_pos, _ = _positions_from_df(positions_df)
+        old_nav_n = old_cash_n + old_pos
+        old_nav_n1 = old_cash_n1 + old_pos
+        assert old_nav_n == pytest.approx(X - C, abs=0.01)
+        assert old_nav_n1 == pytest.approx(X + C, abs=0.01)
+        swing = old_nav_n1 - old_nav_n
+        assert swing == pytest.approx(2 * C, abs=0.01), (
+            "the OLD additive-premium formula swings by exactly 2x the "
+            "day's premium across this boundary with no underlying "
+            "economic change — this is the 2026-11-20->21 mechanism "
+            "(CLAUDE.md's dated NAV entry), and why this fix never "
+            "sums the +premium cash figure into a Kite account's nav"
+        )
 
     def test_old_cash_total_recorded_a_2x_premium_swing_on_2026_11_20_to_21(self):
         # Real recorded nav_daily values (CLAUDE.md, "Day-boundary..."
         # entry): cash_total 10.40L -> 30.97L, holdings/positions_mtm
         # unchanged, nav jumped +20.6L — exactly 2x that day's ~10.3L
         # credit. Pinned here as a historical fact this redesign is
-        # responding to, not re-derived from first principles.
+        # responding to (matches the mechanism proven above), not
+        # re-derived from first principles.
         cash_total_2026_11_20 = 1040000.0
         cash_total_2026_11_21 = 3097000.0
         nav_swing = cash_total_2026_11_21 - cash_total_2026_11_20
         premium_credit_that_day = 1030000.0
-        assert nav_swing == pytest.approx(2 * premium_credit_that_day, rel=0.01), (
-            "the OLD cash_total figure recorded a swing of ~2x the "
-            "day's premium with no offsetting position/holdings change "
-            "— this is why cash_total is informational-only post-"
-            "2026-12-03 and never summed into nav for a Kite account"
-        )
-
-    def test_new_kite_formula_is_invariant_when_nothing_actually_changes(self):
-        """A position held across a day boundary with NO trades and NO
-        price move: `opening_balance` and `option_premium` are BOTH
-        unchanged (nothing happened), so `kite_cash` and
-        `kite_positions_mtm` are each identical on both days — the
-        trivial, but necessary, steady-state regression this formula
-        must never break."""
-        funds_df = pd.DataFrame([
-            {"account": "A", "avail opening_balance": 100000.0, "util option_premium": -5000.0},
-        ])
-        positions_df = pd.DataFrame([
-            {"account": "A", "tradingsymbol": "NIFTY24DEC20000CE",
-             "quantity": -100.0, "last_price": 50.0, "pnl": 0.0},
-        ])
-
-        kite_cash_day_n, _ = _funds_kite_cash_from_df(funds_df)
-        kite_cash_day_n1, _ = _funds_kite_cash_from_df(funds_df)  # identical inputs, no trades
-        pos_mtm_day_n, _ = _positions_kite_mtm_from_df(positions_df)
-        pos_mtm_day_n1, _ = _positions_kite_mtm_from_df(positions_df)
-
-        nav_day_n = kite_cash_day_n + pos_mtm_day_n
-        nav_day_n1 = kite_cash_day_n1 + pos_mtm_day_n1
-        assert nav_day_n == pytest.approx(nav_day_n1)
+        assert nav_swing == pytest.approx(2 * premium_credit_that_day, rel=0.01)
 
 
 # ---------------------------------------------------------------------------

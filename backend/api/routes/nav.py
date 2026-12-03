@@ -77,48 +77,61 @@ class NavByAccountRow(msgspec.Struct):
     shared by PerformancePage's NAV grid, NavCard's FIRM NAV panel, and
     the dashboard NAV chip (all ultimately sum/read these same rows).
 
-    2026-11-30 NAV v5 per-account correction (see
-    backend/api/algo/nav.py's module docstring for the full formula and
-    the GOLD26NOV125000PE defect it fixes): `nav` is driven by ONE of
-    two DIFFERENT formulas per account, selected by `nav_formula`:
-      - `"v5"` (real `broker_pnl_history` coverage — today: Kite):
-        `nav = pos_m2m + holdings_mtm + cumulative_realized_pnl`
-        (`cash_flows_net`, always 0.0 today, is the fourth v5 term —
-        omitted from this row shape since it never moves the number).
-        `cash` is PURELY INFORMATIONAL for this row — it does NOT feed
-        `nav`.
-      - `"v4_fallback"` (no coverage at all — today: every Dhan/Groww
-        account): the OLD v4 formula, verbatim —
+    2026-12-03 Kite real-cash NAV fix (see backend/api/algo/nav.py's
+    module docstring's "Kite real-cash NAV fix" section for the full
+    defect writeup and live before/after numbers; SUPERSEDES the
+    2026-11-30 description below for what `"v5"` actually computes —
+    the STRING is unchanged, only its meaning is): `nav` is driven by
+    ONE of two DIFFERENT formulas per account, selected by `nav_formula`
+    — now keyed on broker IDENTITY, never on `broker_pnl_history`
+    coverage:
+      - `"v5"` (Kite): `nav = holdings_mtm + nav_positions + nav_cash`,
+        where `nav_cash` = `opening_balance − option_premium`
+        (sign-flipped vs. the informational `cash` field below) and
+        `nav_positions` classifies each row — an option contributes
+        `quantity × last_price` (market value, any quantity including
+        a same-day-closed one), everything else contributes `pnl`
+        (ungated) or today-only M2M for an overnight-carried future.
+        `cash`/`pos_m2m`/`cumulative_realized_pnl` are PURELY
+        INFORMATIONAL for this row — none of them feed `nav`.
+      - `"v4_fallback"` (non-Kite — today: every Dhan/Groww account):
+        the OLD v4 formula, verbatim, UNCHANGED —
         `nav = cash + (unrealised[qty!=0] + realised, UNGATED) + holdings_mtm`.
-        Here `cash` genuinely IS a `nav` ingredient. NOTE: for this
-        branch, the UNGATED realised leg that actually feeds `nav` can
-        differ from this row's own `cumulative_realized_pnl` (which is
-        gated to qty==0 fully-exited legs only) whenever a position was
-        PARTIALLY closed — `cash + pos_m2m + cumulative_realized_pnl +
-        holdings_mtm` is therefore an exact reconciliation of `nav` only
-        in the common case (no partial exits this session), not a
-        universal identity. Flagged here, not fixed — see CLAUDE.md's
-        NAV v5 entry.
+        Here `cash` genuinely IS a `nav` ingredient, and `nav_cash`/
+        `nav_positions` below equal `cash`/`pos_m2m`'s ungated sibling
+        respectively.
+
+    `nav == nav_cash + nav_positions + holdings_mtm` is a UNIVERSAL
+    identity across BOTH branches (unlike the pre-2026-12-03
+    `cash`/`pos_m2m`/`cumulative_realized_pnl`-based reconciliation,
+    which held only approximately for a "v4_fallback" row with a
+    partial exit this session, and not at all for a "v5" row once
+    `nav_cash` stopped being `cash` itself).
     """
     account:      str
-    cash:         float   # cash_sod + option_premium — informational for a "v5"
-                           # row (does not feed nav); the real nav ingredient
-                           # for a "v4_fallback" row — see nav_formula below.
-    pos_m2m:      float   # Σ position.unrealised(qty!=0) ONLY — the `realised`
-                           # leg that used to live here moved to
-                           # cumulative_realized_pnl (v5 redesign, 2026-11-30).
+    cash:         float   # cash_sod + option_premium — ALWAYS informational
+                           # (never feeds nav directly — see nav_cash below,
+                           # which is the real nav ingredient for BOTH branches).
+    pos_m2m:      float   # Σ position.unrealised(qty!=0) ONLY — informational,
+                           # see nav_positions below for the real nav ingredient.
     holdings_mtm: float   # Σ holdings.cur_val
     nav:          float   # THIS account's own formula — see nav_formula below.
     # Additive (2026-11-30, NAV v5 per-account correction) — always
-    # populated for every real account row; informational-only in the
-    # sense that it never feeds `nav` a second time, but IS one of the
-    # three terms that feed `nav` for a "v5" row (see the formula above).
+    # populated for every real account row; PURELY INFORMATIONAL post-
+    # 2026-12-03 for every account (never feeds `nav`, Kite included).
     cumulative_realized_pnl: float = 0.0
     # "v5" or "v4_fallback" — which formula produced THIS row's `nav`.
     # See `_nav_account_row()` in backend/api/algo/nav.py. Empty string
     # only for a row this route built with no matching `by_account`
     # entry (should not occur in practice).
     nav_formula:  str = ""
+    # Additive (2026-12-03 Kite real-cash NAV fix) — the EXACT two
+    # terms THIS row's own `nav` was built from (plus `holdings_mtm`),
+    # broker-agnostic: `nav == nav_cash + nav_positions + holdings_mtm`
+    # ALWAYS holds, for both "v5" and "v4_fallback" rows. See
+    # `_nav_account_row()`'s own docstring in backend/api/algo/nav.py.
+    nav_cash:      float = 0.0
+    nav_positions: float = 0.0
 
 
 class NavByAccountResponse(msgspec.Struct):
@@ -303,6 +316,8 @@ def _nav_build_account_rows(by_acct: dict, admin: bool) -> list["NavByAccountRow
             nav=float(v.get("nav", 0.0)),
             cumulative_realized_pnl=float(v.get("cumulative_realized_pnl", 0.0)),
             nav_formula=str(v.get("nav_formula", "")),
+            nav_cash=float(v.get("nav_cash", 0.0)),
+            nav_positions=float(v.get("nav_positions", 0.0)),
         ))
     return rows
 
@@ -336,6 +351,8 @@ def _nav_build_total_row(rows: list["NavByAccountRow"]) -> Optional["NavByAccoun
         nav=round(sum(r.nav for r in rows), 2),
         cumulative_realized_pnl=round(sum(r.cumulative_realized_pnl for r in rows), 2),
         nav_formula=_nav_total_formula(rows),
+        nav_cash=round(sum(r.nav_cash for r in rows), 2),
+        nav_positions=round(sum(r.nav_positions for r in rows), 2),
     )
 
 

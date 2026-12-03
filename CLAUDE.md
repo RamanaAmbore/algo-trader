@@ -1309,6 +1309,81 @@ REST endpoints (`Statement.get_trade_history`, `Statement.ledger_report`; [dhan_
 
 Full incident history: CLAUDE_HISTORY.md.
 
+**Daily MTD (month-to-date) refresh — the current month's realized P&L is now kept fresh every
+05:30 IST wake-up, for every segment including equity, independent of the expiry trigger
+(2026-12-03)** — Before this, `scripts/kite_console_pnl_sync.py --mode sync` (already piggybacked
+onto the 05:30 wake-up via `background.py:_daily_pnl_sync_cycle()`/`_spawn_daily_pnl_sync()`) did
+nothing at all unless an NFO/MCX expiry trigger was due that day (`should_sync_today()`), and even
+then its range ended at the EXPIRY DATE, never extended through "yesterday" — so an in-progress
+month's own P&L (the "Historical Performance" MTD row) only ever advanced on an expiry morning,
+and `equity` (which has no expiry concept — `_SEGMENT_FOR_EXCHANGE` never maps anything to it) had
+no ongoing trigger at all, only the one-time `--mode backfill`.
+- **Two independent plans, unioned, one login.** `resolve_combined_sync_plan(today)`
+  ([kite_console_pnl_sync.py](scripts/kite_console_pnl_sync.py)) builds the pre-existing,
+  UNCHANGED `expiry_plan` (`resolve_sync_plan()`, still never includes `equity`) AND the new,
+  always-on `mtd_plan` (`build_mtd_plan()`, every segment including `equity`), then merges them via
+  `_union_plans()` (min start, max end per segment — the identical union rule `resolve_sync_plan()`
+  already uses for two exchanges sharing one segment). A segment due for BOTH reasons on the same
+  morning gets exactly ONE merged range and ONE `sync_account()` call/Console login, never two.
+  `main()`'s `sync` branch calls this instead of the old bare `should_sync_today()` early-return;
+  `backfill` is untouched.
+- **`end` is the last COMPLETED trading session, never bare `today - 1`.** `resolve_mtd_end_date()`
+  reuses `backend.api.routes.brokers._last_completed_trading_session_date()` — the SAME NSE-
+  calendar floor-walk the closed-hours books-refresh path already uses — never a second,
+  independently-invented derivation. This lets a weekend/holiday morning skip the Console login
+  entirely (see the marker below) instead of doing a pointless re-login for a day that can only
+  reproduce yesterday's own already-ingested content.
+- **`build_mtd_plan(end, last_mtd_synced)`** is pure: `start = end.replace(day=1)` anchors the
+  range to the CALENDAR MONTH OF `end`, never of "today" — critical at a month rollover, where
+  `end` is still the prior month's own final trading day; anchoring to today's month would hand
+  `chunk_by_calendar_month()` an inverted range that silently returns `[]`, dropping the prior
+  month's last trading day from ever being pulled. Returns `{}` once `end <= last_mtd_synced` — a
+  resource optimisation only (skip the browser login), never a correctness requirement: a genuine
+  re-pull of the same (account, segment, `pull_range_start`) is always safe per
+  `_pnl_ranked_latest_subquery()`'s own "latest `pull_range_end` wins" rule, and both
+  `_find_pnl_duplicate_groups()`/`_assert_pnl_not_cross_run_duplicate()` already exclude same-
+  `pull_range_start` batches from the duplicate-content check.
+- **Separate marker.** `task_markers.kite_console_pnl_sync_last_mtd_end_date`
+  (`load_last_mtd_synced_through()`/`mark_mtd_synced_through()`) — deliberately NOT
+  `_SYNC_MARKER_KEY`. `main()` advances each marker only when ITS OWN trigger actually contributed
+  to that run's plan: advancing the expiry marker on an MTD-only morning would corrupt
+  `should_sync_today()`'s own catch-up logic for a future missed expiry cycle; the backfill branch
+  now also advances the MTD marker on success (mirroring the pre-existing expiry-marker-on-backfill
+  efficiency fix), so the first MTD-only run right after a backfill doesn't immediately re-pull the
+  current month.
+- **Reconciliation now effectively runs every weekday morning**, not only on an expiry morning —
+  `_run_reconciliation_and_alert()` fires whenever either `expiry_plan` or `mtd_plan` contributed.
+  This is an accepted, beneficial side effect (daily ground-truth checking), not a regression.
+- **Dhan is explicitly OUT of scope — already fully covered by a DIFFERENT, pre-existing
+  mechanism.** `scripts/dhan_pnl_sync.py`'s default `--mode sync` already runs unconditionally,
+  daily, with no expiry gate (added 2026-12-01). But Dhan never writes `report_type='pnl'` (only
+  `tradebook`/`ledger`/`pnl_derived` — see the Dhan entry above), and
+  `get_pnl_by_account_month()`/`get_accumulated_pnl()` filter strictly on `report_type == "pnl"`
+  (`pnl_history.py`). So Dhan accounts are, and remain, structurally absent from the MTD/account-
+  month table regardless of this change — flagged for the operator, not a defect this feature
+  introduces or could fix without a much larger redesign (Dhan has no P&L-statement endpoint at
+  all).
+- **Known residual, flagged not fixed: login-lock contention becomes a daily event.** Per the
+  "Cooloff isolation" bullet above, the Console login holds the SAME `_cross_process_login_lock()`
+  file lock the live REST path's `get_kite_conn()` uses, for the whole browser login — previously
+  only a concern on an expiry morning, now potentially every weekday morning. `ramboq_api`'s own
+  in-process 05:30 token-refresh block (`background.py`, inside `_hr_run_once()`) is a no-op under
+  `RAMBOQ_USE_CONN_SERVICE=1` (the deployed default), so the realistic contention is with
+  `ramboq_conn`'s own lazy/on-demand Kite login, not with this process. Not fixed in this change —
+  monitor for `BrokerNetworkError`-shaped failures around 05:30 if this becomes a real problem.
+- Tests: `backend/tests/test_kite_console_pnl_sync.py` — `TestBuildMtdPlan`, `TestUnionPlans`,
+  `TestMtdMarkerPersistence`, `TestResolveCombinedSyncPlan`,
+  `TestExpiryMarkerNeverAdvancesOnAnMtdOnlyDay`, `TestResolveMtdEndDate`, plus the pre-existing
+  `TestGetPnlByAccountMonth::test_in_progress_month_resynced_three_times_counts_once` (already
+  proves the exact "daily growing `pull_range_end`, latest wins" shape this trigger produces, on
+  the real `_pnl_ranked_latest_subquery()` — no change was needed there).
+- Invariant: on any given morning, a segment due for both the expiry trigger and the MTD trigger
+  gets exactly one merged plan entry and one Console login. Each marker advances only when its own
+  trigger genuinely contributed. `build_mtd_plan()`'s range is always anchored to the calendar
+  month of its own `end`, never of "today".
+
+Full incident history: CLAUDE_HISTORY.md.
+
 **History API and MCP tools — historical order, trade, funds and Console P&L read surfaces (2026-11-27)** —
 [backend/api/routes/history.py](backend/api/routes/history.py) exposes GET routes under `/api/admin/history/`, gated by `view_audit`:
 `/orders` ([:882](backend/api/routes/history.py#L882)), `/trades` ([:935](backend/api/routes/history.py#L935)),
@@ -1939,20 +2014,27 @@ Invariant: an understated write can only fill a genuine gap, never regress an ex
 
 Full incident history: CLAUDE_HISTORY.md.
 
-**Kite real-cash NAV fix — v5 substituted real cash with stale `cumulative_realized_pnl`, and silently dropped same-day-closed Kite positions (2026-12-03)** — Two confirmed, live, real-money defects in the 2026-11-30 "v5" per-account NAV formula, found via a live prod investigation (ZG0790, ZJ6294 — the firm's two Kite accounts, ~97% of NAV at the time).
+**Kite real-cash NAV fix — v5 substituted real cash with stale `cumulative_realized_pnl`, and silently dropped same-day-closed Kite positions (2026-12-03; refined 2026-12-04)** — Two confirmed, live, real-money defects in the 2026-11-30 "v5" per-account NAV formula, found via a live prod investigation (ZG0790, ZJ6294 — the firm's two Kite accounts, ~97% of NAV at the time).
 - **Defect A.** `_nav_account_row()`'s `covered=True` branch computed `nav = holdings_mtm + unrealised[qty≠0] + cumulative_realized_pnl + cash_flows_net` — substituting the Console-synced `cumulative_realized_pnl` total for real cash. Not the same number: cash also reflects deposited capital, holdings cost, and premium still owed on open shorts. Live-verified exact gap on ZG0790: v5 understated NAV by ₹6,49,212; on ZJ6294 by ₹2,91,707 — both confirmed to the rupee from the real raw margins + positions rows (not a narrative estimate).
 - **Defect B.** Kite always reports `realised = 0` on every row (confirmed live). A position closed same-day keeps its P&L entirely in `unrealised`, but v5 only counted `unrealised` for OPEN (`quantity != 0`) rows, so that closed row contributed NOTHING. Live example: ZJ6294's `GOLD26DEC125000PE`, qty 0, `unrealised=+3,23,900`, `realised=0` — invisible to NAV until the (often-stale) Console sync backfilled it.
 - **Fix.** `_resolve_broker_kind_for_account()` ([nav.py](backend/api/algo/nav.py)) now selects the formula by broker IDENTITY, never by `broker_pnl_history` coverage (coverage staleness was itself part of Defect A — relying on it as the formula key would let a future Dhan/Groww Console sync silently inherit Kite-specific field semantics). For Kite: `nav = holdings_mtm + kite_positions_mtm + kite_cash`.
-  - `kite_cash` (`_funds_kite_cash_from_df()`) = `opening_balance − option_premium` — confirmed live: `util option_premium` equals MINUS today's net option premium cash flow exactly, so subtracting it (not adding, see the amendment above) restores the real premium flow into SOD cash.
-  - `kite_positions_mtm` (`_positions_kite_mtm_from_df()`), classified via the existing `parse_tradingsymbol()` (never a second regex): an option row (ANY quantity, including a same-day-closed `quantity == 0` row) contributes `quantity × last_price` — the open market value, which correctly resolves to 0 for a closed row since its exit premium is already in `kite_cash`. Everything else (futures, or anything unclassifiable) contributes `pnl` UNGATED via `_kite_nonoption_term()` — Defect B's fix, since a closed future keeps its full M2M gain/loss regardless of quantity.
+  - `kite_cash` (`_funds_kite_cash_from_df()`) = `opening_balance − option_premium` — confirmed live: `util option_premium` equals MINUS today's net option premium cash flow exactly (a SELL — short open / long close — credits it negative; a BUY — long open / short close — credits it positive, confirmed on ZJ6294's own same-day buyback), so subtracting it restores the real premium flow into SOD cash. `util option_premium` reflects ONLY the day's OWN flow — a position held across a day boundary with no new trade resets it to 0 the day after, while `opening_balance` catches up by the settled amount (proven via `TestDayBoundaryContinuity`).
+  - `kite_positions_mtm` (`_positions_kite_mtm_from_df()`), classified via the existing `parse_tradingsymbol()` (never a second regex): an option row (ANY quantity, including a same-day-closed `quantity == 0` row) contributes `quantity × last_price` — the open market value, which correctly resolves to 0 for a closed row since its exit premium is already in `kite_cash`. Everything else (futures, or anything unclassifiable) contributes `_kite_nonoption_term()` — see the futures bullet below.
   - `cumulative_realized_pnl`/`cash_flows_net` are now purely informational for every account, never load-bearing for `nav`.
   - Dhan/Groww (`broker_kind != "kite"`) keep the exact pre-fix v4 formula, byte-identical — confirmed via a dedicated regression test.
-- **Live before/after (same probe moment, 2026-12-03):** ZG0790 ₹1,11,19,348.68 → ₹1,17,68,560.85; ZJ6294 ₹87,01,762.51 → ₹89,93,469.50.
-- **Open, flagged, not resolved:** whether NSE/MCX's daily futures-MTM cash settlement separately moves `opening_balance` for a carried (`overnight_quantity != 0`) position's prior-day move. If it does, `_kite_nonoption_term()`'s UNVERIFIED `pnl`-since-entry treatment for an overnight-carried future must switch to that row's `m2m` (today-only) field instead, or a multi-day-carried future double-counts. Not resolved by 2026-12-03's live data (both Kite accounts' only two futures rows were opened same-session, so `pnl == m2m` for them that day). Diagnostic to settle it: compare a carried future's `average_price` day-over-day in `daily_book` — if it resets to the prior day's settlement price, MTM is cash-settled daily and `pnl`/`unrealised` is already today-only (no fix needed); if it doesn't reset, the futures term needs the `m2m`-for-overnight-legs treatment.
-- Tests: `backend/tests/test_nav_kite_real_cash_fix_2026_12_03.py` (25 tests, incl. the live-shaped ZG0790/ZJ6294 fixture reproducing both the old understated and new corrected totals to the rupee, symmetric long/short premium cases, day-boundary continuity, and a Dhan/Groww byte-identical regression); `backend/tests/test_nav_by_account.py` and `backend/tests/test_nav_degraded_fetch_freeze.py` updated for the broker-identity-keyed branch (values recomputed, not weakened).
+  - **Decomposition exposed (2026-12-04).** `by_account[acct]` carries two new additive fields, `nav_cash`/`nav_positions` — the EXACT two terms that row's own `nav` was built from (for a Kite row these ARE `kite_cash`/`kite_positions_mtm`; for a non-Kite row they ARE `cash`/`positions_mtm_v4`). `nav == nav_cash + nav_positions + holdings_mtm` is a UNIVERSAL identity across both branches — unlike the pre-existing informational `cash`/`pos_m2m`/`cumulative_realized_pnl` fields, which no longer sum to `nav` for a Kite row. `NavByAccountRow` ([routes/nav.py](backend/api/routes/nav.py)) carries both as additive fields, so a breakdown popup can reconcile.
+- **Futures term — working assumption now IMPLEMENTED, not merely flagged (2026-12-04 refinement).** `_kite_nonoption_term()` assumes NSE/MCX's daily futures-MTM cash settlement DOES separately move `opening_balance` for a carried position's prior-day move. Under this assumption: `overnight_quantity == 0` (opened this session) → `pnl` (since-entry, no carry risk); `overnight_quantity != 0` (carried) → TODAY-ONLY M2M — the row's raw `m2m` field on the live-fetch path (the original Kite column, confirmed to survive `_enrich_positions()`'s write-back untouched), or `day_change_val` on the closed-hours snapshot path (added to `_fetch_positions_from_snapshot()`'s synthetic frame alongside `overnight_quantity`), falling through to `pnl` only when neither is available. **Still UNVERIFIED** — not resolved by 2026-12-03's live data (both Kite accounts' only two futures rows had `overnight_quantity == 0`, where `pnl == m2m == day_change_val` exactly, so this fix's reported before/after is unaffected regardless of which branch fires). **Diagnostic for the operator to run:** compare each account's `opening_balance` change from Dec 3 to Dec 4 against Dec 3's `GOLDM27JANFUT` `m2m` (ZG0790 −4,920; ZJ6294 −3,780). If `opening_balance` moved by that amount, settlement is confirmed and today-only M2M is correct; if not, REVERT `_kite_nonoption_term()` to always use `pnl` (the pre-2026-12-04 shape).
+- **Live before/after (same probe moment, 2026-12-03):** ZG0790 ₹1,11,19,348.68 → ₹1,17,68,560.85; ZJ6294 ₹87,01,762.51 → ₹89,93,469.50 (unaffected by the 2026-12-04 futures refinement — see above).
+- **Consumer propagation confirmed (2026-12-04).** Every live NAV consumer reads `compute_firm_nav()["nav"]` directly, with no parallel re-derivation: `auth.py`'s `_compute_firm_nav()` (`firm_nav = float(snap.get("nav") or 0.0)`, feeds the public `/api/auth/firm-nav` route and NavCard); `investor.py`'s `_live_firm_nav_with_fallback()` (LP portal unit pricing); `background.py`'s `write_nav_snapshot()`/`_task_nav_compute` (the persisted `nav_daily` row). None of these re-derive NAV independently — the fix propagates to all three by construction.
+- **Closed-hours funds path investigated (2026-12-04).** `nav.py`'s `_fetch_funds_from_cache()` reads `_peek("funds")` — an in-process 30s-TTL cache of a fully-built live `FundsResponse` (same object the Funds route itself serves), NOT a `daily_book`-reconstructed value — so it is NOT subject to the `__seg__` segment-collapse issue the "Funds LKG preload" entry above describes (that issue is specific to `_preload_db_lkg_cache()`'s DB-row-based margins LKG, used only when an account is missing from BOTH live and cache attempts). If the cache has expired by the ~23:59 write, `_fetch_funds_phase()` falls through to a live broker call, same as when open. **Separate, pre-existing, NOT introduced by this fix, genuinely open:** `_fetch_margins_local()` ([broker_apis.py](backend/brokers/broker_apis.py)) calls `broker.margins(segment="equity")` only — it never fetches `segment="commodity"` — yet the live probe's `util option_premium`/`avail opening_balance` for ZG0790/ZJ6294 (whose only live positions are MCX GOLD/GOLDM) were genuinely non-zero and reproduced the investigator's numbers exactly. Whether Kite's "equity" segment margins call returns a cross-segment combined figure, or whether these two accounts also hold untracked NFO positions, was NOT resolved here — flagged for the broker-layer owner. This is equally a question for the OLD `_funds_from_df()`-based cash figure (unchanged by this fix), not something this fix worsens.
+- **Flagged, not blocking (2026-12-04).**
+  - `_resolve_broker_kind_for_account()` defaults to `"kite"` on any resolution failure, matching `_broker_id_for()`'s own step-3 default — indistinguishable from a REAL Kite id. A cold/unpopulated account registry (the live investigation's own standalone probe hit exactly this) could silently route a Dhan/Groww account onto the Kite formula. Cheaper fix identified, not yet implemented: read `broker_id` directly from the `broker_accounts` DB query `_resolve_conn_keys()` already runs, falling back to the registry only when absent.
+  - `kite_cash` (`opening_balance − option_premium`) does not capture every intraday cash flow: a same-day holdings sale, a same-day equity buy, or `avail intraday_payin` are all currently invisible to the Kite formula (same gap the old formula had). Documented as a known limitation in [docs/specs/NAVSTRIP_SPEC.md](docs/specs/NAVSTRIP_SPEC.md) §2, not fixed here.
+- Tests: `backend/tests/test_nav_kite_real_cash_fix_2026_12_03.py` (28 tests, incl. the live-shaped ZG0790/ZJ6294 fixture reproducing both the old understated and new corrected totals to the rupee with a `nav == nav_cash + nav_positions + holdings_mtm` reconciliation check, symmetric long/short premium cases routed through the real `_funds_kite_cash_from_df()` sign, a day-boundary test proving the new formula is invariant and the old one swings by exactly 2× the day's premium, and the overnight-carried-future m2m branch); `backend/tests/test_nav_by_account.py` and `backend/tests/test_nav_degraded_fetch_freeze.py` updated for the broker-identity-keyed branch (values recomputed, not weakened).
 - Invariant: a Kite account's `nav` never substitutes a Console-synced historical figure for real
   cash, and a same-day-closed Kite row (option or future) is never silently dropped. A non-Kite
-  account's `nav` stays byte-identical to the pre-2026-12-03 formula. See
+  account's `nav` stays byte-identical to the pre-2026-12-03 formula. `nav_cash + nav_positions +
+  holdings_mtm` always equals `nav`, for every account, regardless of which formula produced it. See
   [docs/specs/NAVSTRIP_SPEC.md](docs/specs/NAVSTRIP_SPEC.md) §2 for the full formula reference.
 
 Full incident history: CLAUDE_HISTORY.md.

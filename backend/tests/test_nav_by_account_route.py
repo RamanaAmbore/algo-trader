@@ -262,4 +262,60 @@ class TestNavFormulaPassThrough:
             resp = await NavController.nav_by_account.fn(self=None, request=req)
 
         assert all(r.nav_formula == "" for r in resp.rows)
+
+
+class TestNavCashPositionsReconciliation:
+    """2026-12-04 — `nav_cash`/`nav_positions` are the two additive terms
+    a row's own `nav` was ACTUALLY built from; `nav == nav_cash +
+    nav_positions + holdings_mtm` must hold at the route layer too, for
+    both a Kite ("v5") and a non-Kite ("v4_fallback") row."""
+
+    @pytest.mark.asyncio
+    async def test_nav_cash_and_positions_pass_through_and_reconcile(self):
+        req = _fake_request(token_payload={"role": "admin"}, auth_header="Bearer faketoken")
+        snap = {
+            "nav": 26250.0 + 500.0,
+            "errors": [],
+            "by_account": {
+                "ZG0790": {
+                    "cash": 10500.0, "pos_m2m": 750.0, "holdings_mtm": 15000.0,
+                    "cumulative_realized_pnl": 500.0, "nav": 26250.0,
+                    "nav_formula": "v5", "nav_cash": 10850.0, "nav_positions": 400.0,
+                },
+                "DH6847": {
+                    "cash": 500.0, "pos_m2m": 0.0, "holdings_mtm": 0.0,
+                    "cumulative_realized_pnl": 0.0, "nav": 500.0,
+                    "nav_formula": "v4_fallback", "nav_cash": 500.0, "nav_positions": 0.0,
+                },
+            },
+        }
+        with patch(
+            "backend.api.algo.nav.compute_firm_nav", new=AsyncMock(return_value=snap),
+        ), patch(
+            "backend.api.routes.auth.verify_token", return_value={"role": "admin"},
+        ):
+            resp = await NavController.nav_by_account.fn(self=None, request=req)
+
+        by_acct = {r.account: r for r in resp.rows}
+        zg, dh = by_acct["ZG0790"], by_acct["DH6847"]
+        assert zg.nav_cash == pytest.approx(10850.0)
+        assert zg.nav_positions == pytest.approx(400.0)
+        assert zg.nav == pytest.approx(zg.nav_cash + zg.nav_positions + zg.holdings_mtm)
+        assert dh.nav == pytest.approx(dh.nav_cash + dh.nav_positions + dh.holdings_mtm)
+        # TOTAL row sums both terms too, so the identity holds there as well.
+        assert resp.total.nav == pytest.approx(
+            resp.total.nav_cash + resp.total.nav_positions + resp.total.holdings_mtm
+        )
+
+    @pytest.mark.asyncio
+    async def test_missing_nav_cash_positions_default_to_zero_not_crash(self):
+        """Backward-compatible default for an older/mocked snapshot with
+        no `nav_cash`/`nav_positions` keys at all."""
+        req = _fake_request(token_payload={"role": "demo"})
+        with patch(
+            "backend.api.algo.nav.compute_firm_nav", new=AsyncMock(return_value=_SNAP),
+        ):
+            resp = await NavController.nav_by_account.fn(self=None, request=req)
+
+        assert all(r.nav_cash == 0.0 and r.nav_positions == 0.0 for r in resp.rows)
         assert resp.total.nav_formula == ""

@@ -648,46 +648,69 @@ def _kite_nonoption_term(row: dict) -> float:
     """One row's contribution to the Kite positions M2M leg
     (`_positions_kite_mtm_from_df()`) for a NON-option row — a future,
     or any row `parse_tradingsymbol()` cannot classify. Isolated into
-    its own function (2026-12-03 fix) so the UNVERIFIED assumption
-    below can be swapped in ONE place without touching that function's
-    classification logic.
+    its own function (2026-12-03 fix) so this choice can be swapped in
+    ONE place without touching that function's classification logic.
 
-    Returns the row's `pnl` (Kite's native field — confirmed live
-    2026-12-03 to equal `unrealised`, since Kite always reports
-    `realised = 0` on every row), summed UNGATED — i.e. for ANY
-    quantity, so a future closed earlier today still contributes its
-    full M2M gain/loss (the options branch's Defect-B fix, via
-    `quantity × last_price`, has no quantity gate for the identical
-    reason). Falls back to `unrealised + realised` when no `pnl` key is
-    present (a synthetic/test frame; never a second, independently-
-    derived formula — `realised` is summed ungated here exactly as
-    `_positions_legs_from_df()` already does for its own `realised`
-    leg).
+    WORKING ASSUMPTION (2026-12-03, flagged UNVERIFIED — see nav.py
+    module docstring's "Kite real-cash NAV fix" section and the dated
+    CLAUDE.md entry for the diagnostic that settles it): NSE/MCX's
+    daily cash settlement of futures MTM DOES separately credit/debit
+    `avail opening_balance` for a carried position's PRIOR-day move —
+    i.e. only TODAY's move is still "unsettled" and safe to add on top
+    of SOD cash; a prior day's move is already in SOD and must not be
+    re-added. Under this assumption:
 
-    UNVERIFIED, flagged explicitly (2026-12-03; see nav.py module
-    docstring's "Kite real-cash NAV fix" section and the dated
-    CLAUDE.md entry): this treats `pnl` as the position's FULL gain/
-    loss since entry, re-read fresh every day regardless of how many
-    sessions the position has been open — correct ONLY IF NSE/MCX's
-    daily cash settlement of futures MTM does NOT separately credit or
-    debit `avail opening_balance` for a carried position's PRIOR-day
-    move (i.e. SOD cash never itself moves on account of an open
-    future's MTM; only `pnl`, re-read fresh, does — so nothing is ever
-    double-counted). On 2026-12-03's live data this could NOT be
-    confirmed either way: ZG0790's and ZJ6294's only two futures rows
-    both had `overnight_quantity == 0` (opened same session) with
-    `pnl == m2m` exactly, so the two candidate treatments (`pnl`
-    since-entry vs. `m2m` today-only) are numerically identical today,
-    and this fix's reported before/after is unaffected regardless of
-    which is eventually confirmed correct. If SOD cash DOES already
-    absorb a carried future's prior-day MTM, this function must switch
-    to the row's `m2m` field for an overnight-carried
-    (`overnight_quantity != 0`) future, or a multi-day-carried future
-    will be double-counted. See CLAUDE.md's dated entry for the
-    operator-facing diagnostic query that settles this (compare
-    `opening_balance` day-over-day across a session boundary for an
-    account holding a future overnight).
+      - `overnight_quantity == 0` (opened this session, no carry risk):
+        `pnl` (since-entry) — identical to today-only M2M since there
+        is no "entry before today" to double-count.
+      - `overnight_quantity != 0` (carried from a prior session):
+        TODAY-ONLY M2M — the row's native `m2m` field when present
+        (the live-fetch path's raw, unmodified Kite column — see
+        `_enrich_positions()`'s own docstring for why the original
+        `m2m` column survives untouched post-enrichment), else
+        `day_change_val` (the enriched/snapshot-persisted equivalent —
+        see `_fetch_positions_from_snapshot()`'s own docstring for why
+        this is the best available substitute when `m2m` itself isn't
+        carried into `daily_book`), else falls through to `pnl` as a
+        last resort when NEITHER today-only field is available (a
+        synthetic/test frame missing all three — never silently 0).
+
+    On 2026-12-03's live data this choice was UNTESTABLE either way:
+    ZG0790's and ZJ6294's only two futures rows both had
+    `overnight_quantity == 0` (opened same session), where `pnl == m2m
+    == day_change_val` exactly — so this fix's reported before/after is
+    unaffected regardless of which branch fires. If the diagnostic
+    check in CLAUDE.md's dated entry shows `opening_balance` does NOT
+    actually absorb a carried future's prior-day move, REVERT this
+    function to always use `pnl` (the pre-2026-12-04 shape), since in
+    that world today-only M2M would instead UNDER-count an unsettled
+    carried position.
+
+    Final fallback (no `pnl` key either — a synthetic/test frame):
+    `unrealised + realised`, matching `_positions_legs_from_df()`'s own
+    ungated `realised` leg — never a second, independently-derived
+    formula.
     """
+    try:
+        overnight_qty = float(row.get("overnight_quantity") or 0.0)
+    except (TypeError, ValueError):
+        overnight_qty = 0.0
+
+    if overnight_qty != 0.0:
+        m2m = row.get("m2m")
+        if m2m is not None:
+            try:
+                return float(m2m)
+            except (TypeError, ValueError):
+                pass
+        dcv = row.get("day_change_val")
+        if dcv is not None:
+            try:
+                return float(dcv)
+            except (TypeError, ValueError):
+                pass
+        # Neither today-only field available — fall through to pnl below.
+
     pnl = row.get("pnl")
     if pnl is not None:
         try:
@@ -1496,6 +1519,13 @@ async def _fetch_positions_from_snapshot(
                 "unrealised": getattr(r, "unrealised", 0) or 0,
                 "realised": getattr(r, "realised", 0) or 0,
                 "pnl": getattr(r, "pnl", None),
+                # `overnight_quantity`/`day_change_val` feed
+                # `_kite_nonoption_term()`'s today-only-M2M branch for a
+                # carried future — PositionRow carries both (no raw
+                # `m2m` field on this schema; `day_change_val` is the
+                # enriched, snapshot-persisted substitute).
+                "overnight_quantity": getattr(r, "overnight_quantity", 0) or 0,
+                "day_change_val": getattr(r, "day_change_val", None),
             }
             for r in rows
         ])
@@ -2178,16 +2208,28 @@ def _nav_account_row(
     returned UNCONDITIONALLY, regardless of branch — an operator
     inspecting `by_account` can see every component either way; only
     the final `nav` value (and the `nav_formula` tag) differ by branch.
-    `kite_cash`/`kite_positions_mtm` are NOT separately exposed in the
-    returned dict (they are intermediate-only) — `nav` itself IS their
-    sum (plus `holdings_mtm`) for a Kite row, so no information is lost.
+
+    `nav_cash`/`nav_positions` (2026-12-04 addition, coordinator-
+    requested decomposition): the EXACT two terms THIS row's own `nav`
+    was actually built from, broker-agnostic by name so a consumer can
+    always verify `nav == nav_cash + nav_positions + holdings_mtm`
+    without branching on `nav_formula` itself — for a Kite row these
+    ARE `kite_cash`/`kite_positions_mtm`; for a non-Kite row they ARE
+    `cash`/`positions_mtm_v4`. Unlike `cash`/`pos_m2m` above (which stay
+    fixed informational aggregates regardless of branch, so a Kite
+    row's `cash`/`pos_m2m` deliberately do NOT sum to `nav` — see those
+    fields' own docstrings), `nav_cash`/`nav_positions` DO always sum to
+    `nav` alongside `holdings_mtm`, by construction.
     """
     if broker_kind == "kite":
-        nav_value = holdings_mtm + kite_positions_mtm + kite_cash
+        nav_cash = kite_cash
+        nav_positions = kite_positions_mtm
         formula = "v5"
     else:
-        nav_value = cash + positions_mtm_v4 + holdings_mtm
+        nav_cash = cash
+        nav_positions = positions_mtm_v4
         formula = "v4_fallback"
+    nav_value = holdings_mtm + nav_positions + nav_cash
     return {
         "cash": round(cash, 2),
         "pos_m2m": round(unrealised_live, 2),
@@ -2196,6 +2238,8 @@ def _nav_account_row(
         "cash_flows_net": round(cash_flows_net, 2),
         "nav": round(nav_value, 2),
         "nav_formula": formula,
+        "nav_cash": round(nav_cash, 2),
+        "nav_positions": round(nav_positions, 2),
     }
 
 
