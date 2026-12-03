@@ -16,7 +16,9 @@
  *     to match the Mark P&L/Exp P&L siblings already in this overlay.)
  *  c. Legend gains dart-style (filled-circle + halo) markers for all
  *     three at-current-spot quantities: "Theoretical P&L" (amber,
- *     renamed from the old bare "P&L" line-swatch label), "Market P&L"
+ *     renamed from the old bare "P&L" line-swatch label; relabelled
+ *     "Model P&L" 2026-12-03, same theoretical/model rename as the
+ *     NavStrip P-pill elsewhere this session), "Market P&L"
  *     (violet, new — gated on `dayPnl != null`, matching its dart's own
  *     guard), "Exp P&L" (sky, same text, now a dart marker instead of a
  *     dashed-line swatch).
@@ -905,13 +907,13 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     await expect(overlay.locator('.ps-k', { hasText: 'Exp P&L' })).toBeVisible();
   });
 
-  test('legend shows three dart-style markers: Theoretical P&L (amber), Market P&L (violet, gated on dayPnl), Exp P&L (sky)', async ({ page }) => {
+  test('legend shows three dart-style markers: Model P&L (amber), Market P&L (violet, gated on dayPnl), Exp P&L (sky)', async ({ page }) => {
     await gotoNiftyStrategy(page, { expPnl: 500, todayPnl: 1500 });
 
     const legend = page.locator('.payoff-legend').first();
     await expect(legend).toBeVisible({ timeout: 15_000 });
 
-    const theoretical = legend.locator('.legend-item', { hasText: 'Theoretical P&L' });
+    const theoretical = legend.locator('.legend-item', { hasText: 'Model P&L' });
     await expect(theoretical).toBeVisible();
     await expect(theoretical.locator('.legend-dart.legend-dart-today')).toBeVisible();
 

@@ -2376,7 +2376,7 @@
            as the HOLDINGS toggle's own `title=` a few lines down. -->
       <span class="legend-item">
         <span class="legend-dart legend-dart-today"></span>
-        Theoretical P&L
+        Model P&L
       </span>
       {#if dayPnl != null}
         <span class="legend-item"
