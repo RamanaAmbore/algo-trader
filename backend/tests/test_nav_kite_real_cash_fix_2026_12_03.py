@@ -463,14 +463,22 @@ class TestDayBoundaryContinuity:
     """Entry day vs. the next day, SAME price, NO new trades on day
     N+1 — must give equal `nav` under the NEW Kite formula, and does
     NOT under the OLD (`_funds_from_df` + `_positions_from_df`,
-    additive-premium) formula. `util option_premium` reflects ONLY
-    the day's OWN flow — it resets to 0 the day after a trade when no
-    new trade happens (confirmed live: it is a flow figure, not a
-    persistent per-position obligation) — while `opening_balance`
-    catches up by the settled amount. This exact mechanism is the
-    2026-11-20->21 swing documented in CLAUDE.md's dated NAV entry
-    (cash_total 10.40L -> 30.97L, +20.6L nav jump, ~2x that day's
-    premium, with holdings/positions unchanged)."""
+    additive-premium) formula.
+
+    UNVERIFIED MODEL, not independently confirmed broker behaviour:
+    this test's day-N+1 fixture ASSUMES `util option_premium` reflects
+    ONLY the day's own flow (resetting to 0 the day after a trade when
+    no new trade happens) while `opening_balance` catches up by the
+    settled amount. This test only proves that MODEL is internally
+    self-consistent (fed into the real `_funds_kite_cash_from_df`/
+    `_funds_from_df`/`_positions_from_df` functions) — it is NOT proof
+    of what Kite actually does day to day. The model is consistent
+    with the real recorded 2026-11-20->21 `nav_daily` swing (cash_total
+    10.40L -> 30.97L, +20.6L nav jump, ~2x that day's premium, with
+    holdings/positions unchanged — see the next test below), which is
+    indirect supporting evidence, not direct confirmation. See
+    CLAUDE.md's dated Kite real-cash NAV fix entry for the Dec-3->Dec-4
+    `opening_balance` diagnostic that verifies this model directly."""
 
     def test_new_formula_is_invariant_old_formula_swings_by_2x_premium(self):
         X = 200000.0

@@ -535,12 +535,15 @@ futures refinement above (both accounts' futures rows were opened same-session t
 - Selling or buying an option moves `kite_cash` and `kite_positions_mtm` by equal and opposite
   amounts at the moment of entry, so `nav` itself does not move — the operator's NAV-neutral-
   premium principle, now enforced structurally rather than via an additive cancellation term.
-  `util option_premium` reflects ONLY the day's own flow (it resets to 0 the day after a trade
-  when no new trade happens), while `opening_balance` catches up by the settled amount — so the
-  OLD additive (`opening_balance + option_premium`) figure swings by exactly 2× a day's premium
-  across that boundary with no underlying economic change (confirmed in `nav_daily` history,
-  2026-11-20→21: cash_total 10.40L→30.97L, nav +20.6L, holdings/positions unchanged). This is why
-  that figure is informational-only for a Kite row and never summed into `nav`.
+  **Unverified model, not independently confirmed:** `util option_premium` is MODELLED here as
+  reflecting ONLY the day's own flow (resetting to 0 the day after a trade when no new trade
+  happens), with `opening_balance` catching up by the settled amount — consistent with the real
+  recorded `nav_daily` swing on 2026-11-20→21 (cash_total 10.40L→30.97L, nav +20.6L, holdings/
+  positions unchanged — exactly 2× that day's premium), and internally self-consistent per
+  `TestDayBoundaryContinuity`, but neither is direct proof of Kite's real day-to-day behaviour.
+  This is why the OLD additive (`opening_balance + option_premium`) figure is informational-only
+  for a Kite row and never summed into `nav` regardless — see the Kite real-cash NAV fix entry's
+  Dec-4 diagnostic for how to verify the model directly.
 - Consumer propagation confirmed: `auth.py` (`/api/auth/firm-nav`, NavCard), `investor.py` (LP
   portal unit pricing) and `background.py` (`nav_daily` writer) all read `compute_firm_nav()["nav"]`
   directly, with no parallel re-derivation.
@@ -554,10 +557,21 @@ futures refinement above (both accounts' futures rows were opened same-session t
   registry) — indistinguishable from a real Kite id. See CLAUDE.md's dated entry for the cheaper
   fix identified (read `broker_id` from the existing `broker_accounts` DB query) but not yet
   implemented.
-- `_fetch_margins_local()` (`backend/brokers/broker_apis.py`) fetches `segment="equity"` only —
-  whether Kite's "equity" margins call returns a cross-segment combined figure for an MCX-only
-  account, or whether the probed accounts also hold untracked NFO positions, was not resolved.
-  Flagged for the broker-layer owner; equally a pre-existing question for the OLD cash figure.
+- `_fetch_margins_local()` (`backend/brokers/broker_apis.py`) fetches `segment="equity"` only.
+  The live probe data is consistent with a unified cross-segment funds view (ZG0790's
+  `util option_premium` equals the sum of its two MCX option rows' `sell_value` exactly), ruling
+  out an untracked-NFO-position explanation — not independently confirmed against Zerodha's own
+  docs; flag for the broker-layer owner to confirm, not a blocking question for this fix.
+- **Two frontend surfaces display a now-broken Cash + Pos M2M + Holdings Value breakdown of
+  `nav` for a Kite row** — `PerformancePage.svelte`'s NAV grid and its sole column factory
+  `pulseColumns.js:mkNavBreakdownCols()`. Needs a frontend-agent follow-up: switch to the new
+  `nav_cash`/`nav_positions` fields. Not fixed here (frontend is out of this agent's domain).
+- `write_nav_snapshot()` persists `nav_daily.cash_total`/`positions_mtm` as the firm-wide
+  informational aggregates, which no longer reconcile to `nav` for a Kite-heavy firm. Changing the
+  persisted columns needs a migration — an operator decision, not implemented here.
+- `nav_daily` rows from 2026-11-30 through this fix's deploy date carry the understated pre-fix
+  value; the deploy-day step is the formula change, not performance. Any investor subscription/
+  redemption priced in that window may need restating — an operator decision.
 - Realised P&L (the now-informational `cumulative_realized_pnl` figure) is gross of brokerage
   and charges, not net.
 - 2026-04-01 is the intentional baseline for all realized-P&L tracking (operator instruction,
