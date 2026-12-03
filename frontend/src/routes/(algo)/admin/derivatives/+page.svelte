@@ -49,7 +49,7 @@
   import { expiryPnl, expiryPnlWithRealised, resolveExpiryAnchor, legExtrinsicDisplay, expiredLegFrozenPnl } from '$lib/data/expiryPnl';
   import { createTickFlash } from '$lib/data/tickFlash.svelte.js';
   import { decomposeSymbol, formatSymbol } from '$lib/data/decomposeSymbol';
-  import { rootOfLabel, formatPositionSymbol } from '$lib/data/rootOf.js';
+  import { rootOfLabel, formatPositionSymbol, isVirtualRootShape } from '$lib/data/rootOf.js';
   import { positionStateBadge } from '$lib/data/positionStateBadge.js';
   import { POPULAR_UNDERLYINGS } from '$lib/data/popularUnderlyings';
   import { priceFmt, pctFmt, aggCompact, fmtPctFraction, ltpDayClass } from '$lib/format';
@@ -4295,6 +4295,67 @@
     });
   }
 
+  /** True when `anchor.resolvedTs` is a genuinely resolved, tradable
+   *  MCX/CDS dated future — the ONLY case this click affordance targets
+   *  (operator: trading the underlying future from a virtual-root cell).
+   *  Deliberately scoped to MCX/CDS only, excluding every other
+   *  exchange outright — an NSE/NFO index underlying (e.g. NIFTY, whose
+   *  resolved symbol is a spot index ticker, not a cash-tradable
+   *  instrument) or a plain NSE equity underlying is NOT a "virtual
+   *  root" in the first place and is out of scope for this fix; see
+   *  `isVirtualRootShape`'s own doc for why the exchange check must
+   *  come first.
+   *
+   *  False for the cold-cache/unresolvable stub case where
+   *  `resolveUnderlying()` (resolveUnderlying.js) falls back to the
+   *  bare commodity/currency root as `tradingsymbol` (no nearest future
+   *  found yet) — `isVirtualRootShape()` (rootOf.js) is the shared
+   *  "still a bare virtual root, not a real dated contract" test,
+   *  also used by MarketPulse.svelte's own ticket-open guard
+   *  (`_resolveRowTicketSymbol`). A real dated contract (e.g.
+   *  "GOLD26DECFUT") always carries digits, so this never
+   *  false-rejects one. A CDS root with no nearest future resolves to
+   *  `exchange: ''` (resolveUnderlying.js returns `null` for that
+   *  case), which the exchange check above also correctly excludes. */
+  function _anchorIsTradable(/** @type {any} */ anchor) {
+    if (!anchor?.resolvedTs) return false;
+    const exch = String(anchor.exchange || '').toUpperCase();
+    if (exch !== 'MCX' && exch !== 'CDS') return false;
+    return !isVirtualRootShape(anchor.resolvedTs, exch);
+  }
+
+  /** Click/keyboard handler for the Legs-grid underlying-anchor row
+   *  (`legsUnderlyingAnchor` — the virtual-root underlying-spot row,
+   *  e.g. "GOLD" standing in for the real dated contract
+   *  "GOLD26DECFUT"). Opens the OrderTicket on the resolved REAL
+   *  contract so the operator can trade the underlying future
+   *  directly, same affordance a held leg row already gives (operator:
+   *  clicking a virtual-root symbol cell should open the order panel
+   *  the same way a real symbol already does). No-op when there's no
+   *  real tradable contract to open yet — see `_anchorIsTradable`.
+   *
+   *  D2-lesson guard (same class of bug as `closePosition`/
+   *  `executeDraft` above): awaits the instruments cache and confirms a
+   *  real `getInstrument()` hit before opening, passing the resolved
+   *  `lotSize` through — a resolved-but-still-uncached contract (rare,
+   *  a genuine edge beyond the cold-cache stub `_anchorIsTradable`
+   *  already rejects) skips rather than opens with an unknown lot size. */
+  async function openAnchorTicket(/** @type {any} */ anchor) {
+    if (!_anchorIsTradable(anchor)) return;
+    await loadInstruments().catch(() => {});
+    const sym = String(anchor.resolvedTs).toUpperCase();
+    const inst = getInstrument(sym);
+    if (!inst) return;
+    openTicket({
+      symbol:     sym,
+      exchange:   anchor.exchange,
+      defaultTab: 'ticket',
+      lotSize:    Number(inst.ls) || 0,
+      accounts:   ticketAccounts,
+      account:    _ticketAccountDefault(),
+    });
+  }
+
   // Ticket → drafts: signed qty (BUY = +qty, SELL = −qty) so the
   // existing payoff math keeps working. Auto-aligns the page
   // underlying so the new draft surfaces in candidates immediately.
@@ -6468,13 +6529,34 @@
                  'anchor'), so no null-fallback branch is needed. -->
             {@const _anchorStateCellBg = `linear-gradient(${_anchorBadge.bg}, ${_anchorBadge.bg}), linear-gradient(var(--row-bg, transparent), var(--row-bg, transparent)), var(--grid-pin-bg-base, #1d2a44)`}
             {@const _anchorDir = legsUnderlyingAnchor.pct > 0 ? 'up' : legsUnderlyingAnchor.pct < 0 ? 'down' : null}
+            {@const _anchorClickable = _anchorIsTradable(legsUnderlyingAnchor)}
+            <!-- Clickable (2026-12-03, operator: clicking a virtual-root
+                 symbol cell should open the order panel the same way a
+                 real symbol already does, so the underlying future can
+                 be traded directly) — same role/tabindex/onclick/onkeydown
+                 activation pattern CandidateLegRow.svelte's own row uses.
+                 Inert (no handlers, unchanged title) while the resolved
+                 contract is still the unresolved virtual-root stub — see
+                 `_anchorIsTradable`. -->
             <div class="cand-row-underlying-anchor"
                  class:cand-anchor-up={_anchorDir === 'up'}
                  class:cand-anchor-down={_anchorDir === 'down'}
-                 title="{legsUnderlyingAnchor.underlying} — underlying spot, not a held position">
+                 class:cand-anchor-clickable={_anchorClickable}
+                 role="button"
+                 tabindex={_anchorClickable ? 0 : -1}
+                 onclick={_anchorClickable ? () => openAnchorTicket(legsUnderlyingAnchor) : undefined}
+                 onkeydown={_anchorClickable ? (e) => {
+                   if (e.key === 'Enter' || e.key === ' ') {
+                     e.preventDefault();
+                     openAnchorTicket(legsUnderlyingAnchor);
+                   }
+                 } : undefined}
+                 title={_anchorClickable
+                   ? `${legsUnderlyingAnchor.underlying} — underlying spot. Click to trade ${legsUnderlyingAnchor.resolvedTs}.`
+                   : `${legsUnderlyingAnchor.underlying} — underlying spot, not a held position`}>
               <span class="cand-anchor-checkbox-cell grid-pin-sticky grid-pin-bg">
                 <input type="checkbox" checked disabled
-                  title="Always included — underlying reference, not a tradable leg" />
+                  title="Always included — underlying reference, not a strategy leg" />
               </span>
               <!-- St cell removed from layout on the unpaired 'legs' view — this
                    row never renders on 'expiry' (see `legsUnderlyingAnchor`'s own
@@ -9803,6 +9885,13 @@
     min-height: var(--grid-row-height);
     box-sizing: border-box;
     align-items: stretch;
+  }
+  /* Clickable override (2026-12-03) — `cursor: pointer` only once the
+     anchor has resolved a real tradable contract (`_anchorClickable`),
+     matching `.cand-row`'s own pointer cursor; the inert/stub case
+     above keeps `cursor: default`. */
+  .cand-row-underlying-anchor.cand-anchor-clickable {
+    cursor: pointer;
   }
   .cand-row-underlying-anchor > span {
     padding-top: 0.2rem;

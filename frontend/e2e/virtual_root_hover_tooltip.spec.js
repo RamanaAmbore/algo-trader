@@ -38,18 +38,28 @@ test('SSOT: symRenderer imports resolveVirtual from rootOf.js', async () => {
   expect(src).toMatch(/import\s*\{[^}]*resolveVirtual[^}]*\}\s*from\s*['"].*rootOf\.js['"]/);
 });
 
-test('SSOT: symRenderer uses resolveVirtual for title computation', async () => {
+test('SSOT: symRenderer uses resolveVirtual for title computation (via _symCellClasses)', async () => {
   const { readFileSync } = await import('fs');
   const src = readFileSync('src/lib/MarketPulse.svelte', 'utf8');
-  // The symRenderer function body must call resolveVirtual
+  // STALE ASSERTION FIXED (2026-12-03): `resolveVirtual()`/the title
+  // computation were extracted out of `symRenderer` itself into a shared
+  // helper, `_symCellClasses(row, main, applyOptTint)`, which symRenderer
+  // now calls (destructuring `{ optClass, symTitle }`) — the resolve+title
+  // logic still lives on this exact call path, just one function over.
   const fnStart = src.indexOf('function symRenderer(');
   expect(fnStart).toBeGreaterThan(0);
   const fnEnd = src.indexOf('\n  }', fnStart + 1);
   const fn = src.slice(fnStart, fnEnd + 4);
-  expect(fn).toContain('resolveVirtual(');
-  // Title attribute must be conditionally emitted
-  expect(fn).toContain('_symTitle');
-  expect(fn).toContain('title=');
+  expect(fn).toContain('_symCellClasses(');
+  expect(fn).toContain('symTitle');
+
+  const helperStart = src.indexOf('function _symCellClasses(');
+  expect(helperStart).toBeGreaterThan(0);
+  const helperEnd = src.indexOf('\n  }', helperStart + 1);
+  const helperFn = src.slice(helperStart, helperEnd + 4);
+  expect(helperFn).toContain('resolveVirtual(');
+  expect(helperFn).toContain('symTitle');
+  expect(helperFn).toContain('title=');
 });
 
 test('SSOT: LegLabel.svelte has title={sym} on virtual label span', async () => {
@@ -66,11 +76,25 @@ test('SSOT: PerformancePage symRenderers set title when display differs from raw
   expect(src).toContain("setAttribute('title', sym)");
 });
 
-test('SSOT: derivatives page sym-main has title on virtual rows', async () => {
+test('SSOT: derivatives page underlying-anchor row carries a title attribute', async () => {
   const { readFileSync } = await import('fs');
   const src = readFileSync('src/routes/(algo)/admin/derivatives/+page.svelte', 'utf8');
-  // The refactored block must contain title={c.symbol} for virtual branches
-  expect(src).toContain('title={c.symbol}');
+  // STALE ASSERTION FIXED (2026-12-03): `title={c.symbol}` no longer
+  // appears anywhere in this file. CandidateLegRow.svelte's own `.cand-sym`
+  // span stopped applying the virtual-root (rootOfLabel) display branch to
+  // real leg rows on 2026-11-29 — a held future now always shows its own
+  // full real symbol via `formatSymbol()`, never a virtual root, so that
+  // branch (and its title) is gone. The derivatives page's ONE remaining
+  // virtual-root display surface is the Legs-grid underlying-anchor row
+  // (`legsUnderlyingAnchor`, e.g. bare "GOLD" standing in for the real
+  // dated contract "GOLD26DECFUT") — now also clickable (2026-12-03,
+  // `openAnchorTicket`/`_anchorIsTradable`), so its title doubles as both
+  // tooltip and click affordance.
+  const anchorRowStart = src.indexOf('class="cand-row-underlying-anchor"');
+  expect(anchorRowStart).toBeGreaterThan(0);
+  const anchorRowBlock = src.slice(anchorRowStart, anchorRowStart + 1200);
+  expect(anchorRowBlock).toContain('title={_anchorClickable');
+  expect(anchorRowBlock).toContain('underlying spot');
 });
 
 test('Stale: no inline virtual resolution in symRenderer outside resolveVirtual call', async () => {
@@ -104,10 +128,17 @@ async function signIn(page) {
 
 test.describe('Pulse virtual-root symbol cells', () => {
   test.setTimeout(60_000);
+  // `waitUntil: 'networkidle'` reliably hits the 60s timeout on /pulse —
+  // the page opens a persistent SSE connection (/api/quotes/stream) plus
+  // ongoing poll cycles, so the network never genuinely goes idle (2026-12-03
+  // fix, found while verifying an unrelated change to this same file). Each
+  // test already does its own explicit `page.waitForSelector('.ag-row', ...)`
+  // right after goto, which is the real readiness signal — `domcontentloaded`
+  // + that explicit wait is both correct and far more reliable here.
 
   test('MCX front-month virtual symbol cell has title = resolved contract', async ({ page }) => {
     await signIn(page);
-    await page.goto('/pulse', { waitUntil: 'networkidle' });
+    await page.goto('/pulse', { waitUntil: 'domcontentloaded' });
 
     // Wait for the grid to paint at least one row
     await page.waitForSelector('.ag-row', { timeout: 20_000 });
@@ -137,7 +168,7 @@ test.describe('Pulse virtual-root symbol cells', () => {
 
   test('MCX back-month (.NEXT) virtual symbol cell has title = back-month contract', async ({ page }) => {
     await signIn(page);
-    await page.goto('/pulse', { waitUntil: 'networkidle' });
+    await page.goto('/pulse', { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('.ag-row', { timeout: 20_000 });
 
     // Back-month cells display as "GOLDM.NEXT", "CRUDEOIL.NEXT", etc.
@@ -159,7 +190,7 @@ test.describe('Pulse virtual-root symbol cells', () => {
 
   test('UX: non-virtual equity row (RELIANCE or NIFTY) has no title on sym-main', async ({ page }) => {
     await signIn(page);
-    await page.goto('/pulse', { waitUntil: 'networkidle' });
+    await page.goto('/pulse', { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('.ag-row', { timeout: 20_000 });
 
     // Find equity / index cells — these should NOT have a title attribute

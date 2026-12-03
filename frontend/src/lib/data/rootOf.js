@@ -289,6 +289,34 @@ export function resolveVirtual(virtual, exchange) {
     : (slots[0] ?? virtual);
 }
 
+/**
+ * True when `symbol` is still a bare virtual-root string for an MCX/CDS
+ * row — an unresolved front/back-month root (pure letters, optionally
+ * `_NEXT`), never a real dated contract (which always carries digits).
+ * Any other exchange returns false unconditionally — an NSE/NFO/BSE
+ * symbol is never a "virtual root" in the first place, even when it
+ * happens to be pure letters (e.g. the equity symbol "RELIANCE").
+ *
+ * Mirrors `resolveVirtual()`'s own internal "only bare alpha strings are
+ * virtual" test (`/^[A-Z]+$/.test(base)`) as a standalone, exported
+ * predicate, so every caller that needs "is this symbol still the
+ * virtual-root placeholder, not a tradable contract" shares ONE test —
+ * `resolveVirtual()` itself, MarketPulse.svelte's ticket-open guard
+ * (`_resolveRowTicketSymbol`), and the derivatives Legs-anchor-row click
+ * guard (`+page.svelte:_anchorIsTradable`).
+ *
+ * @param {string} symbol
+ * @param {string} exchange
+ * @returns {boolean}
+ */
+export function isVirtualRootShape(symbol, exchange) {
+  const exch = String(exchange || '').toUpperCase();
+  if (exch !== 'MCX' && exch !== 'CDS') return false;
+  const s = String(symbol || '').toUpperCase();
+  const base = s.endsWith('_NEXT') ? s.slice(0, -5) : s;
+  return /^[A-Z]+$/.test(base);
+}
+
 // ---------------------------------------------------------------------------
 // Virtual-root catalogue for search augmentation
 // ---------------------------------------------------------------------------

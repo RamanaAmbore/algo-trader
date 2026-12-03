@@ -29,7 +29,7 @@
   import ModalShell from '$lib/ModalShell.svelte';
   import { mkBaseGridOpts, syncGridRowHeightVar } from '$lib/data/algoGridUtils.js';
   import { instrumentsCacheVersion } from '$lib/data/instruments';
-  import { resolveVirtual, formatPositionSymbol } from '$lib/data/rootOf.js';
+  import { resolveVirtual, formatPositionSymbol, isVirtualRootShape } from '$lib/data/rootOf.js';
   import { displaySymbol } from '$lib/data/displaySymbol.js';
   import {
     isDetached as _pdIsDetached, detachSymbol as _pdDetachSymbol,
@@ -4198,6 +4198,38 @@
     return 'BUY';
   }
 
+  /** Resolve a row's `tradingsymbol` through the virtual-root map
+   *  before it's used for `getInstrument`/`openTicket`. Most virtual-
+   *  root MCX rows already carry the real resolved contract in
+   *  `r.tradingsymbol` (resolved upstream), so this is a no-op for
+   *  them. It matters for a row whose OWN `tradingsymbol` is still the
+   *  bare virtual-root string (e.g. a watchlist item added via the
+   *  symbol picker's virtual-root suggestion, or a stub anchor row) —
+   *  unresolved, `getInstrument` misses (lot/qty come back 0) and
+   *  Submit would send the literal root string ("GOLD") to the broker.
+   *
+   *  Awaits `_instrumentsReady` FIRST — `resolveVirtual()` reads the
+   *  rootOf.js front/back-month map, which is only seeded once the
+   *  instruments cache is warm. Resolving before that await would read
+   *  a cold map on a click that lands right after page load and wrongly
+   *  report `ok: false` for a root that's actually resolvable once the
+   *  cache catches up a moment later.
+   *
+   *  `ok: false` only on a genuine cold-cache/unresolvable miss — same
+   *  "bare alpha root on an MCX/CDS row, unresolved by `resolveVirtual`"
+   *  shape `isVirtualRootShape()` (rootOf.js) tests, also used by the
+   *  derivatives Legs-anchor-row click guard
+   *  (`+page.svelte:_anchorIsTradable`) — callers must skip opening the
+   *  ticket rather than open it with a broken symbol. */
+  async function _resolveRowTicketSymbol(/** @type {any} */ r) {
+    await _instrumentsReady;
+    const rawSym = String(r?.tradingsymbol || '').toUpperCase();
+    const exch = String(r?.exchange || '').toUpperCase();
+    const resolved = String(resolveVirtual(rawSym, exch) || '').toUpperCase();
+    const isUnresolvedVirtualRoot = isVirtualRootShape(rawSym, exch) && resolved === rawSym;
+    return { symbol: resolved, ok: !isUnresolvedVirtualRoot };
+  }
+
   // Lazy-resolve realAccounts if onMount hasn't finished yet.
   async function _ensureRealAccountsLoaded() {
     if (realAccounts.length) return;
@@ -4213,14 +4245,20 @@
   // Use the row's own account field directly — each position/holding
   // row carries one unmasked account id for admin sessions.
   async function _openTicketFromRow(/** @type {any} */ r) {
-    // D2 fix (2026-09): wait for the instruments cache before reading
-    // lot size. A click that lands before the cache has loaded (first
-    // click after page load / a fresh trading day) used to fall back to
-    // a bogus lot=1 here — OrderTicket then sent the raw contract count
-    // as if it were lots, a ~75x oversize CLOSE order. No-op once the
-    // cache is warm (the common case).
-    await _instrumentsReady;
-    const inst = getInstrument?.(r.tradingsymbol);
+    // Resolve a bare virtual-root tradingsymbol (see
+    // `_resolveRowTicketSymbol`'s own doc, including its own
+    // `_instrumentsReady` await) BEFORE it's used for lot-size lookup or
+    // the ticket itself — a genuinely unresolvable root (cold cache)
+    // skips opening the ticket rather than submitting a broken symbol.
+    // D2 fix (2026-09): the instruments-cache wait matters here too — a
+    // click that lands before the cache has loaded (first click after
+    // page load / a fresh trading day) used to fall back to a bogus
+    // lot=1, and OrderTicket then sent the raw contract count as if it
+    // were lots, a ~75x oversize CLOSE order. `_resolveRowTicketSymbol`
+    // already awaited the SAME cache, so by here it's warm.
+    const { symbol: _tsym, ok: _tsymOk } = await _resolveRowTicketSymbol(r);
+    if (!_tsymOk) return;
+    const inst = getInstrument?.(_tsym);
     const lot = Number(inst?.ls) || 0;
     const side = _computeTicketSide(r);
     const isRealAcct = (/** @type {any} */ a) => !!(a && !String(a).includes('#'));
@@ -4232,7 +4270,7 @@
     // position) get currentQty=0.
     const posQty = r.src?.p ? (Number(r.qty_pos) || 0) : 0;
     openTicket({
-      symbol:     r.tradingsymbol,
+      symbol:     _tsym,
       exchange:   r.exchange,
       side,
       qty:        Math.abs(posQty) || lot,
@@ -4263,15 +4301,19 @@
   // fresh BUY/open ticket) — Close simply never renders there since
   // currentQty is 0.
   async function _openTicketGeneric(/** @type {any} */ r) {
-    await _instrumentsReady;
-    const inst = getInstrument?.(r.tradingsymbol);
+    // Same bare virtual-root resolve/guard as `_openTicketFromRow` — see
+    // `_resolveRowTicketSymbol`'s own doc (it awaits the instruments
+    // cache itself).
+    const { symbol: _tsym, ok: _tsymOk } = await _resolveRowTicketSymbol(r);
+    if (!_tsymOk) return;
+    const inst = getInstrument?.(_tsym);
     const lot = Number(inst?.ls) || 0;
     const isRealAcct = (/** @type {any} */ a) => !!(a && !String(a).includes('#'));
     const preAccount = isRealAcct(r.account) ? String(r.account) : '';
     await _ensureRealAccountsLoaded();
     const posQty = r.src?.p ? (Number(r.qty_pos) || 0) : 0;
     openTicket({
-      symbol:     r.tradingsymbol,
+      symbol:     _tsym,
       exchange:   r.exchange,
       side:       'BUY',
       qty:        lot || 1,

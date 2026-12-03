@@ -3,6 +3,7 @@ import {
   rootOf,
   rootOfLabel,
   resolveVirtual,
+  isVirtualRootShape,
   seedRootMap,
   seedRootMapFromInstruments,
   formatPositionSymbol,
@@ -101,6 +102,77 @@ describe('resolveVirtual', () => {
 
   it('empty string → empty string', () => {
     expect(resolveVirtual('', 'MCX')).toBe('');
+  });
+});
+
+// ── isVirtualRootShape ────────────────────────────────────────────────────────
+//
+// 2026-12-03 — shared predicate ("is this still a bare, unresolved virtual
+// root, not a real dated contract") factored out of resolveVirtual()'s own
+// internal `/^[A-Z]+$/` test so two independent click-to-trade fixes share
+// ONE source of truth:
+//   - the derivatives Legs-grid underlying-anchor row click guard
+//     (+page.svelte:_anchorIsTradable)
+//   - MarketPulse's bare-root ticket-open guard
+//     (MarketPulse.svelte:_resolveRowTicketSymbol)
+// This covers the exact scenarios those two guards depend on, including the
+// composition with resolveVirtual() itself (a symbol unchanged by
+// resolveVirtual() AND shaped like a virtual root is the "genuinely
+// unresolvable — skip" case both fixes key off).
+
+describe('isVirtualRootShape', () => {
+  it('bare MCX root (no listed contract, map empty) → true', () => {
+    expect(isVirtualRootShape('UNKNOWN', 'MCX')).toBe(true);
+  });
+
+  it('bare CDS root → true', () => {
+    expect(isVirtualRootShape('USDINR', 'CDS')).toBe(true);
+  });
+
+  it('bare root with _NEXT suffix → true (back-month slot, still unresolved)', () => {
+    expect(isVirtualRootShape('CRUDEOIL_NEXT', 'MCX')).toBe(true);
+  });
+
+  it('a real dated MCX contract (has digits) → false', () => {
+    expect(isVirtualRootShape('GOLD26DECFUT', 'MCX')).toBe(false);
+  });
+
+  it('a real dated CDS contract (has digits) → false', () => {
+    expect(isVirtualRootShape('USDINR26DECFUT', 'CDS')).toBe(false);
+  });
+
+  it('an NSE equity symbol, even though it is pure letters → false (not MCX/CDS at all)', () => {
+    expect(isVirtualRootShape('RELIANCE', 'NSE')).toBe(false);
+  });
+
+  it('an NSE/NFO index root → false (exchange gate excludes it outright)', () => {
+    expect(isVirtualRootShape('NIFTY', 'NFO')).toBe(false);
+  });
+
+  it('empty symbol → false', () => {
+    expect(isVirtualRootShape('', 'MCX')).toBe(false);
+  });
+
+  it('empty exchange → false', () => {
+    expect(isVirtualRootShape('GOLD', '')).toBe(false);
+  });
+
+  it('lowercase input is normalised the same as resolveVirtual() — bare root still detected', () => {
+    expect(isVirtualRootShape('gold', 'mcx')).toBe(true);
+  });
+
+  it('composition with resolveVirtual(): an unresolved root that resolveVirtual() leaves unchanged is exactly the "skip — don\'t open a ticket" case both fixes guard against', () => {
+    const sym = 'UNKNOWN';
+    const exch = 'MCX';
+    const resolved = resolveVirtual(sym, exch);
+    expect(resolved).toBe(sym); // resolveVirtual passthrough — map has no entry
+    expect(isVirtualRootShape(sym, exch)).toBe(true); // predicate correctly flags it unresolved
+  });
+
+  it('composition with resolveVirtual(): a seeded root that DOES resolve is never flagged as still-virtual once resolved', () => {
+    const resolved = resolveVirtual('CRUDEOIL', 'MCX');
+    expect(resolved).toBe(FRONT);
+    expect(isVirtualRootShape(resolved, 'MCX')).toBe(false);
   });
 });
 
