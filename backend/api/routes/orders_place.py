@@ -1415,14 +1415,29 @@ def _opl_record_manual_failure(account: str, sym: str, data, side: str,
                                 qty: int, kite_msg: str) -> None:
     """Best-effort agent_events write for a live ticket failure.
 
-    Extracted from _ticket_handle_live_place_error to reduce CC there."""
+    Extracted from _ticket_handle_live_place_error to reduce CC there.
+
+    2026-12 audit fix (sibling of 4f3160f0a, persisted-data leak, not
+    HTTP) — `kite_msg` can carry a raw broker account code embedded by
+    `RemoteBroker._call()` (see `_ticket_handle_live_place_error`'s own
+    comment). Unlike that function's other raw-`kite_msg` consumers
+    (logger, failure alert, breaker alert), this one is written
+    verbatim into `AgentEvent.detail` and served unmasked by
+    `/agents/{slug}/events` and `/agents/recent-events` — there is no
+    downstream masking for this path, so it must be masked here, at the
+    point of persistence. `account` itself (the event's own `account`
+    field) is deliberately left unmasked — out of scope for this fix;
+    all three `record_manual_event` call sites in this module share
+    that same pre-existing convention."""
     try:
         from backend.api.algo.agent_engine import record_manual_event
+        from backend.shared.helpers.utils import mask_account_in_text
+        masked_kite_msg = mask_account_in_text(kite_msg) or kite_msg
         asyncio.create_task(record_manual_event(
             outcome="action_failure", source=data.source or "ticket",
             account=account, symbol=sym,
             exchange=(data.exchange or "NFO"), side=side,
-            qty=qty, mode="live", error=kite_msg,
+            qty=qty, mode="live", error=masked_kite_msg,
         ))
     except Exception:
         pass
@@ -1538,7 +1553,7 @@ def _opp_live_check_mode_gates(account: str, sym: str, side: str, qty: int) -> s
         _REJECTION_THRESHOLD, _rejection_key, _rejection_count,
         _maybe_send_breaker_alert,
     )
-    from backend.shared.helpers.utils import is_prod_branch
+    from backend.shared.helpers.utils import is_prod_branch, mask_account
     from backend.shared.helpers.settings import get_bool
 
     if not is_prod_branch():
@@ -1557,10 +1572,16 @@ def _opp_live_check_mode_gates(account: str, sym: str, side: str, qty: int) -> s
             f"[BREAKER] BLOCKED ticket — {_bk_key} has "
             f"{_bk_count} rejections in last hour"
         )
+        # 2026-12 audit fix (sibling of 4f3160f0a) — `account` here is the
+        # raw code `_ticket_validate_account` returns from
+        # `data.account.strip()`; nothing masks it before this HTTP 423
+        # response. Mask it the same way the live-place error handler
+        # masks its own account-bearing text.
         raise HTTPException(
             status_code=423,
             detail=(f"Circuit breaker: {_REJECTION_THRESHOLD}+ rejections "
-                    f"in the last hour for {sym} {side} {qty} on {account}. "
+                    f"in the last hour for {sym} {side} {qty} "
+                    f"on {mask_account(account)}. "
                     "Further attempts blocked until the breaker resets. "
                     "Check margin / segment scope, then wait or reset."),
         )
@@ -1654,11 +1675,15 @@ async def _opp_live_handle_success(
         pass
 
     _clear_rejections(bk_key)
+    # 2026-12 audit fix (sibling of 4f3160f0a) — this detail used to
+    # build from the raw `account` parameter, even though `masked`
+    # (above) was already computed for the logger line one statement
+    # earlier. Reuse it instead of a second, raw copy.
     return TicketOrderResponse(
         order_id=str(order_id),
         mode="live",
         status="OPEN",
-        detail=(f"Live broker order #{order_id} placed at {account}"
+        detail=(f"Live broker order #{order_id} placed at {masked}"
                 + (f" — chasing [{(data.chase_aggressiveness or 'low').lower()}]"
                    if chase_eligible else "")
                 + "."),

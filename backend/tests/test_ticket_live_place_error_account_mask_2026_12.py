@@ -44,6 +44,7 @@ and re-masking an already-masked string is a documented no-op risk
 """
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -200,3 +201,107 @@ class TestLiveTicketErrorAccountMasking:
 
         detail = str(exc_info.value.detail)
         assert "LIMIT order requires price > 0" in detail
+
+
+class TestCircuitBreakerDetailAccountMasking:
+    """Sibling leak #1 (flagged, not fixed, by the agent that shipped
+    `4f3160f0a`): `_opp_live_check_mode_gates`'s HTTP 423 circuit-breaker
+    detail built `f"... for {sym} {side} {qty} on {account}."` directly
+    from the raw `account` parameter — the same raw value
+    `_ticket_validate_account` returns from `data.account.strip()`, with
+    no masking anywhere between there and this function. Fix: mask it
+    the same way `_ticket_handle_live_place_error` masks its own
+    account-bearing text."""
+
+    def test_423_detail_never_leaks_raw_account(self):
+        from backend.api.routes import orders_place as m
+
+        with patch("backend.shared.helpers.utils.is_prod_branch",
+                    return_value=True), \
+             patch("backend.shared.helpers.settings.get_bool",
+                   return_value=False), \
+             patch("backend.api.routes.orders_helpers._rejection_count",
+                   return_value=99), \
+             patch("backend.api.routes.orders_helpers._maybe_send_breaker_alert"):
+            with pytest.raises(HTTPException) as exc_info:
+                m._opp_live_check_mode_gates(
+                    _RAW_ACCOUNT, "NIFTY26OCTFUT", "BUY", 50,
+                )
+
+        assert exc_info.value.status_code == 423
+        detail = str(exc_info.value.detail)
+        assert _RAW_ACCOUNT not in detail, (
+            f"raw broker account code leaked into the circuit-breaker "
+            f"HTTP 423 response: {detail!r}"
+        )
+        assert mask_account(_RAW_ACCOUNT) in detail
+
+
+class TestLiveSuccessDetailAccountMasking:
+    """Sibling leak #2: `_opp_live_handle_success`'s SUCCESS-path detail
+    built `f"Live broker order #{order_id} placed at {account}"` from
+    the raw `account` parameter — even though the function already
+    computes `masked = mask_account(account)` one line above for its
+    own logger call. Fix: reuse that same `masked` value in the
+    response detail."""
+
+    @pytest.mark.asyncio
+    async def test_success_detail_never_leaks_raw_account(self):
+        from backend.api.routes import orders_place as m
+
+        with patch("backend.api.cache.invalidate"), \
+             patch("backend.api.routes.orders_helpers._clear_rejections"), \
+             patch("backend.brokers.registry._broker_id_for",
+                   return_value="zerodha_kite"), \
+             patch("backend.api.algo.agent_engine.record_manual_event",
+                   new=AsyncMock()):
+            resp = await m._opp_live_handle_success(
+                _ticket_data_stub(), _RAW_ACCOUNT, "NIFTY26OCTFUT",
+                "BUY", 50, "250915000111222", False,
+                f"{_RAW_ACCOUNT}:NFO:NIFTY26OCTFUT",
+                algo_order_id=None,
+            )
+
+        detail = str(resp.detail)
+        assert _RAW_ACCOUNT not in detail, (
+            f"raw broker account code leaked into the live-success "
+            f"HTTP response detail: {detail!r}"
+        )
+        assert mask_account(_RAW_ACCOUNT) in detail
+
+
+class TestManualFailureEventAccountMasking:
+    """Sibling leak #3 (lower priority, persisted data not HTTP):
+    `_opl_record_manual_failure` passes the raw `kite_msg` straight into
+    `record_manual_event(error=kite_msg, ...)`, which JSON-serialises it
+    into `AgentEvent.detail` — served verbatim, unmasked, by
+    `/agents/{slug}/events` and `/agents/recent-events`. Fix: mask
+    `kite_msg` locally before the `error=` kwarg, the same
+    `mask_account_in_text` pattern used for free-form text elsewhere in
+    this file. `detail['account']` itself is intentionally left raw —
+    out of scope, see the task report."""
+
+    @pytest.mark.asyncio
+    async def test_manual_failure_event_error_field_never_leaks_raw_account(self):
+        from backend.api.routes import orders_place as m
+
+        raw_msg = f"{_RAW_ACCOUNT}.place_order failed: RMS blocked"
+        with patch("backend.api.algo.agent_engine.record_manual_event",
+                   new=AsyncMock()) as mock_rme:
+            m._opl_record_manual_failure(
+                _RAW_ACCOUNT, "NIFTY26OCTFUT", _ticket_data_stub(),
+                "BUY", 50, raw_msg,
+            )
+            # `create_task` needs a running loop and a tick to actually
+            # invoke the coroutine function — give it one.
+            await asyncio.sleep(0)
+
+        mock_rme.assert_called_once()
+        _, kwargs = mock_rme.call_args
+        error_field = kwargs.get("error")
+        assert error_field is not None
+        assert _RAW_ACCOUNT not in error_field, (
+            f"raw broker account code leaked into the persisted "
+            f"agent_events error field: {error_field!r}"
+        )
+        assert mask_account(_RAW_ACCOUNT) in error_field
