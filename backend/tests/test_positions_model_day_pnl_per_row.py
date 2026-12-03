@@ -443,6 +443,53 @@ class TestDailyBookTierExactSessionMatchFix2026_12_03:
         assert rows[0].model_price is None
         assert rows[0].model_day_pnl is None
 
+    def test_sql_window_bounds_prior_trading_day_session_not_cutoff_session(self):
+        """THE exact shadowing bug caught by review before this fix
+        shipped: the SQL `WHERE` must bound `captured_at` to
+        `prior_trading_day`'s own `[08:00, next 08:00)` session window —
+        NOT merely `< cutoff` (ref's own, much wider, session boundary).
+
+        Without the `lo`/`hi` window, `DISTINCT ON (exchange, symbol)
+        ORDER BY captured_at DESC` picks the single LATEST row with
+        `captured_at < cutoff` for a pair. A row captured in a LATER
+        session that is still pre-cutoff — e.g. a Saturday re-enable
+        refresh, or an MCX row captured on an NSE holiday — would then
+        shadow the genuinely correct `prior_trading_day` row sitting
+        further back in the table: the Python `session_date_of` check
+        only ever sees the ONE row SQL handed it, so it would correctly
+        reject that shadowing row and never recover the valid one behind
+        it, regressing a case the pre-fix code resolved correctly.
+
+        Monday `ref` discriminates it: `cutoff` is Monday 08:00 IST,
+        the real `prior_trading_day` is the preceding Friday (the
+        floor-walk steps back over the weekend)."""
+        pairs = {("NSE", "NIFTY 50")}
+        cutoff = datetime(2026, 11, 30, 8, 0, tzinfo=IST)   # Monday 08:00 IST
+        prior_trading_day = date(2026, 11, 27)              # Friday
+        session = _mock_session([])  # rows irrelevant — asserting bound values only
+
+        with patch("backend.api.database.async_session", return_value=session):
+            asyncio.run(
+                pos._model_fetch_unheld_anchor_baseline(pairs, cutoff, prior_trading_day)
+            )
+
+        clause = session.execute.call_args_list[0].args[0]
+        bound = clause.compile().params
+        assert bound["lo"] == datetime(2026, 11, 27, 8, 0, tzinfo=IST), (
+            f"lo must be Friday 08:00 IST (prior_trading_day's own "
+            f"session start), got {bound['lo']}"
+        )
+        assert bound["hi"] == datetime(2026, 11, 28, 8, 0, tzinfo=IST), (
+            f"hi must be Saturday 08:00 IST (prior_trading_day's own "
+            f"session END, one calendar day later) — NOT Monday 08:00 "
+            f"(cutoff/ref's own session boundary), got {bound['hi']}. A "
+            f"wider window here is exactly the shadowing bug this fix "
+            f"closes: a Saturday-captured row would otherwise be the "
+            f"'most recent pre-cutoff' row and shadow the correct Friday "
+            f"row via DISTINCT ON."
+        )
+        assert bound["cutoff"] == cutoff
+
 
 # ---------------------------------------------------------------------------
 # Fix 2026-12-03 — confirmed live prod defect: tier (c) used to accept

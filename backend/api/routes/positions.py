@@ -3207,12 +3207,28 @@ async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, prior_trading_
     if not pairs:
         return {}
     from sqlalchemy import text as _sql_text
+    from datetime import datetime as _dt, time as _time, timedelta as _timedelta
     from backend.api.database import async_session
     from backend.api.algo.expiry_freeze import session_date_of
+    from backend.shared.helpers.date_time_utils import INDIAN_TIMEZONE as _ist_tz
 
     out: dict = {}
     exchs = [p[0] for p in pairs]
     syms = [p[1] for p in pairs]
+    # The exact [lo, hi) window of prior_trading_day's own trading
+    # session — `session_date_of(x) == prior_trading_day` holds exactly
+    # when `lo <= x < hi` (same 08:00 IST session-boundary construction
+    # `_model_session_boundary_cutoff` already uses). Pushed into the
+    # SQL `WHERE`, not just the Python post-filter below: without this,
+    # `DISTINCT ON ... ORDER BY captured_at DESC` picks the single
+    # LATEST pre-cutoff row for a pair, and a row captured in a LATER
+    # (but still pre-cutoff) session — e.g. a weekend re-enable refresh,
+    # or an MCX row captured on an NSE holiday — would shadow a genuinely
+    # valid row from `prior_trading_day`'s own session further back in
+    # time, incorrectly yielding `None` for an anchor the old code
+    # (and `ltp_base`'s own baseline) correctly resolved.
+    lo = _dt.combine(prior_trading_day, _time(8, 0), tzinfo=_ist_tz)
+    hi = lo + _timedelta(days=1)
     try:
         async with async_session() as session:
             result = await session.execute(_sql_text("""
@@ -3220,17 +3236,18 @@ async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, prior_trading_
                 FROM daily_book
                 WHERE kind IN ('positions', 'holdings')
                   AND ltp IS NOT NULL AND ltp > 0
+                  AND captured_at >= :lo AND captured_at < :hi
                   AND captured_at < :cutoff
                   AND (UPPER(exchange), symbol) IN (
                       SELECT e, s FROM UNNEST(CAST(:exchs AS text[]), CAST(:syms AS text[])) AS t(e, s)
                   )
                 ORDER BY exchange, symbol, captured_at DESC
-            """).bindparams(cutoff=cutoff), {"exchs": exchs, "syms": syms})
+            """).bindparams(cutoff=cutoff, lo=lo, hi=hi), {"exchs": exchs, "syms": syms})
             for exch, sym, ltp, captured_at_val in result.all():
-                # Reject the single most-recent pre-cutoff row unless its
-                # OWN session is EXACTLY prior_trading_day — see this
-                # function's own docstring for the staleness bug this
-                # closes (twin of the tier (c) fix below).
+                # Belt-and-suspenders, mirroring tier (c): re-check in
+                # Python even though the SQL window above already
+                # enforces it against a real DB — see this function's
+                # own docstring for the staleness bug this closes.
                 if session_date_of(captured_at_val) != prior_trading_day:
                     continue
                 if ltp is not None and float(ltp) > 0:
