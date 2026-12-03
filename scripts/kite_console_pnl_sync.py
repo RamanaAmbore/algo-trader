@@ -1961,6 +1961,176 @@ async def resolve_sync_plan(
 
 
 # ---------------------------------------------------------------------------
+# Always-on "month to date" (MTD) plan (2026-12-03) — operator instruction:
+# refresh the CURRENT (in-progress) month's realized P&L every 05:30 IST
+# wake-up, for every account AND every segment (equity, derivatives,
+# commodities), regardless of whether an NFO/MCX expiry trigger fires that
+# day. This is additive to, and never replaces, `resolve_sync_plan()`'s
+# existing expiry-gated plan above — `main()` unions the two (see
+# `_union_plans()`) before calling `sync_account()`, so a segment due for
+# BOTH reasons on the same morning still gets exactly ONE merged range and
+# ONE Console login, never two.
+#
+# `equity` is the headline change here: it has never had any ongoing
+# trigger before this (see `_SEGMENT_FOR_EXCHANGE` above — equity has no
+# expiry concept at all), only the one-time `--mode backfill`. This plan
+# is the first thing that keeps equity's `broker_pnl_history` rows fresh
+# day to day.
+# ---------------------------------------------------------------------------
+
+_MTD_SEGMENTS: "tuple[str, ...]" = ("equity", "derivatives", "commodities")
+
+# Deliberately a SEPARATE key from `_SYNC_MARKER_KEY` above — the two
+# triggers must never clobber each other's "last run" state. Advancing
+# `_SYNC_MARKER_KEY` on a day the expiry trigger itself was never due
+# would corrupt `should_sync_today()`'s own catch-up logic for a FUTURE
+# missed expiry cycle; this key tracks the MTD trigger's own progress only.
+_MTD_MARKER_KEY = "task_markers.kite_console_pnl_sync_last_mtd_end_date"
+
+
+async def resolve_mtd_end_date(now_ist: datetime) -> date:
+    """The last COMPLETED trading session as of `now_ist` — the END of
+    the MTD pull window, never `today` itself. The 05:30 wake-up runs
+    before that day's own session, so "month to date" naturally means
+    "as of yesterday's close" (or further back, across a weekend/holiday).
+
+    Reuses `backend.api.routes.brokers._last_completed_trading_session_
+    date()` — the SAME floor-walk (NSE holiday calendar + weekend check,
+    bounded 10 iterations, no live broker probe) the closed-hours
+    books-refresh path already uses — never a second, independently-
+    invented derivation. That helper only consults NSE's own calendar,
+    so a pure-MCX holiday NSE does not observe can, at worst, produce
+    one extra, harmless same-month re-pull for the commodities segment
+    (see `build_mtd_plan()`'s own docstring for why an overlapping
+    re-pull is always safe, never a double-count)."""
+    from backend.api.routes.brokers import _last_completed_trading_session_date
+    return await _last_completed_trading_session_date(now_ist)
+
+
+def build_mtd_plan(end: date, last_mtd_synced: "date | None") -> "dict[str, tuple[date, date]]":
+    """The always-on MTD plan — see the module section above for the
+    operator instruction this implements. Pure, no I/O.
+
+    `start = end.replace(day=1)` anchors the range to the CALENDAR MONTH
+    OF `end`, never of "today" — this matters at a month rollover: on
+    the morning of the 1st, `end` (the last completed session) is still
+    the PRIOR month's final trading day, and flooring to `end`'s own
+    month correctly covers that whole prior month through its close.
+    Anchoring to today's month instead would hand `chunk_by_calendar_
+    month()` an inverted (start > end) range on that one morning every
+    month, silently dropping the prior month's final trading day from
+    ever being pulled by this trigger — `chunk_by_calendar_month()`
+    returns `[]` for an inverted range rather than raising, so that bug
+    would be completely silent.
+
+    Returns `{}` once `end` has already been covered by a prior MTD run
+    (`last_mtd_synced is not None and end <= last_mtd_synced`) — the
+    common case on a weekend/holiday morning, where `resolve_mtd_end_
+    date()` resolves to the SAME trading day two (or more) mornings in a
+    row. This is a resource optimisation only (skip a pointless Kite
+    Console browser login), never a correctness requirement — a genuine
+    re-pull of the same (account, segment, pull_range_start) is always
+    safe regardless, per `_pnl_ranked_latest_subquery()`'s own "latest
+    `pull_range_end` wins" dedup rule in `pnl_history.py`, and
+    `_find_pnl_duplicate_groups()`/`_assert_pnl_not_cross_run_duplicate()`
+    both explicitly exclude same-`pull_range_start` batches from the
+    duplicate-content check (see their own docstrings — "same month,
+    different end -- not a cross-month dup")."""
+    if last_mtd_synced is not None and end <= last_mtd_synced:
+        return {}
+    start = end.replace(day=1)
+    return {segment: (start, end) for segment in _MTD_SEGMENTS}
+
+
+def _union_plans(*plans: "dict[str, tuple[date, date]]") -> "dict[str, tuple[date, date]]":
+    """Merges any number of per-segment plan dicts into one, taking
+    (min start, max end) per segment — the IDENTICAL union rule
+    `resolve_sync_plan()` already applies when two exchanges share one
+    segment (e.g. NFO+BFO both 'derivatives'). Used by `main()` to
+    combine the expiry-gated plan with the always-on MTD plan into the
+    single plan `sync_account()` receives, so a segment due for both
+    reasons on the same morning gets exactly one merged range — never
+    two separate `sync_account()` calls / Console logins for the same
+    account on the same morning. Pure, no I/O."""
+    merged: "dict[str, tuple[date, date]]" = {}
+    for plan in plans:
+        for segment, (start, end) in plan.items():
+            if segment in merged:
+                p_start, p_end = merged[segment]
+                merged[segment] = (min(p_start, start), max(p_end, end))
+            else:
+                merged[segment] = (start, end)
+    return merged
+
+
+async def load_last_mtd_synced_through() -> "date | None":
+    """Mirrors `load_last_synced_through()` exactly, including the same
+    fresh-subprocess `reload_cache()` requirement (see that function's
+    own docstring for why) — for the SEPARATE `_MTD_MARKER_KEY`."""
+    from backend.shared.helpers.settings import get_string, reload_cache
+    await reload_cache()
+    raw = get_string(_MTD_MARKER_KEY, "")
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+async def mark_mtd_synced_through(d: date) -> None:
+    from backend.shared.helpers.settings import set_string
+    await set_string(_MTD_MARKER_KEY, d.isoformat(), category="task_markers")
+
+
+async def resolve_combined_sync_plan(today: date) -> dict:
+    """`--mode sync`'s own plan-building step, extracted out of `main()`
+    to keep that function's own branching under the project's CC gate
+    (the same reason `_resolve_plan_and_ledger_range()` was already
+    extracted). Builds and unions TWO independent plans:
+
+      - `expiry_plan` — the pre-existing, UNCHANGED expiry-gated plan
+        (`resolve_sync_plan()`), computed only when `should_sync_today()`
+        says an NFO/MCX expiry cycle is actually due. Never includes
+        `equity` (see `_SEGMENT_FOR_EXCHANGE`'s own docstring).
+      - `mtd_plan` — the new, always-on "month to date" plan
+        (`build_mtd_plan()`), covering every segment including `equity`,
+        gated only by its OWN separate marker — never by the expiry
+        trigger.
+
+    Returns both components (plus `mtd_end`) alongside the merged
+    `plan`, because `main()` needs to know WHICH trigger(s) actually
+    fired today to decide which marker(s) to advance after a successful
+    run — advancing `_SYNC_MARKER_KEY` on a day the expiry trigger
+    itself was never due would corrupt `should_sync_today()`'s own
+    catch-up logic for a future missed expiry cycle."""
+    from backend.shared.helpers.date_time_utils import timestamp_indian
+    from backend.api.database import async_session
+
+    async with async_session() as s:
+        expiry_pairs = await collect_recent_fo_expiry_dates(
+            s, lookback_days=_SYNC_RANGE_LOOKBACK_DAYS,
+        )
+    trigger_dates = await compute_trigger_dates(expiry_pairs)
+    last_synced = await load_last_synced_through()
+    expiry_due = should_sync_today(today, trigger_dates, last_synced)
+    expiry_plan: "dict[str, tuple[date, date]]" = {}
+    if expiry_due:
+        expiry_plan = await resolve_sync_plan(expiry_pairs, today, last_synced)
+
+    mtd_end = await resolve_mtd_end_date(timestamp_indian())
+    last_mtd_synced = await load_last_mtd_synced_through()
+    mtd_plan = build_mtd_plan(mtd_end, last_mtd_synced)
+
+    return {
+        "plan": _union_plans(expiry_plan, mtd_plan),
+        "expiry_plan": expiry_plan,
+        "mtd_plan": mtd_plan,
+        "mtd_end": mtd_end,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Per-account orchestration
 # ---------------------------------------------------------------------------
 
@@ -3521,7 +3691,6 @@ def _resolve_plan_and_ledger_range(
 async def main(argv: "list[str] | None" = None) -> int:
     from backend.shared.helpers.date_time_utils import timestamp_indian
     from backend.shared.helpers.utils import register_accounts
-    from backend.api.database import async_session
 
     args = _build_arg_parser().parse_args(argv)
     rows = await load_active_kite_accounts(args.account)
@@ -3529,36 +3698,30 @@ async def main(argv: "list[str] | None" = None) -> int:
 
     today = timestamp_indian().date()
 
+    # `combined` carries the expiry-plan / MTD-plan split so the
+    # marker-writing block below (near the end of this function) knows
+    # WHICH trigger(s) actually fired today — only set in the `sync`
+    # branch; `backfill` has no expiry/MTD split of its own.
+    combined: "dict | None" = None
+
     if args.mode == "backfill":
         plan = backfill_plan(today)
     else:
-        # Widened lookback (vs. the default _EXPIRY_LOOKBACK_DAYS) so
-        # `resolve_sync_plan()` can see BOTH the current (just-triggered)
-        # and the previous expiry cycle for an exchange from the SAME
-        # `expiry_pairs` set used for the overall trigger gate below —
-        # never a second, independent expiry derivation.
-        async with async_session() as s:
-            expiry_pairs = await collect_recent_fo_expiry_dates(
-                s, lookback_days=_SYNC_RANGE_LOOKBACK_DAYS,
-            )
-        trigger_dates = await compute_trigger_dates(expiry_pairs)
-        last_synced = await load_last_synced_through()
-        if not should_sync_today(today, trigger_dates, last_synced):
-            logger.info(
-                "[KITE-CONSOLE-SYNC] no post-expiry trigger today (%s); nothing to do",
-                today,
-            )
-            return 0
-        # 2026-11-26 operator instruction: the ongoing-sync range is
-        # (previous expiry date -> current/most recent expiry date) per
-        # exchange, never a generic trailing lookback window — see
-        # `resolve_sync_plan()`'s own docstring.
-        plan = await resolve_sync_plan(expiry_pairs, today, last_synced)
+        # 2026-12-03 operator instruction: the CURRENT (in-progress)
+        # month's realized P&L is now refreshed every 05:30 IST wake-up,
+        # for every segment including equity, regardless of whether an
+        # NFO/MCX expiry trigger fires today — see `resolve_combined_
+        # sync_plan()`'s own docstring. This REPLACES the old bare
+        # `should_sync_today()` early-return: "nothing to do" now means
+        # "no expiry trigger AND the MTD plan is already current",
+        # never just "no expiry trigger" on its own.
+        combined = await resolve_combined_sync_plan(today)
+        plan = combined["plan"]
         if not plan:
             logger.info(
-                "[KITE-CONSOLE-SYNC] trigger fired today (%s) but no "
-                "exchange-specific range could be resolved; nothing to do",
-                today,
+                "[KITE-CONSOLE-SYNC] no post-expiry trigger today (%s) and "
+                "MTD already current through %s; nothing to do",
+                today, combined["mtd_end"],
             )
             return 0
 
@@ -3593,7 +3756,18 @@ async def main(argv: "list[str] | None" = None) -> int:
             exit_code = 1
 
     if args.mode == "sync" and exit_code == 0:
-        await mark_synced_through(today)
+        # 2026-12-03 — `combined` is always set in this branch (`sync`
+        # always goes through `resolve_combined_sync_plan()` above).
+        # Each marker advances ONLY when its OWN trigger actually
+        # contributed to this run's plan — advancing `_SYNC_MARKER_KEY`
+        # on an MTD-only morning (no expiry due) would corrupt
+        # `should_sync_today()`'s own catch-up logic for a future missed
+        # expiry cycle; the symmetric mistake for the MTD marker would
+        # make a genuine MTD-due day look already-covered.
+        if combined["expiry_plan"]:
+            await mark_synced_through(today)
+        if combined["mtd_plan"]:
+            await mark_mtd_synced_through(combined["mtd_end"])
 
         # 2026-12-01 fix — an ongoing daily `--mode sync` run used to never
         # reconcile against `daily_book` at all (only the lighter
@@ -3601,7 +3775,12 @@ async def main(argv: "list[str] | None" = None) -> int:
         # unconditionally for both modes). A `sync` run's own CSV-sourced
         # ground truth is just as real as a `backfill` run's, so it gets
         # the SAME reconciliation check — see `_run_reconciliation_and_alert()`.
-        await _run_reconciliation_and_alert()
+        # 2026-12-03 — gated on SOMETHING having actually been due (either
+        # trigger), not just `exit_code == 0`: an empty-plan run can no
+        # longer reach this point at all (see the early `return 0` above),
+        # but this guard is kept explicit rather than relying on that.
+        if combined["expiry_plan"] or combined["mtd_plan"]:
+            await _run_reconciliation_and_alert()
 
     if args.mode == "backfill" and exit_code == 0:
         # 2026-11-26 — also mark the sync-through marker on a successful
@@ -3618,6 +3797,15 @@ async def main(argv: "list[str] | None" = None) -> int:
         # resolves to "latest wins per month", never a double-count,
         # regardless of whether this marker is set.
         await mark_synced_through(today)
+
+        # 2026-12-03 — same efficiency reasoning, for the MTD marker: a
+        # backfill already covers every segment (including equity)
+        # through `today`, so without this, the first MTD-only run right
+        # after a backfill would treat `last_mtd_synced` as never-set and
+        # immediately re-pull the current month — harmless (see
+        # `build_mtd_plan()`'s own docstring) but wasteful.
+        mtd_end = await resolve_mtd_end_date(timestamp_indian())
+        await mark_mtd_synced_through(mtd_end)
 
         # Best-effort reconciliation summary — never raises, never blocks
         # the real sync outcome. A backfill is the point where the

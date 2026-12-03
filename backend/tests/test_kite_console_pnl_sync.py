@@ -2848,7 +2848,17 @@ class TestFilterPlanToSegments:
         assert out == {}
 
     @pytest.mark.asyncio
-    async def test_dry_run_sync_mode_prints_nothing_when_no_trigger_today(self, monkeypatch, capsys):
+    async def test_dry_run_sync_mode_prints_nothing_when_no_trigger_and_mtd_already_current(
+        self, monkeypatch, capsys,
+    ):
+        """2026-12-03 — superseded assertion: "no trigger today" alone no
+        longer means "nothing to do", since the always-on MTD plan
+        (`build_mtd_plan()`) is independent of the expiry trigger. The
+        genuinely empty case now additionally requires the MTD marker to
+        already be current as of `resolve_mtd_end_date()`'s own result —
+        pinned explicitly here rather than relying on real wall-clock
+        "today" (the pre-fix version of this test did, which this
+        rewrite also makes deterministic)."""
         monkeypatch.setattr(
             mod, "load_active_kite_accounts",
             AsyncMock(return_value=[_fake_broker_account_row("ZDRY2")]),
@@ -2857,16 +2867,28 @@ class TestFilterPlanToSegments:
         monkeypatch.setattr(mod, "collect_recent_fo_expiry_dates", AsyncMock(return_value=set()))
         monkeypatch.setattr(mod, "compute_trigger_dates", AsyncMock(return_value=set()))
         monkeypatch.setattr(mod, "load_last_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(mod, "resolve_mtd_end_date", AsyncMock(return_value=date(2026, 11, 24)))
+        monkeypatch.setattr(
+            mod, "load_last_mtd_synced_through", AsyncMock(return_value=date(2026, 11, 24)),
+        )
 
         rc = await mod.main(["--mode", "sync", "--dry-run"])
 
         assert rc == 0
-        assert capsys.readouterr().out.strip() == "", "no trigger today — nothing should print"
+        assert capsys.readouterr().out.strip() == "", (
+            "no expiry trigger AND MTD already current — nothing should print"
+        )
 
     @pytest.mark.asyncio
-    async def test_dry_run_sync_mode_prints_derivatives_and_commodities_only_when_triggered(
+    async def test_dry_run_sync_mode_prints_derivatives_and_commodities_only_when_mtd_already_current(
         self, monkeypatch, capsys,
     ):
+        """Renamed from the pre-2026-12-03 "...only_when_triggered" test.
+        `resolve_sync_plan()` itself must still never resolve equity (its
+        own, unchanged invariant — see `TestResolveSyncPlan::
+        test_excludes_equity_always`) — proven here by holding the MTD
+        plan empty (already current) so the expiry trigger is the ONLY
+        contributor to the overall plan."""
         monkeypatch.setattr(
             mod, "load_active_kite_accounts",
             AsyncMock(return_value=[_fake_broker_account_row("ZDRY3")]),
@@ -2878,6 +2900,10 @@ class TestFilterPlanToSegments:
         )
         monkeypatch.setattr(mod, "compute_trigger_dates", AsyncMock(return_value={date(2026, 11, 24)}))
         monkeypatch.setattr(mod, "load_last_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(mod, "resolve_mtd_end_date", AsyncMock(return_value=date(2026, 11, 24)))
+        monkeypatch.setattr(
+            mod, "load_last_mtd_synced_through", AsyncMock(return_value=date(2026, 11, 24)),
+        )
         import backend.shared.helpers.date_time_utils as dtu
         monkeypatch.setattr(
             dtu, "timestamp_indian",
@@ -2889,7 +2915,36 @@ class TestFilterPlanToSegments:
         assert rc == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["mode"] == "sync"
-        assert "equity" not in payload["plan"], "ongoing sync must never include equity"
+        assert "equity" not in payload["plan"], (
+            "resolve_sync_plan()'s own expiry-gated component must never include equity"
+        )
+
+    @pytest.mark.asyncio
+    async def test_dry_run_sync_mode_includes_equity_via_mtd_when_no_expiry_trigger(
+        self, monkeypatch, capsys,
+    ):
+        """2026-12-03 — the new MTD trigger is equity's FIRST-EVER ongoing
+        sync. With no expiry trigger due at all, and no prior MTD marker
+        (first-ever run), the plan must still cover every segment,
+        including equity."""
+        monkeypatch.setattr(
+            mod, "load_active_kite_accounts",
+            AsyncMock(return_value=[_fake_broker_account_row("ZDRY4")]),
+        )
+        monkeypatch.setattr("backend.api.database.async_session", _FakeSessionCtx())
+        monkeypatch.setattr(mod, "collect_recent_fo_expiry_dates", AsyncMock(return_value=set()))
+        monkeypatch.setattr(mod, "compute_trigger_dates", AsyncMock(return_value=set()))
+        monkeypatch.setattr(mod, "load_last_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(mod, "resolve_mtd_end_date", AsyncMock(return_value=date(2026, 12, 2)))
+        monkeypatch.setattr(mod, "load_last_mtd_synced_through", AsyncMock(return_value=None))
+
+        rc = await mod.main(["--mode", "sync", "--dry-run"])
+
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["mode"] == "sync"
+        assert set(payload["plan"].keys()) == {"equity", "derivatives", "commodities"}
+        assert payload["plan"]["equity"] == ["2026-12-01", "2026-12-02"]
 
     @pytest.mark.asyncio
     async def test_no_active_accounts_returns_zero_without_scraping(self, monkeypatch):
@@ -3081,6 +3136,13 @@ class TestSyncModeAlsoReconciles:
             AsyncMock(return_value=mod.SyncOutcome(account="Z1####", ok=True)),
         )
         monkeypatch.setattr(mod, "mark_synced_through", AsyncMock())
+        # 2026-12-03 — the backfill branch now ALSO advances the MTD
+        # marker (efficiency-only, mirrors the pre-existing expiry
+        # marker mark above); mock both of its own dependencies so this
+        # test never attempts a real DB/holiday-calendar call.
+        monkeypatch.setattr(mod, "resolve_mtd_end_date", AsyncMock(return_value=date(2026, 11, 24)))
+        mtd_mark_mock = AsyncMock()
+        monkeypatch.setattr(mod, "mark_mtd_synced_through", mtd_mark_mock)
         recon_mock = AsyncMock(return_value={
             "groups_compared": 2, "discrepancy_count": 1,
             "missing_count": 0, "disagree_count": 1,
@@ -3094,6 +3156,7 @@ class TestSyncModeAlsoReconciles:
         assert rc == 0
         recon_mock.assert_awaited_once()
         alert_mock.assert_awaited_once_with(recon_mock.return_value)
+        mtd_mark_mock.assert_awaited_once_with(date(2026, 11, 24))
 
 
 class TestRunReconciliationAndAlertHelper:
@@ -6023,3 +6086,298 @@ class TestAlertPnlReconciliationDisagreement:
         args, kwargs = flush_once_mock.call_args
         assert args[0] is log_store.HANDLER
         assert kwargs.get("dispatch") is dispatch_rows
+
+
+# ===========================================================================
+# 2026-12-03 — always-on "month to date" (MTD) sync trigger. Operator
+# instruction: refresh the CURRENT (in-progress) month's realized P&L
+# every 05:30 IST wake-up, for every account AND every segment (equity,
+# derivatives, commodities), regardless of whether an NFO/MCX expiry
+# trigger fires that day. See the module-level section comment directly
+# above `build_mtd_plan()` in kite_console_pnl_sync.py for the full design.
+# ===========================================================================
+
+class TestBuildMtdPlan:
+    def test_first_ever_run_covers_every_segment_from_month_start(self):
+        plan = mod.build_mtd_plan(date(2026, 11, 24), None)
+        assert set(plan.keys()) == {"equity", "derivatives", "commodities"}
+        for start, end in plan.values():
+            assert start == date(2026, 11, 1)
+            assert end == date(2026, 11, 24)
+
+    def test_month_rollover_anchors_to_the_month_of_end_not_of_today(self):
+        """Dec 1 rollover case the advisor flagged: `end` (the last
+        completed trading session) is still November's own final trading
+        day — the range must stay anchored to NOVEMBER, never silently
+        become an inverted (Dec 1, Nov 30) range that `chunk_by_calendar_
+        month()` would collapse to `[]`."""
+        plan = mod.build_mtd_plan(date(2026, 11, 30), None)
+        assert plan["equity"] == (date(2026, 11, 1), date(2026, 11, 30))
+        assert plan["derivatives"] == (date(2026, 11, 1), date(2026, 11, 30))
+        assert plan["commodities"] == (date(2026, 11, 1), date(2026, 11, 30))
+        # And the resulting range survives real calendar-month chunking —
+        # never an empty/inverted result.
+        assert mod.chunk_by_calendar_month(*plan["equity"]) == [
+            (date(2026, 11, 1), date(2026, 11, 30)),
+        ]
+
+    def test_weekend_skip_when_end_already_covered_by_last_mtd_run(self):
+        """A Sunday/Monday morning where `resolve_mtd_end_date()` still
+        resolves to the same Friday a prior run already covered — the
+        whole point of the marker: skip, no new Console login."""
+        plan = mod.build_mtd_plan(date(2026, 11, 21), date(2026, 11, 21))
+        assert plan == {}
+
+    def test_non_empty_once_end_advances_past_the_last_mtd_run(self):
+        plan = mod.build_mtd_plan(date(2026, 11, 24), date(2026, 11, 21))
+        assert set(plan.keys()) == {"equity", "derivatives", "commodities"}
+        assert plan["equity"] == (date(2026, 11, 1), date(2026, 11, 24))
+
+    def test_a_marker_strictly_in_the_future_also_skips(self):
+        """Defensive: `end <= last_mtd_synced` covers equality AND the
+        (should-never-happen) case of a marker somehow ahead of `end`."""
+        plan = mod.build_mtd_plan(date(2026, 11, 20), date(2026, 11, 24))
+        assert plan == {}
+
+
+class TestUnionPlans:
+    def test_single_plan_passthrough(self):
+        plan = {"equity": (date(2026, 11, 1), date(2026, 11, 24))}
+        assert mod._union_plans(plan) == plan
+
+    def test_no_plans_returns_empty_dict(self):
+        assert mod._union_plans() == {}
+
+    def test_disjoint_segments_are_kept_separately(self):
+        a = {"derivatives": (date(2026, 11, 1), date(2026, 11, 20))}
+        b = {"equity": (date(2026, 11, 1), date(2026, 11, 24))}
+        merged = mod._union_plans(a, b)
+        assert merged == {
+            "derivatives": (date(2026, 11, 1), date(2026, 11, 20)),
+            "equity": (date(2026, 11, 1), date(2026, 11, 24)),
+        }
+
+    def test_shared_segment_takes_min_start_max_end_exactly_one_entry(self):
+        """The expiry-day union case: an expiry-gated plan and the MTD
+        plan both touch 'derivatives' on the same morning — the result
+        must be exactly ONE merged entry (one `sync_account()` call, one
+        Console login), never two separate ranges for the same segment."""
+        expiry_plan = {"derivatives": (date(2026, 10, 16), date(2026, 11, 20))}
+        mtd_plan = {
+            "equity": (date(2026, 11, 1), date(2026, 11, 24)),
+            "derivatives": (date(2026, 11, 1), date(2026, 11, 24)),
+            "commodities": (date(2026, 11, 1), date(2026, 11, 24)),
+        }
+        merged = mod._union_plans(expiry_plan, mtd_plan)
+        assert set(merged.keys()) == {"equity", "derivatives", "commodities"}
+        # min start, max end, and critically a SINGLE tuple per segment.
+        assert merged["derivatives"] == (date(2026, 10, 16), date(2026, 11, 24))
+        assert merged["equity"] == (date(2026, 11, 1), date(2026, 11, 24))
+
+
+class TestMtdMarkerPersistence:
+    @pytest.mark.asyncio
+    async def test_load_last_mtd_synced_through_returns_none_when_unset(self, monkeypatch):
+        monkeypatch.setattr(
+            "backend.shared.helpers.settings.reload_cache", AsyncMock(),
+        )
+        monkeypatch.setattr(
+            "backend.shared.helpers.settings.get_string", lambda key, default="": default,
+        )
+        out = await mod.load_last_mtd_synced_through()
+        assert out is None
+
+    @pytest.mark.asyncio
+    async def test_load_last_mtd_synced_through_parses_stored_iso_date(self, monkeypatch):
+        monkeypatch.setattr(
+            "backend.shared.helpers.settings.reload_cache", AsyncMock(),
+        )
+        monkeypatch.setattr(
+            "backend.shared.helpers.settings.get_string",
+            lambda key, default="": "2026-11-21" if key == mod._MTD_MARKER_KEY else default,
+        )
+        out = await mod.load_last_mtd_synced_through()
+        assert out == date(2026, 11, 21)
+
+    @pytest.mark.asyncio
+    async def test_load_last_mtd_synced_through_reloads_the_settings_cache_first(self, monkeypatch):
+        """Mirrors `load_last_synced_through()`'s own fresh-subprocess
+        fix — a marker written by a DIFFERENT, earlier process must be
+        visible to this one, which means `reload_cache()` must actually
+        be awaited before `get_string()` is read."""
+        from backend.shared.helpers import settings as settings_mod
+
+        settings_mod._CACHE.clear()
+        fake_row = MagicMock(key=mod._MTD_MARKER_KEY, value="2026-11-24")
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = [fake_row]
+        fake_session = AsyncMock()
+        fake_session.execute = AsyncMock(return_value=mock_result)
+
+        class _Ctx:
+            async def __aenter__(self):
+                return fake_session
+
+            async def __aexit__(self, *a):
+                return False
+
+        try:
+            with patch("backend.api.database.async_session", lambda: _Ctx()):
+                out = await mod.load_last_mtd_synced_through()
+            assert out == date(2026, 11, 24)
+        finally:
+            settings_mod._CACHE.clear()
+
+    @pytest.mark.asyncio
+    async def test_mark_mtd_synced_through_calls_set_string_with_its_own_key(self, monkeypatch):
+        set_mock = AsyncMock()
+        monkeypatch.setattr("backend.shared.helpers.settings.set_string", set_mock)
+        await mod.mark_mtd_synced_through(date(2026, 11, 24))
+        set_mock.assert_awaited_once()
+        args, kwargs = set_mock.call_args
+        assert args[0] == mod._MTD_MARKER_KEY
+        assert args[0] != mod._SYNC_MARKER_KEY, (
+            "the MTD marker must never share the expiry trigger's own key"
+        )
+        assert args[1] == "2026-11-24"
+
+
+class TestResolveCombinedSyncPlan:
+    @pytest.mark.asyncio
+    async def test_expiry_due_and_mtd_due_union_into_one_plan(self, monkeypatch):
+        monkeypatch.setattr("backend.api.database.async_session", _FakeSessionCtx())
+        monkeypatch.setattr(
+            mod, "collect_recent_fo_expiry_dates",
+            AsyncMock(return_value={("NFO", date(2026, 11, 20))}),
+        )
+        monkeypatch.setattr(mod, "compute_trigger_dates", AsyncMock(return_value={date(2026, 11, 24)}))
+        monkeypatch.setattr(mod, "load_last_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            mod, "resolve_sync_plan",
+            AsyncMock(return_value={"derivatives": (date(2026, 10, 16), date(2026, 11, 20))}),
+        )
+        monkeypatch.setattr(mod, "resolve_mtd_end_date", AsyncMock(return_value=date(2026, 11, 24)))
+        monkeypatch.setattr(mod, "load_last_mtd_synced_through", AsyncMock(return_value=None))
+        import backend.shared.helpers.date_time_utils as dtu
+        monkeypatch.setattr(
+            dtu, "timestamp_indian",
+            lambda: datetime(2026, 11, 24, 9, 0, tzinfo=timezone.utc),
+        )
+
+        out = await mod.resolve_combined_sync_plan(date(2026, 11, 24))
+
+        assert out["expiry_plan"] == {"derivatives": (date(2026, 10, 16), date(2026, 11, 20))}
+        assert set(out["mtd_plan"].keys()) == {"equity", "derivatives", "commodities"}
+        assert out["mtd_end"] == date(2026, 11, 24)
+        # Exactly one merged entry for 'derivatives' — proves the union,
+        # never two separate sync_account() calls for the same segment.
+        assert out["plan"]["derivatives"] == (date(2026, 10, 16), date(2026, 11, 24))
+        assert set(out["plan"].keys()) == {"equity", "derivatives", "commodities"}
+
+    @pytest.mark.asyncio
+    async def test_no_expiry_due_still_returns_the_mtd_only_plan(self, monkeypatch):
+        monkeypatch.setattr("backend.api.database.async_session", _FakeSessionCtx())
+        monkeypatch.setattr(mod, "collect_recent_fo_expiry_dates", AsyncMock(return_value=set()))
+        monkeypatch.setattr(mod, "compute_trigger_dates", AsyncMock(return_value=set()))
+        monkeypatch.setattr(mod, "load_last_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(mod, "resolve_mtd_end_date", AsyncMock(return_value=date(2026, 12, 2)))
+        monkeypatch.setattr(mod, "load_last_mtd_synced_through", AsyncMock(return_value=None))
+
+        out = await mod.resolve_combined_sync_plan(date(2026, 12, 3))
+
+        assert out["expiry_plan"] == {}
+        assert set(out["mtd_plan"].keys()) == {"equity", "derivatives", "commodities"}
+        assert out["plan"] == out["mtd_plan"]
+
+
+class TestExpiryMarkerNeverAdvancesOnAnMtdOnlyDay:
+    """Direct answer to the advisor's concern: on a day the expiry
+    trigger was never due, a successful MTD-only run must advance ONLY
+    the MTD marker — advancing `_SYNC_MARKER_KEY` too would corrupt
+    `should_sync_today()`'s own catch-up logic for a future missed
+    expiry cycle."""
+
+    @pytest.mark.asyncio
+    async def test_mtd_only_day_advances_mtd_marker_but_not_the_expiry_one(self, monkeypatch):
+        monkeypatch.setattr(
+            mod, "load_active_kite_accounts",
+            AsyncMock(return_value=[_fake_broker_account_row("ZMTDONLY1")]),
+        )
+        monkeypatch.setattr("backend.api.database.async_session", _FakeSessionCtx())
+        monkeypatch.setattr(mod, "collect_recent_fo_expiry_dates", AsyncMock(return_value=set()))
+        monkeypatch.setattr(mod, "compute_trigger_dates", AsyncMock(return_value=set()))
+        monkeypatch.setattr(mod, "load_last_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(mod, "resolve_mtd_end_date", AsyncMock(return_value=date(2026, 12, 2)))
+        monkeypatch.setattr(mod, "load_last_mtd_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(account="Z1####", ok=True)),
+        )
+        expiry_mark_mock = AsyncMock()
+        mtd_mark_mock = AsyncMock()
+        monkeypatch.setattr(mod, "mark_synced_through", expiry_mark_mock)
+        monkeypatch.setattr(mod, "mark_mtd_synced_through", mtd_mark_mock)
+        monkeypatch.setattr(mod, "_run_reconciliation_and_alert", AsyncMock())
+
+        rc = await mod.main(["--mode", "sync"])
+
+        assert rc == 0
+        expiry_mark_mock.assert_not_called()
+        mtd_mark_mock.assert_awaited_once_with(date(2026, 12, 2))
+
+    @pytest.mark.asyncio
+    async def test_expiry_due_day_advances_both_markers(self, monkeypatch):
+        monkeypatch.setattr(
+            mod, "load_active_kite_accounts",
+            AsyncMock(return_value=[_fake_broker_account_row("ZBOTH1")]),
+        )
+        monkeypatch.setattr("backend.api.database.async_session", _FakeSessionCtx())
+        monkeypatch.setattr(
+            mod, "collect_recent_fo_expiry_dates",
+            AsyncMock(return_value={("NFO", date(2026, 11, 20))}),
+        )
+        monkeypatch.setattr(mod, "compute_trigger_dates", AsyncMock(return_value={date(2026, 11, 24)}))
+        monkeypatch.setattr(mod, "load_last_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(mod, "resolve_mtd_end_date", AsyncMock(return_value=date(2026, 11, 24)))
+        monkeypatch.setattr(mod, "load_last_mtd_synced_through", AsyncMock(return_value=None))
+        import backend.shared.helpers.date_time_utils as dtu
+        monkeypatch.setattr(
+            dtu, "timestamp_indian",
+            lambda: datetime(2026, 11, 24, 9, 0, tzinfo=timezone.utc),
+        )
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(account="Z1####", ok=True)),
+        )
+        expiry_mark_mock = AsyncMock()
+        mtd_mark_mock = AsyncMock()
+        monkeypatch.setattr(mod, "mark_synced_through", expiry_mark_mock)
+        monkeypatch.setattr(mod, "mark_mtd_synced_through", mtd_mark_mock)
+        monkeypatch.setattr(mod, "_run_reconciliation_and_alert", AsyncMock())
+
+        rc = await mod.main(["--mode", "sync"])
+
+        assert rc == 0
+        expiry_mark_mock.assert_awaited_once_with(date(2026, 11, 24))
+        mtd_mark_mock.assert_awaited_once_with(date(2026, 11, 24))
+
+
+class TestResolveMtdEndDate:
+    @pytest.mark.asyncio
+    async def test_delegates_to_the_shared_last_completed_trading_session_helper(self, monkeypatch):
+        """Reuse, never a second independently-invented derivation — see
+        `resolve_mtd_end_date()`'s own docstring."""
+        called_with = {}
+
+        async def _fake(now_ist):
+            called_with["now_ist"] = now_ist
+            return date(2026, 11, 24)
+
+        import backend.api.routes.brokers as brokers_mod
+        monkeypatch.setattr(brokers_mod, "_last_completed_trading_session_date", _fake)
+
+        now = datetime(2026, 11, 25, 5, 30, tzinfo=timezone.utc)
+        out = await mod.resolve_mtd_end_date(now)
+
+        assert out == date(2026, 11, 24)
+        assert called_with["now_ist"] == now
