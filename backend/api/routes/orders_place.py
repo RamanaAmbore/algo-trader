@@ -1112,9 +1112,11 @@ async def _ticket_run_preflight(data, account: str, sym: str, side: str, qty: in
     except Exception as _pf_err:
         logger.error(f"[LIVE-TICKET] preflight raised for {account} "
                      f"{sym}: {_pf_err}")
+        from backend.shared.helpers.utils import mask_account_in_text
+        _masked_pf_err = mask_account_in_text(str(_pf_err)) or str(_pf_err)
         raise HTTPException(
             status_code=503,
-            detail=f"Preflight check failed: {str(_pf_err)[:240]} — "
+            detail=f"Preflight check failed: {_masked_pf_err[:240]} — "
                    "broker may be unreachable. Try again.",
         ) from _pf_err
     label = 'ok' if _pf['ok'] else 'BLOCKED'
@@ -1168,7 +1170,9 @@ async def _ticket_record_preflight_block(
         )
         try:
             from backend.api.audit import write_audit_event as _wae
+            from backend.shared.helpers.utils import mask_account
             _block_codes = ', '.join(b.get('code', '?') for b in pf['blocked'])
+            _masked_account = mask_account(account)
             _wae(
                 category="order.reject",
                 action="PREFLIGHT_BLOCKED",
@@ -1178,7 +1182,7 @@ async def _ticket_record_preflight_block(
                 target_id=str(_algo_id),
                 summary=(
                     f"preflight blocked: {_block_codes} — "
-                    f"{sym} {side} {qty} acct={account}"
+                    f"{sym} {side} {qty} acct={_masked_account}"
                 )[:1000],
             )
         except Exception as _aue:
@@ -1824,7 +1828,9 @@ async def _opp_paper_persist_row(
             return row.id
     except Exception as e:
         logger.error(f"[PAPER-TICKET] DB write failed: {e}")
-        raise HTTPException(status_code=500, detail=f"DB write failed: {e}")
+        from backend.shared.helpers.utils import mask_account_in_text
+        _masked_e = mask_account_in_text(str(e)) or str(e)
+        raise HTTPException(status_code=500, detail=f"DB write failed: {_masked_e}")
 
 
 def _opp_paper_register_chase(
