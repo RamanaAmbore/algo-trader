@@ -3126,6 +3126,10 @@
     onQty: { type: 'number', accessor: (c) => (c.overnight_quantity || c.opening_qty || 0) || null },
     avg: { type: 'number', accessor: (c) => legCost(c, legAnalyticsBySymbol[c.symbol]) },
     pclose: { type: 'number', accessor: (c) => (c.prev_close != null ? Number(c.prev_close) : null) },
+    // modelPrice (2026-12-03) — raw per-leg model-derived fair value
+    // (`PositionRow.model_price`, backend/api/schemas.py), mirroring
+    // `pclose`'s own null-preserving accessor shape.
+    modelPrice: { type: 'number', accessor: (c) => (c.model_price != null ? Number(c.model_price) : null) },
     dayPnl: { type: 'number', accessor: (c) => _candDayPnl(c) },
     pnl: {
       type: 'number',
@@ -6306,6 +6310,16 @@
                   onkeydown={(e) => _candSortKeydown(e, 'lots')}>
               Lots{@render _candSortGlyph('lots')}
             </span>
+            <!-- Model Price (2026-12-03) — raw per-leg model-derived fair
+                 value (frozen-vol Black-Scholes/Black-76 reprice), inserted
+                 right after Lots per the operator-approved reorder. -->
+            <span class="num" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
+                  title="Model-derived fair value (frozen-vol Black-Scholes/Black-76 reprice) — options and futures only."
+                  aria-sort={candSort.ariaSort('modelPrice')}
+                  onclick={() => _toggleCandSort('modelPrice')}
+                  onkeydown={(e) => _candSortKeydown(e, 'modelPrice')}>
+              Model{@render _candSortGlyph('modelPrice')}
+            </span>
             <span class="num" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
                   aria-sort={candSort.ariaSort('qty')}
                   onclick={() => _toggleCandSort('qty')}
@@ -6359,19 +6373,23 @@
                   onkeydown={(e) => _candSortKeydown(e, 'expPnl')}>
               Exp P&amp;L{@render _candSortGlyph('expPnl')}
             </span>
-            <span class="num" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
-                  title="Lifetime P&L as a % of theoretical Exp P&L — how much of the eventual payoff has been captured so far."
-                  aria-sort={candSort.ariaSort('captPct')}
-                  onclick={() => _toggleCandSort('captPct')}
-                  onkeydown={(e) => _candSortKeydown(e, 'captPct')}>
-              Capt %{@render _candSortGlyph('captPct')}
-            </span>
+            <!-- Extrinsic/Capt % swapped (2026-12-03) — Exp P&L -> Extrinsic
+                 -> Capt % now matches MarketPulse's own column order exactly
+                 (that surface's cluster was already Extrinsic before Capt %;
+                 this grid previously had the reverse). -->
             <span class="num" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
                   title="Extrinsic value in P&L terms — Exp P&amp;L minus (ltp−avg)×qty. Positive = time value still in the option premium."
                   aria-sort={candSort.ariaSort('extrinsic')}
                   onclick={() => _toggleCandSort('extrinsic')}
                   onkeydown={(e) => _candSortKeydown(e, 'extrinsic')}>
               Extrinsic{@render _candSortGlyph('extrinsic')}
+            </span>
+            <span class="num" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
+                  title="Lifetime P&L as a % of theoretical Exp P&L — how much of the eventual payoff has been captured so far."
+                  aria-sort={candSort.ariaSort('captPct')}
+                  onclick={() => _toggleCandSort('captPct')}
+                  onkeydown={(e) => _candSortKeydown(e, 'captPct')}>
+              Capt %{@render _candSortGlyph('captPct')}
             </span>
             <span class="num" role="columnheader" tabindex="0" class:cand-hdr-disabled={legsTab === 'expiry'}
                   aria-sort={candSort.ariaSort('iv')}
@@ -6473,24 +6491,29 @@
               <span class="cand-acct-cell grid-pin-sticky grid-pin-bg grid-pin-divider"></span><!-- account — not a held position, blank -->
               <span class="num tf-cell {ltpDayClass(legsUnderlyingAnchor.pct)} {flash.classOf(`${legsUnderlyingAnchor.underlying}:ltp`)}">{legsUnderlyingAnchor.ltp != null ? priceFmt(legsUnderlyingAnchor.ltp) : '—'}</span>
               <span class="num tf-cell cand-anchor-chg-sep {ltpDayClass(legsUnderlyingAnchor.pct)} {flash.classOf(`${legsUnderlyingAnchor.underlying}:ltp`)}">{legsUnderlyingAnchor.pct != null ? pctFmt(legsUnderlyingAnchor.pct) + '%' : '—'}</span>
-              <span class="num"></span>
-              <span class="num"></span>
-              <span class="num"></span>
-              <span class="num"></span>
+              <span class="num"></span><!-- lots -->
+              <span class="num"></span><!-- model price (2026-12-03) — not a tradable leg -->
+              <span class="num"></span><!-- qty -->
+              <span class="num"></span><!-- O/N qty -->
+              <span class="num"></span><!-- avg -->
               <span class="num">{legsUnderlyingAnchor.close != null ? priceFmt(legsUnderlyingAnchor.close) : '—'}</span>
               <span class="num"></span><!-- day pnl -->
               <span class="num"></span><!-- pnl -->
               <span class="num"></span><!-- P&L % — not a tradable leg -->
               <span class="num"></span><!-- exp pnl -->
-              <span class="num"></span><!-- Capt % — not a tradable leg -->
+              <!-- Extrinsic/Capt % swapped (2026-12-03) — matches the header's new order. -->
               <span class="num"></span><!-- extrinsic -->
+              <span class="num"></span><!-- Capt % — not a tradable leg -->
               <span></span><!-- iv -->
               <span class="num"></span><!-- delta -->
               <span class="num"></span><!-- gamma -->
               <span class="num"></span><!-- theta -->
               <span class="num"></span><!-- vega -->
-              <span class="num"></span><!-- ev — last of the 22 .cand-grid-no-state
-                   tracks (checkbox+symbol+account+19 numeric columns). 2026-11-28
+              <span class="num"></span><!-- ev — last of the (then-22) .cand-grid-no-state
+                   tracks (checkbox+symbol+account+19 numeric columns) at the time of the
+                   2026-11-28 fix below — now 23 after the 2026-12-03 Model Price column
+                   addition; the narrative and track-count arithmetic below are historical,
+                   see the trailing invariant sentence for the current live count. 2026-11-28
                    fix: this row used to carry one extra blank numeric cell here
                    than there are column tracks — a genuine orphan element with no
                    explicit column assignment. CSS Grid auto-placement wrapped that
@@ -6506,7 +6529,7 @@
                    code" — they weren't; this was a plain orphan-element layout bug,
                    not a bypass of the shared pinned-cell mechanism, which the
                    background computed-style probe confirmed was never bypassed).
-                   Track count must always equal 22 for 'legs' mode (23 with St
+                   Track count must always equal 23 for 'legs' mode (24 with St
                    included for 'paired'/'expiry') — verify against
                    `.cand-grid`/`.cand-grid-no-state`'s own column list above before
                    adding or removing a cell here. -->
@@ -6652,6 +6675,8 @@
               <span class="cand-acct-cell grid-pin-sticky grid-pin-bg grid-pin-divider"></span><!-- account — not meaningful across a mixed-account TOTAL, blank -->
               <span class="num"></span>
               <span class="num"></span><!-- chg % -->
+              <span class="num"></span><!-- lots -->
+              <!-- Model Price (2026-12-03) — not a meaningful sum across legs; blank, same as IV/Acct. -->
               <span class="num"></span>
               <span class="num"></span><!-- qty -->
               <span class="num"></span><!-- O/N qty -->
@@ -6685,13 +6710,14 @@
                     title="Σ Exp P&L across every selected leg — strategy expiry-day P&L at current spot.">
                 {aggCompact(_legsExpPnlTotal)}
               </span>
-              <!-- Capt % — not a meaningful sum across legs; left blank,
-                   same as P&L % above. Scope excludes TOTAL/summary rows. -->
-              <span class="num"></span>
+              <!-- Extrinsic/Capt % swapped (2026-12-03) — matches the header's new order. -->
               <span class="num tf-cell cand-pnl {_legsExtrinsicTotal > 0 ? 'cell-pos' : _legsExtrinsicTotal < 0 ? 'cell-neg' : 'cell-flat'}"
                     title="Σ Extrinsic value across every selected leg — time value remaining, same scope as Exp P&L above.">
                 {aggCompact(_legsExtrinsicTotal)}
               </span>
+              <!-- Capt % — not a meaningful sum across legs; left blank,
+                   same as P&L % above. Scope excludes TOTAL/summary rows. -->
+              <span class="num"></span>
               <span class="num"></span><!-- iv — not a meaningful sum across legs -->
               <span class="num" title="Σ Δ across every selected leg (position-scaled).">{pctFmt(_tg.delta)}</span>
               <span class="num" title="Σ Γ across every selected leg (position-scaled).">{pctFmt(_tg.gamma)}</span>
@@ -9389,6 +9415,9 @@
       minmax(max-content, 1fr)            /* ltp */
       minmax(max-content, 1fr)            /* chg % */
       minmax(max-content, 1fr)            /* lots */
+      minmax(max-content, 1fr)            /* model price (2026-12-03) — frozen-vol
+                                              Black-Scholes/Black-76 reprice, raw
+                                              per-leg fair value */
       minmax(max-content, 1fr)            /* qty */
       minmax(max-content, 1fr)            /* O/N qty - overnight carry */
       minmax(max-content, 1fr)            /* avg (cost basis) */
@@ -9397,8 +9426,10 @@
       minmax(max-content, 1fr)            /* pnl - cumulative */
       minmax(max-content, 1fr)            /* pnl % - lifetime P&L as % of cost basis */
       minmax(max-content, 1fr)            /* exp pnl @ current spot */
+      minmax(max-content, 1fr)            /* extrinsic (time value in P&L terms) —
+                                              swapped before capt % (2026-12-03), to
+                                              match MarketPulse's own column order */
       minmax(max-content, 1fr)            /* capt % - pnl as % of exp pnl */
-      minmax(max-content, 1fr)            /* extrinsic (time value in P&L terms) */
       minmax(max-content, 1fr)            /* iv */
       minmax(max-content, 1fr)            /* delta */
       minmax(max-content, 1fr)            /* gamma */
@@ -9428,6 +9459,7 @@
       minmax(max-content, 1fr)            /* ltp */
       minmax(max-content, 1fr)            /* chg % */
       minmax(max-content, 1fr)            /* lots */
+      minmax(max-content, 1fr)            /* model price (2026-12-03) — see .cand-grid above */
       minmax(max-content, 1fr)            /* qty */
       minmax(max-content, 1fr)            /* O/N qty - overnight carry */
       minmax(max-content, 1fr)            /* avg (cost basis) */
@@ -9436,8 +9468,10 @@
       minmax(max-content, 1fr)            /* pnl - cumulative */
       minmax(max-content, 1fr)            /* pnl % - lifetime P&L as % of cost basis */
       minmax(max-content, 1fr)            /* exp pnl @ current spot */
+      minmax(max-content, 1fr)            /* extrinsic (time value in P&L terms) —
+                                              swapped before capt % (2026-12-03), see
+                                              .cand-grid above */
       minmax(max-content, 1fr)            /* capt % - pnl as % of exp pnl */
-      minmax(max-content, 1fr)            /* extrinsic (time value in P&L terms) */
       minmax(max-content, 1fr)            /* iv */
       minmax(max-content, 1fr)            /* delta */
       minmax(max-content, 1fr)            /* gamma */

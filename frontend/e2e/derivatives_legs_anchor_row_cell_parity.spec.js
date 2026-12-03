@@ -46,7 +46,8 @@
  *              reimplementation of the grid/subgrid math.
  *  2. Perf   — one page load, a handful of cheap DOM reads.
  *  3. Stale  — a source-level track-count check pins the exact
- *              22-children-in-legs-mode / 23-with-St shape, so a future
+ *              23-children-in-legs-mode / 24-with-St shape (22/23 before
+ *              the 2026-12-03 Model Price column addition), so a future
  *              column add/remove that forgets to update this row fails
  *              this spec immediately, not as a silent visual drift.
  *  4. Reuse  — reuses the same `.grid-pin-bg`/`--row-bg` mechanism
@@ -165,10 +166,11 @@ test.describe('Derivatives Legs grid — underlying-anchor row cell parity with 
     const spanOpens = (outsideIf.match(/<span[\s>]/g) || []).length;
 
     // `.cand-grid-no-state` (legs mode, no St) column count: checkbox,
-    // symbol, account, ltp, chg%, lots, qty, o/n qty, avg, prev close,
-    // day pnl, pnl, pnl%, exp pnl, capt%, extrinsic, iv, delta, gamma,
-    // theta, vega, ev = 22.
-    expect(spanOpens, 'anchor row (legs mode) must have exactly 22 pinned/data cells, matching .cand-grid-no-state\'s 22 column tracks — not 21 (missing a cell) or 23 (an orphan element that wraps into a second implicit grid row)').toBe(22);
+    // symbol, account, ltp, chg%, lots, model price (2026-12-03, NEW),
+    // qty, o/n qty, avg, prev close, day pnl, pnl, pnl%, exp pnl,
+    // extrinsic, capt% (extrinsic/capt% swapped 2026-12-03), iv, delta,
+    // gamma, theta, vega, ev = 23.
+    expect(spanOpens, 'anchor row (legs mode) must have exactly 23 pinned/data cells, matching .cand-grid-no-state\'s 23 column tracks — not 22 (missing a cell) or 24 (an orphan element that wraps into a second implicit grid row)').toBe(23);
   });
 
   test('live: anchor row and a real leg row resolve to the IDENTICAL height (--grid-row-height, no internal row-track split)', async ({ page }) => {

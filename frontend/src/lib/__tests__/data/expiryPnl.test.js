@@ -815,6 +815,36 @@ describe('buildPositionRowFromBroker — underlying_anchor_contract passthrough'
 });
 
 // ============================================================================
+// buildPositionRowFromBroker — model_price passthrough (2026-12-03)
+// `PositionRow.model_price` (backend/api/schemas.py) is the raw per-leg
+// model-derived fair value from the frozen-vol Black-Scholes/Black-76
+// reprice (feeds the derivatives Legs grid's new Model Price column via the
+// `...p` spread in pageLoad.js:buildCandidatePositions). Same missing-vs-
+// zero convention as every other field in this whitelist — never
+// zero-filled or fabricated.
+// ============================================================================
+
+describe('buildPositionRowFromBroker — model_price passthrough (2026-12-03)', () => {
+  it('copies a real model_price value through as a number', () => {
+    const p = { tradingsymbol: 'NIFTY26DEC25000CE', account: 'ZG0790', model_price: 123.45 };
+    const row = buildPositionRowFromBroker(p, 'live');
+    expect(row.model_price).toBe(123.45);
+  });
+
+  it('defaults to null when absent — never fabricates a price (missing-vs-zero convention)', () => {
+    const p = { tradingsymbol: 'RELIANCE', account: 'ZG0790' };
+    const row = buildPositionRowFromBroker(p, 'live');
+    expect(row.model_price).toBeNull();
+  });
+
+  it('a genuinely zero model_price survives as 0, not coerced to null (unlike prev_close\'s own `|| null` quirk)', () => {
+    const p = { tradingsymbol: 'NIFTY26DEC25000CE', account: 'ZG0790', model_price: 0 };
+    const row = buildPositionRowFromBroker(p, 'live');
+    expect(row.model_price).toBe(0);
+  });
+});
+
+// ============================================================================
 // _forceBaseline / baseline_stale resolution across splitClosedReopened
 // (2026-11 Day P&L audit, 6D follow-up — frontend mirror of the backend's
 // `pnl_math.baseline_gap_day_pnl_substitute` fix).

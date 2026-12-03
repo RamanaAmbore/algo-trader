@@ -287,20 +287,20 @@ test.describe('Derivatives Legs card — Legs/Paired/Exp Close dropdown', () => 
       expect(Math.abs(hdrBox.x - totalBox.x), `header.x=${hdrBox.x} total.x=${totalBox.x}`).toBeLessThan(1.5);
     }
 
-    // ── 'legs' (default) — St removed entirely, 22 tracks, columns
-    //    reflow with no gap ─────────────────────────────────────────────
+    // ── 'legs' (default) — St removed entirely, 23 tracks (2026-12-03:
+    //    22 + the new Model Price column), columns reflow with no gap ───
     await expect(trigger).toHaveText(/^Legs/);
     await expect(stHeader, "St header must not exist on 'legs'").toHaveCount(0);
     await expect(firstRealRow.locator('.cand-state-cell'), "a leg row's St cell must not exist on 'legs'").toHaveCount(0);
     await expect(anchor.locator('.cand-state-cell'), "the underlying-anchor's St cell must not exist on 'legs'").toHaveCount(0);
     // TOTAL row's state-track filler `<span></span>` is indistinguishable
     // from other unlabelled filler spans by class — assert via the total
-    // child-span COUNT instead (22 on 'legs', one fewer than 'paired'/
+    // child-span COUNT instead (23 on 'legs', one fewer than 'paired'/
     // 'expiry' below), which is the direct DOM-child analogue of the
     // subgrid-track-count check for this one row.
     const legsTotalSpanCount = await totalRow.locator('> span').count();
-    expect(legsTotalSpanCount, "TOTAL row span count on 'legs'").toBe(22);
-    expect(await trackCount(), "'.cand-grid' track count on 'legs'").toBe(22);
+    expect(legsTotalSpanCount, "TOTAL row span count on 'legs'").toBe(23);
+    expect(await trackCount(), "'.cand-grid' track count on 'legs'").toBe(23);
     await symbolColumnAligned();
 
     // ── 'paired' — St fully present (byte-identical to the OLD "Legs") ──
@@ -313,8 +313,8 @@ test.describe('Derivatives Legs card — Legs/Paired/Exp Close dropdown', () => 
     await expect(anchor.locator('.cand-state-badge-btn[data-pos-state="anchor"]'),
       "the underlying-anchor's St badge must render on 'paired'").toHaveCount(1);
     const pairedTotalSpanCount = await totalRow.locator('> span').count();
-    expect(pairedTotalSpanCount, "TOTAL row span count on 'paired'").toBe(23);
-    expect(await trackCount(), "'.cand-grid' track count on 'paired'").toBe(23);
+    expect(pairedTotalSpanCount, "TOTAL row span count on 'paired'").toBe(24);
+    expect(await trackCount(), "'.cand-grid' track count on 'paired'").toBe(24);
     await symbolColumnAligned();
 
     // ── 'expiry' (Exp Close) — St header + track stay, cell content is
@@ -324,7 +324,7 @@ test.describe('Derivatives Legs card — Legs/Paired/Exp Close dropdown', () => 
     await page.getByRole('option', { name: /^Exp Close/ }).click();
     await expect(trigger).toHaveText(/^Exp Close/);
     await expect(stHeader, "St header must still exist (present-but-inert) on 'expiry'").toHaveCount(1);
-    expect(await trackCount(), "'.cand-grid' track count on 'expiry'").toBe(23);
+    expect(await trackCount(), "'.cand-grid' track count on 'expiry'").toBe(24);
     const expiryRow = page.locator('.cand-row:not(.cand-row-total)').first();
     const expiryCount = await expiryRow.count();
     if (expiryCount > 0) {

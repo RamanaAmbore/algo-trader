@@ -260,6 +260,13 @@ export function buildPositionRowFromBroker(p, source) {
     avg_cost: p?.average_price != null ? Number(p.average_price) : null,
     ltp:      p?.last_price    != null ? Number(p.last_price)    : null,
     prev_close: Number(p?.prev_close) || null,
+    // model_price (2026-12-03) — raw per-leg model-derived fair value from
+    // the frozen-vol Black-Scholes/Black-76 reprice (`PositionRow.
+    // model_price`, backend/api/schemas.py). Null (never fabricated) for
+    // equity rows and for an F&O leg the backend's reprice couldn't
+    // resolve this cycle — same missing-vs-zero convention as every other
+    // field in this whitelist.
+    model_price: p?.model_price != null ? Number(p.model_price) : null,
     // Poll-time underlying spot, stamped by the backend's option-Greeks
     // enrichment pass (_enrich_position_greeks, positions.py) on BOTH the
     // live-fetch and closed-hours-snapshot paths — 0.0 default when unset

@@ -408,6 +408,117 @@ describe('mkRightColDefs — column order LTP→Chg%→Lots→Qty→Avg→P.Clos
   });
 });
 
+// ---------------------------------------------------------------------------
+// Model Price column (2026-12-03) — new column inserted right after Lots.
+// `PositionRow.model_price` (backend/api/schemas.py) is the raw per-leg
+// model-derived fair value from the frozen-vol Black-Scholes/Black-76
+// reprice (the same reprice that produces `model_day_pnl`). Not yet landed
+// on the backend at the time this column shipped — read defensively.
+// ---------------------------------------------------------------------------
+
+describe('mkRightColDefs — model_price column (2026-12-03)', () => {
+  it('model_price column appears immediately after lots', () => {
+    const cols = mkRightColDefs(makeOpts());
+    const lotsIdx  = cols.findIndex(c => c.colId === 'lots');
+    const modelIdx = cols.findIndex(c => c.colId === 'model_price');
+    expect(lotsIdx,  'lots column not found').not.toBe(-1);
+    expect(modelIdx, 'model_price column not found').not.toBe(-1);
+    expect(modelIdx).toBe(lotsIdx + 1);
+  });
+
+  it('headerName is "Model" with a tooltip naming the reprice', () => {
+    const cols = mkRightColDefs(makeOpts());
+    const col = cols.find(c => c.colId === 'model_price');
+    expect(col.headerName).toBe('Model');
+    expect(col.headerTooltip).toMatch(/Black-Scholes|Black-76/);
+  });
+
+  it('valueFormatter renders "—" for null/undefined (never a fabricated 0) — a pure-equity row or an unresolved reprice', () => {
+    const opts = makeOpts();
+    const cols = mkRightColDefs(opts);
+    const col = cols.find(c => c.colId === 'model_price');
+    // numFmt stub here mirrors MarketPulse.svelte's real numFmt
+    // (`value == null ? '—' : priceFmt(value)`), not the generic
+    // `String(p.value)` stub makeOpts() uses elsewhere in this file.
+    const numFmt = ({ value }) => value == null ? '—' : String(value);
+    const col2 = mkRightColDefs({ ...opts, numFmt }).find(c => c.colId === 'model_price');
+    expect(col2.valueFormatter({ data: {}, value: null })).toBe('—');
+    expect(col2.valueFormatter({ data: {}, value: undefined })).toBe('—');
+  });
+
+  it('valueFormatter renders a real value via numFmt (never zero-filled)', () => {
+    const numFmt = ({ value }) => value == null ? '—' : String(value);
+    const cols = mkRightColDefs({ ...makeOpts(), numFmt });
+    const col = cols.find(c => c.colId === 'model_price');
+    expect(col.valueFormatter({ data: {}, value: 123.45 })).toBe('123.45');
+  });
+
+  it('valueFormatter blanks on a TOTAL row (summing a model price across accounts/legs is not meaningful), matching avg_combined/P.Close', () => {
+    const numFmt = ({ value }) => value == null ? '—' : String(value);
+    const cols = mkRightColDefs({ ...makeOpts(), numFmt });
+    const col = cols.find(c => c.colId === 'model_price');
+    expect(col.valueFormatter({ data: { _isTotal: true }, value: 999 })).toBe('');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// mergePositionRows field pass-through — model_price must survive from the
+// raw broker row onto the unified Pulse row (not dropped by a field
+// whitelist, and never summed across a same-symbol multi-product merge).
+// ---------------------------------------------------------------------------
+
+describe('mergePositionRows — model_price pass-through (2026-12-03)', () => {
+  function _ctx() {
+    return {
+      snapOf: () => null,
+      getInst: () => null,
+      baseDayPnlForPosition: () => 0,
+    };
+  }
+
+  it('carries a real model_price value from the raw row onto the unified row', () => {
+    const byKey = {};
+    const raw = {
+      symbol: 'NIFTY26DEC25000CE', tradingsymbol: 'NIFTY26DEC25000CE',
+      exchange: 'NFO', account: 'ZG0790', quantity: 75, average_price: 100,
+      model_price: 123.45,
+    };
+    mergePositionRows(byKey, [raw], true, {}, _ctx());
+    const row = Object.values(byKey)[0];
+    expect(row, 'merged row not found').toBeTruthy();
+    expect(row.model_price).toBe(123.45);
+  });
+
+  it('a null/absent model_price on the raw row never clobbers an already-set value with null', () => {
+    const byKey = {};
+    const ctx = _ctx();
+    const legA = {
+      symbol: 'NIFTY26DEC25000CE', tradingsymbol: 'NIFTY26DEC25000CE',
+      exchange: 'NFO', account: 'ZG0790', quantity: 75, average_price: 100,
+      model_price: 123.45,
+    };
+    const legB = {
+      symbol: 'NIFTY26DEC25000CE', tradingsymbol: 'NIFTY26DEC25000CE',
+      exchange: 'NFO', account: 'ZG0790', quantity: 75, average_price: 100,
+      model_price: null,
+    };
+    mergePositionRows(byKey, [legA, legB], true, {}, ctx);
+    const row = Object.values(byKey)[0];
+    expect(row.model_price).toBe(123.45);
+  });
+
+  it('stays undefined (never a fabricated 0) when the raw row carries no model_price at all', () => {
+    const byKey = {};
+    const raw = {
+      symbol: 'RELIANCE', tradingsymbol: 'RELIANCE',
+      exchange: 'NSE', account: 'ZG0790', quantity: 10, average_price: 2500,
+    };
+    mergePositionRows(byKey, [raw], true, {}, _ctx());
+    const row = Object.values(byKey)[0];
+    expect(row.model_price).toBeUndefined();
+  });
+});
+
 describe('dirCls helper', () => {
   it('returns cell-pos for positive values', () => {
     expect(dirCls(1)).toBe('cell-pos');
@@ -1296,11 +1407,18 @@ describe('mkCaptPctCol — lifetime P&L as a % of theoretical Exp P&L ("Capt %")
     expect(defs.find((d) => d.colId === 'capt_pct')).toBeUndefined();
   });
 
-  it('is present in mkRightColDefs, right after pnl_pct, when getExpPnlForRow IS supplied', () => {
+  it('is present in mkRightColDefs, right after extrinsic, when getExpPnlForRow IS supplied (2026-12-03 reorder)', () => {
+    // Exp P&L / Extrinsic / Capt % now form one cluster placed after
+    // pnl_per_share (not interleaved with pnl_pct) — see the reorder
+    // comment in mkRightColDefs itself. Capt % is the LAST of the three.
     const defs = mkRightColDefs({ ...makeOpts(), getExpPnlForRow: () => ({ exp_pnl: null, extrinsic: null }) });
-    const pnlPctIdx = defs.findIndex((d) => d.colId === 'pnl_pct');
+    const pnlPerShareIdx = defs.findIndex((d) => d.colId === 'pnl_per_share');
+    const expPnlIdx = defs.findIndex((d) => d.colId === 'exp_pnl');
+    const extrinsicIdx = defs.findIndex((d) => d.colId === 'extrinsic');
     const captPctIdx = defs.findIndex((d) => d.colId === 'capt_pct');
-    expect(pnlPctIdx).toBeGreaterThanOrEqual(0);
-    expect(captPctIdx).toBe(pnlPctIdx + 1);
+    expect(pnlPerShareIdx).toBeGreaterThanOrEqual(0);
+    expect(expPnlIdx).toBe(pnlPerShareIdx + 1);
+    expect(extrinsicIdx).toBe(expPnlIdx + 1);
+    expect(captPctIdx).toBe(extrinsicIdx + 1);
   });
 });

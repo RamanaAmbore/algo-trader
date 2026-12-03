@@ -682,6 +682,20 @@ export function mkRightColDefs({
       valueGetter: (p) => lotsForRow(p.data),
       valueFormatter: ({ value }) => fmtLots(value),
       headerTooltip: 'Qty in F&O lot units. Holdings on F&O underlyings use the underlying lot; option / futures positions use the contract lot. Cash equity + non-F&O rows read 0.' },
+    // Model Price (2026-12-03) — raw per-leg model-derived fair value from
+    // the frozen-vol Black-Scholes/Black-76 reprice (same repricing that
+    // produces `model_day_pnl`; this is the raw price, not the delta).
+    // `PositionRow.model_price` (backend/api/schemas.py) is null for a
+    // pure-equity/holdings row (no F&O leg to reprice) and for an F&O leg
+    // the backend's reprice couldn't resolve this cycle — never zero-filled.
+    // `_isTotal` guard matches avg_combined/prevCol: summing a model price
+    // across accounts/legs isn't meaningful.
+    { field: 'model_price', headerName: 'Model', colId: 'model_price',
+      width: 68, minWidth: 60, maxWidth: 90,
+      type: 'numericColumn', headerClass: numericHdr,
+      cellClass: `${RA} cell-muted`,
+      valueFormatter: (p) => (p.data?._isTotal) ? '' : numFmt({ value: p.value }),
+      headerTooltip: 'Model-derived fair value (frozen-vol Black-Scholes/Black-76 reprice) — options and futures only.' },
     { field: 'qty_net', headerName: 'Qty', width: 56, colId: 'qty_net',
       type: 'numericColumn', headerClass: numericHdr,
       cellClass: RA,
@@ -727,20 +741,28 @@ export function mkRightColDefs({
       type: 'numericColumn', headerClass: numericHdr,
       cellClass: (p) => pnlCellClass(p, 'pnl'),
       valueFormatter: aggFmtGrid },
-    ...(getExpPnlForRow ? [mkExpPnlCol(getExpPnlForRow, { RA: /** @type {string} */ (RA), numericHdr }), mkExtrinsicCol(getExpPnlForRow, { RA: /** @type {string} */ (RA), numericHdr })] : []),
     { field: 'pnl_pct', headerName: 'P&L %', colId: 'pnl_pct',
       width: 64, type: 'numericColumn', headerClass: numericHdr,
       cellClass: (p) => `${RA} ${dirCls(p.value)}`,
       valueGetter: _pnlPctValueGetter,
       valueFormatter: pctFmtGrid,
       headerTooltip: 'P&L as % of cost basis.' },
-    ...(getExpPnlForRow ? [mkCaptPctCol(getExpPnlForRow, { RA: /** @type {string} */ (RA), numericHdr })] : []),
     { field: 'pnl_per_share', headerName: 'P&L/sh', colId: 'pnl_per_share',
       width: 78, minWidth: 60, maxWidth: 96,
       type: 'numericColumn', headerClass: numericHdr,
       cellClass: (p) => pnlCellClass(p, 'pnl_per_share'),
       valueFormatter: aggFmtGrid,
       headerTooltip: 'P&L per share — live LTP minus average cost (holdings only).' },
+    // Exp P&L / Extrinsic / Capt % cluster — grouped together (2026-12-03
+    // reorder) rather than interleaved with P&L %/P&L per-sh, and in THIS
+    // order (Extrinsic before Capt %) to match the derivatives Legs grid's
+    // own column order exactly (that grid previously had Capt % before
+    // Extrinsic — the two surfaces disagreed; both now match).
+    ...(getExpPnlForRow ? [
+      mkExpPnlCol(getExpPnlForRow, { RA: /** @type {string} */ (RA), numericHdr }),
+      mkExtrinsicCol(getExpPnlForRow, { RA: /** @type {string} */ (RA), numericHdr }),
+      mkCaptPctCol(getExpPnlForRow, { RA: /** @type {string} */ (RA), numericHdr }),
+    ] : []),
     { field: 'inv_val', headerName: 'Invested', colId: 'inv_val',
       width: 78, type: 'numericColumn', headerClass: numericHdr,
       cellClass: `${RA} cell-muted`,

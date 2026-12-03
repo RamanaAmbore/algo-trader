@@ -508,6 +508,13 @@ export function mergePositionRows(byKey, pos, includePos, cq, ctx) {
     row.is_orphan      = r.is_orphan === true;
     row.pair_group_key = r.pair_group_key ?? null;
     row.has_gtt        = r.has_gtt === true;
+    // model_price (2026-12-03) — raw per-leg model-derived fair value
+    // (`PositionRow.model_price`, backend/api/schemas.py). A pure price
+    // field (not amount-shaped), so it is never summed across a merged
+    // multi-product row — latest non-null leg wins, matching `product`'s
+    // own "never guess, take what agrees" spirit without the ambiguity
+    // check (every leg of the same symbol+account prices identically).
+    if (r.model_price != null) row.model_price = Number(r.model_price);
     // A composite-keyed lot-split piece is always single-account by
     // construction (account is baked into lookupKey), so the fields above
     // always take the single-account branch for it — propagate the split

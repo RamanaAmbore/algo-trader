@@ -26,9 +26,10 @@
  *   4. Reusable    — Legs grid's pnlPct/captPct read the exact same
  *                   legPnlPct/legCaptPct functions the column-sort
  *                   accessor (CAND_COLUMN_SPECS) also reads.
- *   5. UX          — header order (P&L → P&L % → Exp P&L → Capt % →
- *                   Extrinsic), tooltip text present, null-safe '—'
- *                   rendering verified structurally.
+ *   5. UX          — header order (P&L → P&L % → Exp P&L → Extrinsic →
+ *                   Capt %, swapped 2026-12-03 to match MarketPulse),
+ *                   tooltip text present, null-safe '—' rendering
+ *                   verified structurally.
  */
 
 import { test, expect } from '@playwright/test';
@@ -80,11 +81,20 @@ test('SSOT: Pulse\'s pre-existing pnl_pct column is unconditionally wired into m
 });
 
 test('SSOT: Capt % column is gated on getExpPnlForRow, same gate as Exp P&L/Extrinsic', () => {
+  // 2026-12-03 reorder: Exp P&L / Extrinsic / Capt % are now ONE combined
+  // conditional spread (grouped together after pnl_per_share), not two
+  // separate gated spreads — mkCaptPctCol is the third call in that array.
   const src = fs.readFileSync(PULSE_COLS_SRC_PATH, 'utf8');
-  expect(
-    src.includes("...(getExpPnlForRow ? [mkCaptPctCol(getExpPnlForRow"),
-    'mkCaptPctCol must be spread in behind the same getExpPnlForRow gate mkExpPnlCol/mkExtrinsicCol use'
-  ).toBe(true);
+  const fnIdx = src.indexOf('export function mkRightColDefs(');
+  const fnEnd = src.indexOf('\n}', src.indexOf('return', fnIdx));
+  const body = src.slice(fnIdx, fnEnd);
+  const spreadIdx = body.indexOf('...(getExpPnlForRow ? [');
+  expect(spreadIdx, 'the combined getExpPnlForRow spread must exist').toBeGreaterThan(-1);
+  const spreadEnd = body.indexOf('] : [])', spreadIdx);
+  const spreadBlock = body.slice(spreadIdx, spreadEnd);
+  expect(spreadBlock.includes('mkExpPnlCol('), 'mkExpPnlCol must be in the combined spread').toBe(true);
+  expect(spreadBlock.includes('mkExtrinsicCol('), 'mkExtrinsicCol must be in the combined spread').toBe(true);
+  expect(spreadBlock.includes('mkCaptPctCol('), 'mkCaptPctCol must be in the combined spread').toBe(true);
 });
 
 test('SSOT: derivatives Legs grid CAND_COLUMN_SPECS has pnlPct/captPct, reading legPnlPct/legCaptPct', () => {
@@ -110,7 +120,7 @@ test('Stale code: no second, independently-derived pnl÷cost-basis formula lives
   expect(rowSrc.includes('pnl / expPnl'), 'no inline pnl/expPnl duplicate formula').toBe(false);
 });
 
-test('UX: header order is P&L → P&L % → Exp P&L → Capt % → Extrinsic', () => {
+test('UX: header order is P&L → P&L % → Exp P&L → Extrinsic → Capt % (swapped 2026-12-03 to match MarketPulse)', () => {
   const src = fs.readFileSync(PAGE_SRC_PATH, 'utf8');
   const headrowIdx = src.indexOf('<div class="cand-headrow">');
   const headrowEnd = src.indexOf('</div>', headrowIdx);
@@ -119,19 +129,19 @@ test('UX: header order is P&L → P&L % → Exp P&L → Capt % → Extrinsic', (
   const pnlIdx     = headrow.indexOf("P&amp;L{@render _candSortGlyph('pnl')}");
   const pnlPctIdx  = headrow.indexOf("P&amp;L %{@render _candSortGlyph('pnlPct')}");
   const expPnlIdx  = headrow.indexOf("Exp P&amp;L{@render _candSortGlyph('expPnl')}");
-  const captPctIdx = headrow.indexOf("Capt %{@render _candSortGlyph('captPct')}");
   const extrIdx    = headrow.indexOf("Extrinsic{@render _candSortGlyph('extrinsic')}");
+  const captPctIdx = headrow.indexOf("Capt %{@render _candSortGlyph('captPct')}");
 
-  for (const [name, idx] of [['pnl', pnlIdx], ['pnlPct', pnlPctIdx], ['expPnl', expPnlIdx], ['captPct', captPctIdx], ['extrinsic', extrIdx]]) {
+  for (const [name, idx] of [['pnl', pnlIdx], ['pnlPct', pnlPctIdx], ['expPnl', expPnlIdx], ['extrinsic', extrIdx], ['captPct', captPctIdx]]) {
     expect(idx, `${name} header must be present in .cand-headrow`).toBeGreaterThan(-1);
   }
   expect(pnlIdx).toBeLessThan(pnlPctIdx);
   expect(pnlPctIdx).toBeLessThan(expPnlIdx);
-  expect(expPnlIdx).toBeLessThan(captPctIdx);
-  expect(captPctIdx).toBeLessThan(extrIdx);
+  expect(expPnlIdx).toBeLessThan(extrIdx);
+  expect(extrIdx).toBeLessThan(captPctIdx);
 });
 
-test('SSOT: grid-template-columns carries exactly 23 tracks (21 original + pnlPct + captPct)', () => {
+test('SSOT: grid-template-columns carries exactly 24 tracks (21 original + pnlPct + captPct + modelPrice, 2026-12-03)', () => {
   const src = fs.readFileSync(PAGE_SRC_PATH, 'utf8');
   const idx = src.indexOf('.cand-grid {\n    display: grid;');
   expect(idx, 'main .cand-grid rule (with display:grid) must exist').toBeGreaterThan(0);
@@ -146,7 +156,8 @@ test('SSOT: grid-template-columns carries exactly 23 tracks (21 original + pnlPc
   // (pos-state column) — matches the hand-authored comment list exactly.
   expect(decl.includes('/* pnl % - lifetime P&L as % of cost basis */'), 'pnl % track comment must be present').toBe(true);
   expect(decl.includes('/* capt % - pnl as % of exp pnl */'), 'capt % track comment must be present').toBe(true);
-  expect(trackCount, `expected 23 grid tracks, found ${trackCount}`).toBe(23);
+  expect(decl.includes('/* model price (2026-12-03)'), 'model price track comment must be present').toBe(true);
+  expect(trackCount, `expected 24 grid tracks, found ${trackCount}`).toBe(24);
 });
 
 // ── 2. Live/mocked-browser assertions — Derivatives Legs grid ──────────────
@@ -255,8 +266,8 @@ test.describe('Derivatives Legs grid — P&L % and Capt % columns', () => {
     expect(pnlIdx).toBeGreaterThan(-1);
     expect(pnlPctIdx).toBeGreaterThan(pnlIdx);
     expect(expPnlIdx).toBeGreaterThan(pnlPctIdx);
-    expect(captPctIdx).toBeGreaterThan(expPnlIdx);
-    expect(extrIdx).toBeGreaterThan(captPctIdx);
+    expect(extrIdx).toBeGreaterThan(expPnlIdx);
+    expect(captPctIdx).toBeGreaterThan(extrIdx);
   });
 
   test('CE leg row renders P&L % = 5.00% (pnl=500 ÷ |avg 200 × qty 50| × 100), deterministic from the mock', async ({ page }) => {
@@ -264,16 +275,29 @@ test.describe('Derivatives Legs grid — P&L % and Capt % columns', () => {
     await _mockEndpoints(page);
     await page.goto(DERIV_URL, { waitUntil: 'domcontentloaded' });
 
-    // The real (non-anchor, non-total) leg row for the CE symbol.
-    const legRow = page.locator('.cand-body-rows > .cand-row:not(.cand-row-underlying-anchor):not(.cand-row-total)').first();
+    // The real (non-anchor, non-total) leg row for the CE symbol — matched
+    // by its own strike/type text, not `.first()`. The default 'legs'
+    // sort is strike-ascending, so the PE leg (strike 24000) genuinely
+    // renders before the CE leg (strike 25000) — `.first()` silently
+    // targeted the wrong row (a PRE-EXISTING fragility this fix removes,
+    // surfaced — not introduced — by the 2026-12-03 Model Price reorder
+    // below, since the resulting index shift is what made the wrong
+    // row's accidentally-coincidental values stop lining up).
+    const legRow = page.locator('.cand-body-rows > .cand-row:not(.cand-row-underlying-anchor):not(.cand-row-total)')
+      .filter({ hasText: '25000-CE' });
     await expect(legRow).toBeVisible({ timeout: 15_000 });
 
-    // Direct-child <span> indexing (checkbox is an <input>, not counted):
-    // 0 state, 1 symbol, 2 ltp, 3 chg%, 4 lots, 5 qty, 6 onqty, 7 avg,
-    // 8 pclose, 9 daypnl, 10 pnl, 11 pnlPct, 12 expPnl, 13 captPct, 14 extrinsic.
-    const pnlCell    = legRow.locator('> span').nth(10);
-    const pnlPctCell = legRow.locator('> span').nth(11);
-    const captPctCell = legRow.locator('> span').nth(13);
+    // Direct-child <span> indexing on the default 'legs' tab (no state
+    // cell — that track is removed from layout entirely in this mode):
+    // 0 checkbox wrapper, 1 symbol, 2 account, 3 ltp, 4 chg%, 5 lots,
+    // 6 model price (2026-12-03, NEW), 7 qty, 8 onqty, 9 avg, 10 pclose,
+    // 11 daypnl, 12 pnl, 13 pnlPct, 14 expPnl, 15 extrinsic, 16 captPct
+    // (extrinsic/captPct swapped 2026-12-03 — see the header-order test
+    // above). Verified empirically against the live rendered DOM, not
+    // hand-counted alone.
+    const pnlCell    = legRow.locator('> span').nth(12);
+    const pnlPctCell = legRow.locator('> span').nth(13);
+    const captPctCell = legRow.locator('> span').nth(16);
 
     await expect(pnlCell).toContainText('500');
     await expect(pnlPctCell).toHaveText('5.00%');
@@ -286,21 +310,28 @@ test.describe('Derivatives Legs grid — P&L % and Capt % columns', () => {
     expect(captText === '—' || /^-?\d[\d,]*\.\d{2}%$/.test(captText), `Capt % cell text "${captText}" must be '—' or a formatted percentage`).toBe(true);
   });
 
-  test('TOTAL row keeps P&L at the same span index (11, unshifted) — new blank P&L %/Capt % spacer cells inserted after it, not before', async ({ page }) => {
+  test('TOTAL row P&L cell shifts to span index 12 after the Model Price insertion (2026-12-03); 23 direct <span> children on the default \'legs\' tab', async ({ page }) => {
     await loginAsAdmin(page);
     await _mockEndpoints(page);
     await page.goto(DERIV_URL, { waitUntil: 'domcontentloaded' });
 
     const totalRow = page.locator('.cand-row.cand-row-total');
     await expect(totalRow).toBeVisible({ timeout: 15_000 });
-    // Regression guard for derivatives_legs_underlying_anchor.spec.js's own
-    // pre-existing assertion (`nth(11)` = pnl, value 800 = 500+300) — must
-    // still hold after inserting the two new columns.
-    const pnlCell = totalRow.locator('> span').nth(11);
+    // Default tab is 'legs' (no state-track filler span) — 0 pin-cb, 1
+    // TOTAL label, 2 acct (blank), 3 ltp, 4 chg%, 5 lots, 6 model price
+    // (2026-12-03, NEW, blank), 7 qty, 8 onqty, 9 avg, 10 pclose, 11 day
+    // pnl, 12 pnl, 13 pnlPct (blank), 14 expPnl, 15 extrinsic (swapped
+    // before capt %, 2026-12-03), 16 capt % (blank), 17 iv (blank),
+    // 18 delta, 19 gamma, 20 theta, 21 vega, 22 ev (blank) = 23 total.
+    // This mock's day_pnl and pnl totals both evaluate to 800, so a bare
+    // text match on '800' alone can't distinguish the two cells —
+    // asserting the exact index is the only way this test actually pins
+    // the pnl cell rather than accidentally passing against its neighbour.
+    const pnlCell = totalRow.locator('> span').nth(12);
     await expect(pnlCell).toContainText('800');
 
     const spanCount = await totalRow.locator('> span').count();
-    expect(spanCount, 'TOTAL row must carry 23 direct <span> children (21 original + 2 new)').toBe(23);
+    expect(spanCount, 'TOTAL row must carry 23 direct <span> children on the \'legs\' tab (22 previous + 1 new Model Price blank)').toBe(23);
   });
 });
 

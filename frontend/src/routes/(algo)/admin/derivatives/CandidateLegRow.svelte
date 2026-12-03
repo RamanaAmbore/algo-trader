@@ -654,6 +654,12 @@
   {:else}
     <span class="num">{fmtLots(legLotsValue(c, strategy))}</span>
   {/if}
+  <!-- Model Price (2026-12-03) — raw per-leg model-derived fair value
+       (`c.model_price`, PositionRow.model_price, backend/api/schemas.py).
+       Null for equity rows and whenever the backend's frozen-vol reprice
+       couldn't resolve this cycle — same bare-field null-guard pattern as
+       `c.prev_close` two cells below. -->
+  <span class="num cell-muted">{c.model_price != null ? priceFmt(Number(c.model_price)) : '—'}</span>
   {#if isClosed}
     <span class="num cell-flat">0</span>
   {:else if pendingQty > 0}
@@ -689,13 +695,14 @@
         title="P&L if expired now at spot. Intrinsic value minus cost basis × qty.">
     {_expPnlLeg == null ? '—' : aggCompact(_expPnlLeg)}
   </span>
-  <span class="num {captPct == null ? 'cell-flat' : captPct > 0 ? 'cell-pos' : captPct < 0 ? 'cell-neg' : 'cell-flat'}"
-        title="Lifetime P&L as a % of theoretical Exp P&L — how much of the eventual payoff has been captured so far.">
-    {captPct == null ? '—' : pctFmt(captPct) + '%'}
-  </span>
+  <!-- Extrinsic/Capt % swapped (2026-12-03) — matches the header's new order. -->
   <span class="num tf-cell cand-pnl {_extrinsicLeg == null ? 'cell-flat' : _extrinsicLeg > 0 ? 'cell-pos' : _extrinsicLeg < 0 ? 'cell-neg' : 'cell-flat'}"
         title="Extrinsic value in P&L terms — Exp P&L minus (ltp−avg)×qty. Positive = paid/received more than current mark-to-market.">
     {_extrinsicLeg == null ? '—' : aggCompact(_extrinsicLeg)}
+  </span>
+  <span class="num {captPct == null ? 'cell-flat' : captPct > 0 ? 'cell-pos' : captPct < 0 ? 'cell-neg' : 'cell-flat'}"
+        title="Lifetime P&L as a % of theoretical Exp P&L — how much of the eventual payoff has been captured so far.">
+    {captPct == null ? '—' : pctFmt(captPct) + '%'}
   </span>
   <span class="num">{lg ? pctFmt(lg.iv * 100) + '%' : '—'}</span>
   <span class="num">{lg ? pctFmt(lg.greeks.delta) : '—'}</span>

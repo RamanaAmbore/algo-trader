@@ -271,4 +271,37 @@ test.describe('/pulse — column order: Chg % before Close', () => {
     }
   });
 
+  // ── 6. UX: Positions grid — "Model" header renders immediately after
+  //    "Lots" (2026-12-03 reorder, new Model Price column) ────────────────
+  test('6. UX: Positions grid header order has Model immediately after Lots', async ({ page }) => {
+    test.setTimeout(90_000);
+    const vp = page.viewportSize();
+    if (vp && vp.width < 1000) { test.skip(); return; }
+
+    await gotoWithAuth(page);
+    await page.waitForSelector('.ag-theme-algo .ag-header-cell', { state: 'visible', timeout: 30_000 });
+    await page.waitForTimeout(4000);
+
+    const result = await page.evaluate(() => {
+      const section = document.querySelector('.mp-bucket-positions');
+      const grid = section?.querySelector('.ag-theme-algo.bucket-grid');
+      if (!grid) return null;
+      const texts = Array.from(grid.querySelectorAll('.ag-header-cell'))
+        .map(h => (h.querySelector('.ag-header-cell-text')?.textContent ?? '').trim())
+        .filter(Boolean);
+      return { texts, lotsIdx: texts.indexOf('Lots'), modelIdx: texts.indexOf('Model') };
+    });
+
+    if (!result) {
+      console.warn('WARN: Positions grid not found — account may carry no positions.');
+      return;
+    }
+    console.log(`Positions grid headers: [${result.texts.join(', ')}]`);
+    if (result.lotsIdx === -1 || result.modelIdx === -1) {
+      console.warn('WARN: Lots or Model header missing — grid may be empty.');
+      return;
+    }
+    expect(result.modelIdx, 'Model header must immediately follow Lots').toBe(result.lotsIdx + 1);
+  });
+
 });

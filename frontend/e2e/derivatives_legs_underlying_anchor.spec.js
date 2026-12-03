@@ -168,10 +168,11 @@ test.describe('Derivatives Legs grid — underlying-anchor row (sync with Positi
 
     const totalRow = page.locator('.cand-row.cand-row-total');
     await expect(totalRow).toBeVisible({ timeout: 15_000 });
-    // P&L TOTAL cell is the 12th span (index 11) per the grid's fixed
-    // column order — matches the existing TOTAL-row convention used by
-    // derivatives_total_expclose.spec.js.
-    const pnlCell = totalRow.locator('> span').nth(11);
+    // P&L TOTAL cell is span index 13 on 'Paired' (shifted from 11 by the
+    // 2026-12-03 Model Price column insertion — one new blank track
+    // between Lots and Qty) — matches the existing TOTAL-row convention
+    // used by derivatives_total_expclose.spec.js, updated in lockstep.
+    const pnlCell = totalRow.locator('> span').nth(13);
     await expect(pnlCell).toContainText('800');
   });
 
