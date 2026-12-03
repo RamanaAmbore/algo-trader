@@ -1440,10 +1440,29 @@ async def _ticket_handle_live_place_error(
         _REJECTION_THRESHOLD, _record_rejection, _maybe_send_breaker_alert,
         _broker_for, ChaseConfirmTimeout,
     )
-    from backend.shared.helpers.utils import mask_account
+    from backend.shared.helpers.utils import mask_account, mask_account_in_text
 
     masked_acct = mask_account(account)
     kite_msg = str(e)
+    # 2026-12 audit fix — in conn_service cutover mode (RAMBOQ_USE_CONN_SERVICE=1),
+    # RemoteBroker._call() embeds the raw account code directly into its
+    # exception text for EVERY RPC method, including `place_order`
+    # (f"{self._account}.{method} failed: ..." / f"conn_service unreachable
+    # for {self._account}.{method}: ..." — see remote_broker.py). `str(e)`
+    # above can therefore carry an unmasked broker account code straight
+    # through to this HTTP 400 response. Mask ONCE, before truncation (a
+    # raw code can straddle a `[:N]` slice boundary and survive half-cut),
+    # and feed the masked copy into `diagnose_live_failure` so its own
+    # `orig = f" Original: {kite_error[:200]}"` echo — which otherwise
+    # carries a second, independent raw copy — is masked at the source
+    # too. The raw `kite_msg` is deliberately left untouched for every
+    # other consumer below (logger, failure alert, manual-event record,
+    # breaker alert) — those already mask downstream (central log filter /
+    # `order_failure_messages()`), and re-masking an already-masked string
+    # there would be a no-op at best, per the "double-mask guard" in
+    # CLAUDE.md, so leaving them on the raw value is the safer, consistent
+    # choice.
+    masked_kite_msg = mask_account_in_text(kite_msg) or kite_msg
     # 2026-10-23 audit fix (O8) — a ChaseConfirmTimeout is a CLIENT-SIDE
     # confirm-window timeout (`_start_live_chase`'s `asyncio.wait_for`),
     # not a genuine broker rejection — the order may have actually
@@ -1482,7 +1501,7 @@ async def _ticket_handle_live_place_error(
         # correct — acceptable, since this flag only ever adds
         # explanatory text and never loosens a real gate.
         diag = await diagnose_live_failure(
-            _broker_for(account), diag_order, kite_msg,
+            _broker_for(account), diag_order, masked_kite_msg,
             is_close=(
                 data.exchange in _FO_EXCHANGES
                 and getattr(data, "intent", None) == "close"
@@ -1507,7 +1526,7 @@ async def _ticket_handle_live_place_error(
                                        kite_msg[:200])
     raise HTTPException(
         status_code=400,
-        detail=f"{kite_msg} ({diag})"[:400],
+        detail=f"{masked_kite_msg} ({diag})"[:400],
     )
 
 
