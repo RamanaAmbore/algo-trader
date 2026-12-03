@@ -8672,14 +8672,25 @@
   .byund-scroll::-webkit-scrollbar { height: 10px; width: 10px; }
   /* Operator (2026-12-02): "the horizontal scroll bar width can be lower
      on mobile consistently" — `height` is the thickness of a horizontal
-     `::-webkit-scrollbar` (not `width`, which governs a vertical one;
-     `.byund-scroll` only ever scrolls horizontally, so `width` is unused
-     here regardless). Same 4px value as the admin-shell ambient rule
+     `::-webkit-scrollbar`. Same 4px value as the admin-shell ambient rule
      ((algo)/+layout.svelte) and `.ag-theme-ramboq`'s horizontal spacers
      (app.css) at this same breakpoint, so every horizontal scrollbar in
-     the app reads at one consistent mobile thickness. */
+     the app reads at one consistent mobile thickness.
+     Fixed 2026-12-03 (operator-reported: "vertical scroll bar width is
+     not in sync with horizontal... for some grids") — the mobile rule
+     only reset `height`, so `width` (vertical thickness) fell through to
+     this selector's OWN desktop rule above (10px), not the 4px ambient
+     mobile value — even though `.cand-scroll`'s sibling mobile rule
+     already set both. A Svelte component-scoping class makes this
+     selector MORE specific than the ambient `:global(.algo-content
+     ::-webkit-scrollbar)` rule, so the ambient mobile override never
+     actually reached this element for the property it didn't touch.
+     `width` is set here unconditionally for the same reason `.cand-
+     scroll` already does: never leave a property this selector's own
+     desktop rule declares unset at a narrower breakpoint, even if this
+     element is not expected to show a vertical scrollbar today. */
   @media (max-width: 640px) {
-    .byund-scroll::-webkit-scrollbar { height: 4px; }
+    .byund-scroll::-webkit-scrollbar { height: 4px; width: 4px; }
   }
   .byund-scroll::-webkit-scrollbar-track {
     background: rgba(15, 25, 45, 0.6);
