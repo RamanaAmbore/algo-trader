@@ -1025,11 +1025,14 @@ async def _preflight_check_margin(
             diag["available_margin"]   = None
             diag["margin_shortfall"]   = None
             if _leg_errors:
+                from backend.shared.helpers.utils import mask_account_in_text
+
                 err_text = _preflight_format_leg_errors(_leg_errors, limit=240)
-                diag["margin_check_inconclusive"] = err_text
+                masked_err_text = mask_account_in_text(err_text) or err_text
+                diag["margin_check_inconclusive"] = masked_err_text
                 logger.warning(
                     f"[PREFLIGHT] margin check inconclusive for "
-                    f"{account}/{symbol} (leg error: {err_text}) — NOT "
+                    f"{account}/{symbol} (leg error: {masked_err_text}) — NOT "
                     f"treated as a confirmed shortfall; skipping "
                     f"margin-shortfall gate, broker's own place_order "
                     f"remains the real backstop."

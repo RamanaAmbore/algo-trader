@@ -574,13 +574,16 @@ async def basket_order_handler(
                         "trigger_price":    float(leg.trigger_price or 0),
                     })
                 except Exception as _bk_pf_err:
+                    from backend.shared.helpers.utils import mask_account_in_text
+
+                    _bk_pf_err_text = mask_account_in_text(str(_bk_pf_err)) or str(_bk_pf_err)
                     logger.error(
                         "[BASKET-LIVE] preflight raised for acct=%s leg %d %s: %s",
-                        account, i, sym, _bk_pf_err,
+                        account, i, sym, _bk_pf_err_text,
                     )
                     leg_results.append(BasketLegResult(
                         leg_index=i, order_id=None, status="error",
-                        error=f"Preflight check failed: {str(_bk_pf_err)[:240]}",
+                        error=f"Preflight check failed: {_bk_pf_err_text[:240]}",
                     ))
                     continue
                 if not _bk_pf.get("ok"):

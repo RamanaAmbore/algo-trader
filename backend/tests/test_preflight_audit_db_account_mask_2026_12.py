@@ -317,3 +317,66 @@ class TestUnknownAccountMessageLeftUnmasked:
         # is exactly what the client itself sent, nothing more.
         assert 'account = (data.account or "").strip()' in src
         assert "Unknown account: {account}" in src
+
+
+class TestPreflightCheckMarginLegErrorAccountMasking:
+    """2026-12 follow-up — a FOURTH leak in this same chain, flagged (but
+    explicitly left out of scope) by the agent that fixed the three
+    items above.
+
+    `_preflight_check_margin`'s NON-exception leg-error path (when
+    `bm_res` is a real Dhan/Groww `basket_order_margins` return value
+    carrying a per-leg `error` string, as opposed to the
+    `_pf_mark_margin_inconclusive_for_raised_exception` sibling just
+    below it, which handles the case where the basket-margin CALL
+    ITSELF raised) had no masking call at all before assigning
+    `diag["margin_check_inconclusive"]` — which this function's own
+    docstring says "surfaces into the HTTP preflight response". A Dhan
+    error string can carry a numeric `client_id` (see CLAUDE.md's
+    "numeric Dhan client_id" masking-campaign entry)."""
+
+    @pytest.mark.asyncio
+    async def test_leg_error_text_never_leaks_raw_account(self):
+        from backend.api.algo.actions_preflight import _preflight_check_margin
+
+        bm_res = [{
+            "total": 0.0,
+            "error": (
+                f"{_RAW_ACCOUNT}.get_order_margin_details failed: "
+                f"unexpected keyword argument 'trading_symbol'"
+            ),
+            "raw": None,
+        }]
+
+        new_blockers, diag = await _preflight_check_margin(
+            bm_res, ({}, None), "equity", _RAW_ACCOUNT, "NIFTY26OCTFUT",
+            50, None,
+        )
+
+        assert new_blockers == []
+        inconclusive = diag.get("margin_check_inconclusive") or ""
+        assert _RAW_ACCOUNT not in inconclusive, (
+            f"raw broker account code leaked into "
+            f"diag['margin_check_inconclusive']: {inconclusive!r}"
+        )
+        assert mask_account(_RAW_ACCOUNT) in inconclusive
+
+    @pytest.mark.asyncio
+    async def test_message_without_account_code_passes_through_unchanged(self):
+        """A leg error carrying no account-shaped token is not mangled
+        by the mask pass, and still reaches the diagnostics dict."""
+        from backend.api.algo.actions_preflight import _preflight_check_margin
+
+        bm_res = [{
+            "total": 0.0,
+            "error": "unexpected keyword argument 'trading_symbol'",
+            "raw": None,
+        }]
+
+        _new_blockers, diag = await _preflight_check_margin(
+            bm_res, ({}, None), "equity", _RAW_ACCOUNT, "NIFTY26OCTFUT",
+            50, None,
+        )
+
+        inconclusive = diag.get("margin_check_inconclusive") or ""
+        assert "unexpected keyword argument 'trading_symbol'" in inconclusive
