@@ -1126,11 +1126,16 @@ const _marginTotal = $derived.by(() => {
 // session) freezes at the last computed value. Deliberately does NOT freeze
 // on `positionsStore.meta?.degraded` — per CLAUDE.md's "Cross-account
 // aggregates must not freeze on single-account degradation": the backend
-// already substitutes a stale account's own last-known-good row, and each
-// row's own `model_day_pnl` null already covers a genuinely gapped
-// leg (skipped from the sum below, never zero-filled). On every real poll
-// the computed result — including a legitimate `null` when zero rows have
-// a resolvable value (e.g. a pure-equity book) — overwrites the frozen
+// already substitutes a stale account's own last-known-good row. A gapped
+// F&O leg (null `model_day_pnl`, e.g. opened or closed earlier today with
+// no baseline yet) is no longer skipped — `sumModelDayPnl` falls back to
+// that leg's own ACTUAL market Day P&L so this aggregate roughly
+// reconciles with `positionsDayPnlStore.total` (P:1) instead of silently
+// under-reporting (operator decision, 2026-12-03; see `sumModelDayPnl`/
+// `modelDayPnlContribution` in nav.js). A non-F&O (equity) row still
+// contributes nothing — this pill is deliberately F&O-only. On every real
+// poll the computed result — including a legitimate `null` when zero rows
+// make a contribution (e.g. a pure-equity book) — overwrites the frozen
 // value; that is a confirmed state, not a gap.
 let _lastModelDayPnl = /** @type {number|null} */ (null);
 const _modelDayPnl = $derived.by(() => {
@@ -1202,10 +1207,12 @@ export const portfolioAggregates = {
   get todaysClosedRealizedByAccount(){ return _todaysClosedRealizedByAccount; },
   /** Portfolio-wide model Day P&L move (frozen-vol Black-Scholes/
    *  Black-76 reprice since this morning's baseline) — Σ each position
-   *  row's own `model_day_pnl` field (null-skipped per row; see
-   *  `sumModelDayPnl` in nav.js for the exact missing-vs-zero
-   *  semantics). null when no positions poll has ever landed THIS
-   *  session, or a real poll landed but zero rows had a resolvable value
+   *  row's own contribution via `modelDayPnlContribution` (nav.js): the
+   *  row's `model_day_pnl` when resolved, else (F&O rows only) that same
+   *  leg's own actual market Day P&L as a fallback (operator decision,
+   *  2026-12-03 — see `sumModelDayPnl`/`modelDayPnlContribution` in nav.js
+   *  for the exact semantics). null when no positions poll has ever landed
+   *  THIS session, or a real poll landed but zero rows made a contribution
    *  (e.g. a pure-equity book) — both render `—`, never `₹0`. Feeds
    *  PositionStrip's "Day Model P&L" node (2026-12-01; renamed
    *  from "Adjusted Market Change" 2026-12-02; relabeled from

@@ -7,6 +7,7 @@ import {
   baselineGapDayPnlSubstitute,
   aggregateDayPnlForPositions,
   sumModelDayPnl,
+  modelDayPnlContribution,
   navTotalRow,
   positionsPnlFiltered,
   dayChangePct,
@@ -306,9 +307,17 @@ describe('aggregateDayPnlForPositions', () => {
 // 2026-12-01 redesign: `PositionRow.model_day_pnl` now lives on each
 // position row (replacing a backend-cached, restart-fragile portfolio-wide
 // scalar). This helper is the SSOT summation `portfolioAggregates.
-// modelDayPnl` (portfolioStore.svelte.js) delegates to — "skip the
-// gapped leg, never zero-fill" per row, `null` (not `0`) only when ZERO
-// rows have a resolvable value.
+// modelDayPnl` (portfolioStore.svelte.js) delegates to. `null` (not `0`)
+// only when ZERO rows make a contribution.
+//
+// 2026-12-03 operator decision: a row with a null/unresolved
+// `model_day_pnl` is no longer unconditionally skipped. Per
+// `modelDayPnlContribution`'s own doc, an F&O row (`isFOSymbol`) falls
+// back to its own actual market Day P&L (`baseDayPnlForPosition`) so this
+// aggregate roughly reconciles with NavStrip P:1 instead of silently
+// under-reporting. A non-F&O (equity) row is unaffected by the fallback —
+// it still contributes nothing, preserving the "pure-equity book renders
+// null" contract tested below.
 
 describe('sumModelDayPnl', () => {
   it('(a) sums only rows with a real number, skipping null/undefined ones', () => {
@@ -384,6 +393,96 @@ describe('sumModelDayPnl', () => {
       { model_day_pnl: 250 },
     ]);
     expect(sumModelDayPnl(rows)).toBe(250);
+  });
+
+  // ── 2026-12-03 operator decision: F&O-scoped actual-Day-P&L fallback ──
+
+  it('(a) an F&O row with null model_day_pnl falls back to its own actual Day P&L (baseDayPnlForPosition)', () => {
+    const gappedLeg = {
+      tradingsymbol: 'NIFTY25DEC25000CE',
+      model_day_pnl: null,           // no model baseline yet (opened today)
+      realised: 0, unrealised: 1800, // baseDayPnlForPosition(gappedLeg) === 1800 (prev_settlement_pnl absent -> base 0)
+    };
+    expect(modelDayPnlContribution(gappedLeg)).toBe(baseDayPnlForPosition(gappedLeg));
+    expect(modelDayPnlContribution(gappedLeg)).toBe(1800);
+    expect(sumModelDayPnl([gappedLeg])).toBe(1800);
+  });
+
+  it('(a) the fallback value is the IDENTICAL baseDayPnlForPosition figure, including a non-zero base_pnl', () => {
+    const leg = {
+      tradingsymbol: 'BANKNIFTY25DEC50000PE',
+      model_day_pnl: undefined,       // field missing entirely (legacy cache)
+      realised: 500, unrealised: -300,
+      prev_settlement_pnl: 1000,
+    };
+    // currentTotalProfit = 500 + -300 = 200; day P&L = 200 - 1000 = -800
+    expect(baseDayPnlForPosition(leg)).toBe(-800);
+    expect(modelDayPnlContribution(leg)).toBe(-800);
+  });
+
+  it('(b) a non-F&O (equity) row with no model_day_pnl has no fallback — contributes nothing, excluded from the sum', () => {
+    // Equity has no model concept at all (this pill is F&O-only), so even
+    // though a real actual Day P&L IS resolvable for this row, it must NOT
+    // be pulled in — only an F&O row gets the fallback. Decided per the
+    // operator's framing ("SKIPS any F&O leg...") and the pill's own
+    // tooltip ("F&O-only ... Blind to equity P&L").
+    const equityRow = {
+      tradingsymbol: 'RELIANCE', exchange: 'NSE',
+      model_day_pnl: null,
+      realised: 0, unrealised: 5000, prev_settlement_pnl: 1000,
+    };
+    expect(modelDayPnlContribution(equityRow)).toBeNull();
+    expect(sumModelDayPnl([equityRow])).toBeNull();
+  });
+
+  it('(c) a row WITH a real model_day_pnl still uses that model value, unaffected by the fallback (regression guard)', () => {
+    const row = {
+      tradingsymbol: 'NIFTY25DEC25000CE',
+      model_day_pnl: 777,
+      realised: 0, unrealised: 999999, // would give a wildly different actual day P&L if (wrongly) used
+      prev_settlement_pnl: 0,
+    };
+    expect(modelDayPnlContribution(row)).toBe(777);
+    expect(sumModelDayPnl([row])).toBe(777);
+  });
+
+  it('(d) a mixed-row fixture: the aggregate now sums closer to (and here exactly matches, since every F&O leg falls back) P:1\'s own per-row actual Day P&L total, while the equity leg stays excluded', () => {
+    // realised+unrealised chosen so this leg's own ACTUAL day P&L (500)
+    // happens to equal its model value — isolates the remaining P1/P2 gap
+    // to exactly the excluded equity leg's contribution (asserted below).
+    const resolvedFo = { tradingsymbol: 'NIFTY25DEC25000CE', model_day_pnl: 500, realised: 0, unrealised: 500 };
+    const gappedFoOpenedToday = {
+      tradingsymbol: 'BANKNIFTY25DEC50000PE', model_day_pnl: null,
+      realised: 0, unrealised: 1200, // actual day P&L = 1200
+    };
+    const gappedFoClosedToday = {
+      tradingsymbol: 'CRUDEOIL25DECFUT', model_day_pnl: null,
+      realised: -400, unrealised: 0, // actual day P&L = -400
+    };
+    const equityRow = {
+      tradingsymbol: 'TCS', exchange: 'NSE', model_day_pnl: null,
+      realised: 0, unrealised: 9000, // actual Day P&L exists but must NOT contribute to P:2
+    };
+    const rows = [resolvedFo, gappedFoOpenedToday, gappedFoClosedToday, equityRow];
+
+    // P:1 (slot 1, NavStrip "Day Market P&L") sums EVERY row's actual Day
+    // P&L, including equity — this is the exact per-row formula
+    // portfolioStore.svelte.js's `_posTier2` applies for P:1.
+    const p1Total = rows.reduce((s, r) => s + baseDayPnlForPosition(r), 0); // 500+1200-400+9000 = 10300
+
+    // P:2 (this aggregate) sums: model value where resolved, else the F&O
+    // fallback, excluding the equity row entirely.
+    const p2Total = sumModelDayPnl(rows); // 500 + 1200 - 400 = 1300
+
+    expect(p2Total).toBe(500 + 1200 - 400);
+    // P:2 is closer to P:1 than the OLD skip-only behaviour would have
+    // been (which would have summed only `resolvedFo` -> 500, a gap of
+    // 9800 against P:1's 10300) — the fallback narrows that gap down to
+    // just the excluded equity leg's own actual contribution (9000),
+    // which is the one gap this fix deliberately leaves in place.
+    const oldSkipOnlyP2 = 500; // pre-fix behaviour: only resolvedFo counted
+    expect(Math.abs(p2Total - p1Total)).toBeLessThan(Math.abs(oldSkipOnlyP2 - p1Total));
+    expect(p1Total - p2Total).toBe(equityRow.unrealised); // the only remaining gap is the excluded equity leg
   });
 });
 

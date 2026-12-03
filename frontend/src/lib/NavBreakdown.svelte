@@ -42,6 +42,7 @@
   import { acctStyleVars } from '$lib/account';
   import { exportRowsToCsv } from '$lib/utils/csvExport.js';
   import { connStatus } from '$lib/stores';
+  import { modelDayPnlContribution } from '$lib/data/nav.js';
 
   /** @type {{
    *   accountFilter?: string[],
@@ -247,7 +248,14 @@
       // from the durable daily_book baseline — see CLAUDE.md's
       // "Theoretical Day P&L redesigned" entry), so a real per-account
       // breakdown is now possible.
-      const modelDayPnl = _sumResolved(rows.map(p => p?.model_day_pnl));
+      //
+      // `modelDayPnlContribution` (nav.js), not the raw per-row field read
+      // directly, so this popup's per-account/TOTAL figure stays IDENTICAL
+      // to the NavStrip pill's own `sumModelDayPnl()` — including the
+      // 2026-12-03 F&O-scoped actual-Day-P&L fallback for a row with no
+      // resolved model baseline yet. Reading that field directly here
+      // would silently diverge the popup from the pill it's meant to explain.
+      const modelDayPnl = _sumResolved(rows.map(p => modelDayPnlContribution(p)));
       return { account: acct, dayPnl, lifetimePnl, expiryPnl, modelDayPnl };
     });
   });

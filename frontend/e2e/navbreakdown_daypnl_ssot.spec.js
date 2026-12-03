@@ -247,16 +247,26 @@ test.describe('NavBreakdown P-slot — Day Model P&L grid column (2026-12-03)', 
     expect(headerOrder).toEqual(['Account', 'Day Market P&L', 'Day Model P&L', 'P&L', 'Expiry P&L']);
   });
 
-  test('_pByAcct computes modelDayPnl per account via the shared _sumResolved helper', () => {
+  // 2026-12-03: `_pByAcct` reads each row's contribution through the
+  // shared `modelDayPnlContribution()` helper (nav.js), not the raw
+  // `p?.model_day_pnl` field directly, so this popup's per-account figure
+  // can never silently diverge from the NavStrip pill's own
+  // `sumModelDayPnl()` — both apply the identical F&O-scoped
+  // actual-Day-P&L fallback for a row with no resolved model baseline yet.
+  test('_pByAcct computes modelDayPnl per account via the shared helpers (no raw-field re-derivation)', () => {
     const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
     expect(source).toMatch(/function _sumResolved\(values\)/);
+    expect(source).toMatch(/import \{ modelDayPnlContribution \} from '\$lib\/data\/nav\.js';/);
     const pByAcctStart = source.indexOf('const _pByAcct');
     const pByAcctEnd = source.indexOf('});', pByAcctStart);
     const pByAcctBlock = source.slice(pByAcctStart, pByAcctEnd);
-    expect(pByAcctBlock, '_pByAcct must compute modelDayPnl via _sumResolved').toMatch(
-      /modelDayPnl\s*=\s*_sumResolved\(rows\.map\(p\s*=>\s*p\?\.model_day_pnl\)\)/
+    expect(pByAcctBlock, '_pByAcct must compute modelDayPnl via _sumResolved+modelDayPnlContribution').toMatch(
+      /modelDayPnl\s*=\s*_sumResolved\(rows\.map\(p\s*=>\s*modelDayPnlContribution\(p\)\)\)/
     );
     expect(pByAcctBlock).toMatch(/modelDayPnl/);
+    // The raw per-row field must never be read directly here any more —
+    // that was the pre-2026-12-03 shape this test used to pin.
+    expect(pByAcctBlock).not.toMatch(/p\?\.model_day_pnl/);
   });
 
   test('_pTotal sums per-account modelDayPnl via the same shared helper (no double derivation)', () => {

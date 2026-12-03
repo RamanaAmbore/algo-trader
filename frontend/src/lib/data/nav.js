@@ -204,32 +204,75 @@ export function aggregateDayPnlForPositions(rows) {
 }
 
 /**
- * Portfolio-wide model Day P&L move — Σ `row.model_day_pnl`
- * across every row that carries a real resolvable number.
+ * Per-row contribution to the portfolio-wide model Day P&L aggregate.
  *
- * Per-row `model_day_pnl` (`PositionRow.model_day_pnl`, backend/
- * api/schemas.py) is `null` for a pure-equity row (the metric is F&O-only)
- * and for an F&O leg the backend's frozen-vol reprice couldn't resolve this
- * cycle (missing average_price, cold Greeks cache, etc.) — "skip the gapped
- * leg, never zero-fill" (CLAUDE.md's missing-vs-zero convention). A row
- * missing the field entirely (older cache, in-flight deploy) is treated the
- * same as an explicit null.
+ * Returns the row's own `model_day_pnl` (`PositionRow.model_day_pnl`,
+ * backend/api/schemas.py) when the backend's frozen-vol reprice resolved a
+ * real finite number for it this cycle.
  *
- * Returns `null`, not `0`, when ZERO rows have a resolvable value — e.g. a
+ * Operator decision (2026-12-03): a row missing `model_day_pnl` for a
+ * resolvable-in-principle reason — e.g. an F&O leg opened earlier today or
+ * closed earlier today, where no `prev_settlement_pnl`/baseline exists yet
+ * — is no longer silently dropped from the aggregate. For an F&O leg only
+ * (`isFOSymbol`), this falls back to that SAME leg's own ACTUAL market Day
+ * P&L via `baseDayPnlForPosition(r)` — the IDENTICAL SSOT formula/value
+ * NavStrip P:1 (`positionsDayPnlStore`/`portfolioStore.svelte.js`'s
+ * `_posTier2`) already sums for this exact row, never a re-derivation that
+ * could drift from it. This makes P:2 "roughly reconcile" with P:1 instead
+ * of silently under-reporting with no on-screen indicator — not an exact
+ * match, since a row WITH a resolved model value still uses the model
+ * figure (which legitimately differs from the actual market move by theta/
+ * vega bleed).
+ *
+ * A non-F&O (equity) row has no model concept at all — slot 2's own
+ * tooltip says "F&O only ... Blind to equity P&L" — so it is deliberately
+ * NOT given the actual-P&L fallback; it keeps contributing nothing,
+ * preserving the existing "pure-equity book renders `—`" contract (see
+ * `sumModelDayPnl`'s own doc below). Giving every row a fallback would
+ * make slot 2 for an equity-only book equal slot 1 exactly, silently
+ * contradicting that tooltip.
+ *
+ * Returns `null` when the row makes no contribution at all (non-F&O with
+ * no resolved model value, or a field missing entirely on an older cache/
+ * in-flight deploy).
+ *
+ * @param {{model_day_pnl?: number|null, tradingsymbol?: string|null, symbol?: string|null, realised?: number|null, unrealised?: number|null, pnl?: number|null, prev_settlement_pnl?: number|null, baseline_stale?: boolean|null}} r
+ * @returns {number|null}
+ */
+export function modelDayPnlContribution(r) {
+  const v = r?.model_day_pnl;
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  const sym = r?.tradingsymbol || r?.symbol;
+  if (!isFOSymbol(sym)) return null;
+  // baseDayPnlForPosition always returns a finite number (never null/NaN —
+  // every input is `Number(...) || 0`-guarded), so this branch never needs
+  // its own finiteness re-check.
+  return baseDayPnlForPosition(r);
+}
+
+/**
+ * Portfolio-wide model Day P&L move — Σ `modelDayPnlContribution(row)`
+ * across every row that makes a real contribution (see that function's own
+ * doc for the F&O-scoped actual-P&L fallback, 2026-12-03).
+ *
+ * A row missing the field entirely (older cache, in-flight deploy) is
+ * treated the same as an explicit null by `modelDayPnlContribution`.
+ *
+ * Returns `null`, not `0`, when ZERO rows make a contribution — e.g. a
  * pure-equity book, or an empty positions array. That is a confirmed state
  * ("no F&O leg to report"), not a gap, and callers must render it as `—`,
  * never `₹0` (same convention as `sumMarginAvail`/`sumLiveCashTotal` in
  * fundsAggregate.js). Returns the real summed `0` only when at least one
- * row resolved and the contributing values happen to net to zero.
+ * row contributed and the contributing values happen to net to zero.
  *
- * @param {Array<{model_day_pnl?: number|null}>|null|undefined} rows
+ * @param {Array<{model_day_pnl?: number|null, tradingsymbol?: string|null, symbol?: string|null}>|null|undefined} rows
  * @returns {number|null}
  */
 export function sumModelDayPnl(rows) {
   let sum = 0;
   let hadAny = false;
   for (const r of (rows ?? [])) {
-    const v = r?.model_day_pnl;
+    const v = modelDayPnlContribution(r);
     if (typeof v === 'number' && Number.isFinite(v)) {
       sum += v;
       hadAny = true;
