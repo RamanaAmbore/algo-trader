@@ -2072,9 +2072,15 @@
       cellRenderer: acctCellRenderer, cellStyle: acctCellStyle,
     },
     {
+      // 2026-12-03 — the current calendar month's row (buildFlatRows'
+      // own `isMtd` flag) relabels to "MTD" here at render time only;
+      // `value` (the raw 'YYYY-MM' key) is untouched, so sort/CSV/row-id
+      // all keep working off the real month. TOTAL's pinned row has no
+      // `isMtd` field, so `data?.isMtd` is undefined → falls through to
+      // `formatMonthLabel('')` → ''.
       field: 'month', headerName: 'Month', width: 72, minWidth: 72,
       cellClass: 'ag-col-fill', headerClass: 'ag-col-fill',
-      valueFormatter: ({ value }) => formatMonthLabel(value),
+      valueFormatter: ({ value, data }) => (data?.isMtd ? 'MTD' : formatMonthLabel(value)),
     },
     ...HIST_PNL_SEGMENTS.flatMap((seg) => [
       _histLeafCol(`${seg}_gross`, _HIST_SEG_HEADER[seg].gross),
@@ -2091,6 +2097,18 @@
    *  function already keys off `d.account === 'TOTAL'`. */
   const _histPinnedRows = $derived([_histTotalsRow]);
 
+  /** This grid's own `getRowClass` override (2026-12-03, MTD row) — the
+   *  shared page-level `getRowClass` (used by the Breakdown/Summary
+   *  grids) stays untouched; it has no `isMtd` field to read and its
+   *  pos-long/pos-short branch never applies here regardless. Appends
+   *  'hist-mtd-row' (CSS below) for the current month's row, a lighter
+   *  italic touch, deliberately NOT the bold/uppercase totals-row
+   *  treatment — "still accumulating", not "final". */
+  const _histGetRowClass = (params) => {
+    const base = getRowClass(params);
+    return params.data?.isMtd ? `${base} hist-mtd-row`.trim() : base;
+  };
+
   /** Lazy grid lifecycle — mirrors the `_pGrid`/`_mGrid`/… pattern in
    *  NavBreakdown.svelte: create once the element is bound, destroy +
    *  null the handle if the element goes away (e.g. `_canViewHistoricalPnl`
@@ -2104,12 +2122,9 @@
     }
     if (histPnlGrid) return;
     histPnlGrid = makeGrid(histPnlEl, _histColDefs, [], null, {
-      // Reuses the page's own shared `getRowClass` (defined above, by
-      // the Breakdown grids) — it already returns 'totals-row' for
-      // `d.account === 'TOTAL'` and '' for every ordinary row (this
-      // grid's rows carry no `product` field, so its pos-long/pos-short
-      // branch never applies), so no per-grid override is needed here.
-      getRowClass,
+      // See `_histGetRowClass` above — adds the MTD-row class on top of
+      // the shared page-level `getRowClass`.
+      getRowClass: _histGetRowClass,
       // `makeGrid()`'s own default `getRowId` keys on `tradingsymbol`,
       // which this grid's rows don't carry. `account` alone would
       // collide across a multi-month account (every row for the same
@@ -2909,5 +2924,16 @@
      AG Grid cellRenderer (outside Svelte's scoped DOM).  */
   :global(.ag-col-acct) {
     border-left: 3px solid var(--acct-stripe, transparent) !important;
+  }
+
+  /* MTD (month-to-date) row — the current, still-accumulating month's
+     row (see `_histGetRowClass` above, historicalPnlByMonth.js's own
+     `isMtd` flag). Deliberately NOT the bold/uppercase/champagne-on-navy
+     totals-row treatment — a minimal, theme-agnostic italic touch reads
+     as "still accumulating", distinct from a completed historical
+     month's plain-weight row. :global because ag-Grid's row/cell DOM
+     lives outside Svelte's scoping. */
+  .perf-hist-pnl :global(.ag-row.hist-mtd-row .ag-cell) {
+    font-style: italic;
   }
 </style>

@@ -376,6 +376,139 @@ test.describe('PerformancePage — Historical Performance container', () => {
     await expect(histCell(page, 'Z2####|2026-10', 'equity_net')).toHaveText('0.00');
   });
 
+  // ── MTD (month-to-date) row (2026-12-03) ────────────────────────────────
+  //
+  // The current calendar month's row is relabeled "MTD" in the Month
+  // column and sorts last for its own account — see
+  // historicalPnlByMonth.js:buildFlatRows' `isMtd` flag and
+  // PerformancePage.svelte's `_histGetRowClass`/Month valueFormatter.
+  // Computed from the real wall clock (IST) rather than hardcoded, so
+  // this spec never breaks at a month/year boundary. Each test below
+  // registers its OWN route override (not an edit to the shared
+  // FIXTURE_ALL, which several other tests above depend on for exact
+  // row counts and totals).
+  test.describe('MTD row', () => {
+    /** @returns {string} 'YYYY-MM', the real current month in IST. */
+    function currentIstMonth() {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' })
+        .format(new Date())
+        .slice(0, 7);
+    }
+    /** @returns {string} 'YYYY-MM', the calendar month immediately before `currentIstMonth()`. */
+    function previousIstMonth() {
+      const [y, m] = currentIstMonth().split('-').map(Number);
+      const firstOfCurrentUtc = new Date(Date.UTC(y, m - 1, 1));
+      const lastDayOfPrevUtc = new Date(firstOfCurrentUtc.getTime() - 24 * 60 * 60 * 1000);
+      return `${lastDayOfPrevUtc.getUTCFullYear()}-${String(lastDayOfPrevUtc.getUTCMonth() + 1).padStart(2, '0')}`;
+    }
+
+    const CUR = currentIstMonth();
+    const PREV = previousIstMonth();
+
+    /** Mirrors historicalPnlByMonth.js's `formatMonthLabel()` ('YYYY-MM'
+     *  -> 'Mon YYYY') — duplicated locally rather than importing the
+     *  frontend module directly into this Playwright test file, which
+     *  has no precedent elsewhere in this e2e suite. */
+    function formatMonthLabelForTest(monthKey) {
+      const names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      const [y, m] = monthKey.split('-');
+      return `${names[Number(m) - 1]} ${y}`;
+    }
+
+    // Z1#### has both a completed-month row and a current-month row.
+    // Z2#### has ONLY a completed-month row — no current-month data has
+    // synced yet for it, so it must get no MTD row at all.
+    const FIXTURE_MTD = {
+      cells: [
+        { account: 'Z1####', month: PREV, realized_pnl: 50000 },
+        { account: 'Z1####', month: CUR,  realized_pnl: 12000 },
+        { account: 'Z2####', month: PREV, realized_pnl: 9000 },
+      ],
+      segment_cells: [], segment_net_cells: [],
+    };
+
+    test.beforeEach(async ({ page }) => {
+      await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
+        route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(FIXTURE_MTD) });
+      });
+    });
+
+    test('the current month\'s row shows "MTD", not its month name/number', async ({ page }) => {
+      await navigateToPerformanceViaShortcut(page);
+      await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
+
+      await expect(histCell(page, `Z1####|${CUR}`, 'month')).toHaveText('MTD');
+      // The row's own real data is untouched — total still renders.
+      await expect(histCell(page, `Z1####|${CUR}`, 'total')).toHaveText('12K');
+    });
+
+    test('a historical (prior) month\'s row is unaffected — still shows its real month label', async ({ page }) => {
+      await navigateToPerformanceViaShortcut(page);
+      await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
+
+      await expect(histCell(page, `Z1####|${PREV}`, 'month')).toHaveText(formatMonthLabelForTest(PREV));
+      await expect(histCell(page, `Z1####|${PREV}`, 'month')).not.toHaveText('MTD');
+    });
+
+    test('an account with no current-month data shows no MTD row — not a zero row', async ({ page }) => {
+      await navigateToPerformanceViaShortcut(page);
+      await expect(histGrid(page)).toBeVisible({ timeout: 10_000 });
+
+      // Z2#### has exactly one row (its PREV-month row) — no second,
+      // fabricated current-month row of any kind. Scoped to
+      // .ag-center-cols-container so the pinned-left mirror of the same
+      // logical row isn't double-counted.
+      await expect(
+        histGrid(page).locator('.ag-center-cols-container [row-id^="Z2####|"]')
+      ).toHaveCount(1);
+      await expect(histGrid(page).locator('[row-id^="Z2####|"] [col-id="month"]')).not.toHaveText('MTD');
+    });
+
+    test('the MTD row is the LAST row for its account, even though the backend returned it before the historical row', async ({ page }) => {
+      // Deliberately out-of-order cells — PREV after CUR in the response
+      // — to prove the ordering comes from the sort, not response order.
+      await page.route('**/api/admin/history/pnl-by-account-month**', (route) => {
+        route.fulfill({
+          status: 200, contentType: 'application/json',
+          body: JSON.stringify({
+            cells: [
+              { account: 'Z1####', month: CUR,  realized_pnl: 12000 },
+              { account: 'Z1####', month: PREV, realized_pnl: 50000 },
+            ],
+            segment_cells: [], segment_net_cells: [],
+          }),
+        });
+      });
+      await navigateToPerformanceViaShortcut(page);
+      const grid = histGrid(page);
+      await expect(grid).toBeVisible({ timeout: 10_000 });
+
+      // Both Account and Month are pinned left (pinColumnsThrough(...,
+      // 'month')), so the Month cell lives in .ag-pinned-left-cols-container,
+      // not the center section — read ordering from there, by row-index.
+      const order = await grid.locator('.ag-pinned-left-cols-container .ag-row[row-index]:not(.totals-row)')
+        .evaluateAll((rows) => rows
+          .sort((a, b) => Number(a.getAttribute('row-index')) - Number(b.getAttribute('row-index')))
+          .map((r) => r.querySelector('[col-id="month"]')?.textContent));
+
+      expect(order[order.length - 1]).toBe('MTD');
+      expect(order.slice(0, -1)).not.toContain('MTD');
+    });
+
+    test('the MTD row gets the lighter hist-mtd-row decoration, not the bold totals-row treatment', async ({ page }) => {
+      await navigateToPerformanceViaShortcut(page);
+      const grid = histGrid(page);
+      await expect(grid).toBeVisible({ timeout: 10_000 });
+
+      const mtdRow = grid.locator(`.ag-center-cols-container [row-id="Z1####|${CUR}"]`);
+      await expect(mtdRow).toHaveClass(/hist-mtd-row/);
+      await expect(mtdRow).not.toHaveClass(/totals-row/);
+
+      const histRow = grid.locator(`.ag-center-cols-container [row-id="Z1####|${PREV}"]`);
+      await expect(histRow).not.toHaveClass(/hist-mtd-row/);
+    });
+  });
+
   test('picking an account in the SHARED page-level picker sends accounts= and narrows the grid', async ({ page }) => {
     await navigateToPerformanceViaShortcut(page);
     const grid = histGrid(page);

@@ -63,6 +63,22 @@
  *     with value 0" from "key absent" via a Map and `.has()` (never
  *     `||`/`??`-on-the-raw-value, which would treat a real 0 as falsy).
  *
+ * 2026-12-03 (MTD row) — a per-account row for the CURRENT calendar
+ * month (if the backend has already synced one) is additionally
+ * flagged `isMtd: true`. The MONTH VALUE ITSELF IS NOT CHANGED (still
+ * the raw 'YYYY-MM' key, same as every other row) — PerformancePage.svelte
+ * reads the flag to relabel just the Month cell as "MTD" at render time,
+ * same "format at render time" convention this file already uses for
+ * `formatMonthLabel()`. No new row is fabricated and no existing row is
+ * dropped — this is a relabel of whichever row already exists for
+ * (account, currentMonth), if any. An account with no synced row for the
+ * current month simply has no `isMtd` row, per this file's existing
+ * "absent means no row" convention (see `cells` above). The current
+ * month is the lexicographically largest 'YYYY-MM' key for a book with
+ * no future-dated data, so the existing ascending account→month sort
+ * already places it last per account — no separate sort rule was added
+ * for this; see `currentMonthKey()`'s own comment.
+ *
  * Five quality dimensions (standing project convention):
  *  1. SSOT   — one param-builder, one response-normalizer, one flat-row
  *              builder, one totals-row builder, reused by both the real
@@ -81,6 +97,8 @@
  *              important invariant for this diagnostic surface.
  */
 
+import { todayIST } from '../dateFormat.js';
+
 /**
  * @typedef {{ account: string, month: string, realized_pnl: number }} PnlByAccountMonthCell
  */
@@ -98,6 +116,27 @@
  *   net_account_totals: Record<string, number>,
  * }} PnlByAccountMonthResponse
  */
+
+/**
+ * Current calendar month's 'YYYY-MM' key, IST. Reuses `todayIST()`
+ * (dateFormat.js's own IST-date SSOT) rather than a new `new Date()`-
+ * based computation, per this codebase's "reuse an existing date
+ * helper, don't reinvent one" convention.
+ *
+ * Deliberately NOT `tradingSessionDateIST()` (the 08:00 IST
+ * trading-session rollover used elsewhere in this app for F&O-expiry-
+ * style decisions) — that would mislabel the month that JUST ended as
+ * "MTD" for the first 8 hours of the 1st of a new month. "MTD" here
+ * means the plain calendar month, matching how every other row's
+ * 'YYYY-MM' key is already assigned by the backend's own calendar-month
+ * P&L sync.
+ *
+ * @param {string} [todayIso] 'YYYY-MM-DD', defaults to `todayIST()`
+ * @returns {string} 'YYYY-MM'
+ */
+export function currentMonthKey(todayIso = todayIST()) {
+  return todayIso.slice(0, 7);
+}
 
 /** The fixed segment vocabulary — a closed set (see
  *  scripts/kite_console_pnl_sync.py's own `--segment` choices), not
@@ -196,12 +235,27 @@ export function normalizePnlByAccountMonthResponse(response) {
  *     present.
  *
  * Sorted by account, then month, both ascending — a stable, predictable
- * reading order regardless of the backend's own row order.
+ * reading order regardless of the backend's own row order. This
+ * ascending month sort is also what places the current month's row
+ * last within its account (see `isMtd` below) — the current month's
+ * 'YYYY-MM' key is the lexicographic maximum for a book with no
+ * future-dated data, so no separate "pin MTD last" sort rule is added
+ * on top of it.
+ *
+ * Each row additionally carries:
+ *   - `isMtd` — `true` when this row's `month` equals the current
+ *     calendar month (`currentMonth`, 'YYYY-MM'), else `false`.
+ *     PerformancePage.svelte reads this to relabel just that row's
+ *     Month cell as "MTD" at render time — `month` itself is never
+ *     rewritten (see this module's own 2026-12-03 header note).
  *
  * @param {unknown} response
+ * @param {{ currentMonth?: string }} [opts] `currentMonth` ('YYYY-MM')
+ *   defaults to `currentMonthKey()` (today, IST) — overridable so a
+ *   caller (tests) can pin "today" without depending on the wall clock.
  * @returns {Array<Record<string, any>>}
  */
-export function buildFlatRows(response) {
+export function buildFlatRows(response, { currentMonth = currentMonthKey() } = {}) {
   const r = normalizePnlByAccountMonthResponse(response);
 
   const grossSegMap = new Map();
@@ -219,7 +273,10 @@ export function buildFlatRows(response) {
     .filter((c) => c && typeof c === 'object')
     .map((c) => {
       /** @type {Record<string, any>} */
-      const row = { account: c.account, month: c.month, total: c.realized_pnl };
+      const row = {
+        account: c.account, month: c.month, total: c.realized_pnl,
+        isMtd: c.month === currentMonth,
+      };
       for (const seg of HIST_PNL_SEGMENTS) {
         const segKey = `${c.account}|${seg}|${c.month}`;
         row[`${seg}_gross`] = grossSegMap.has(segKey) ? grossSegMap.get(segKey) : null;

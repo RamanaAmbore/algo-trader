@@ -31,6 +31,7 @@ import {
   buildFlatRows,
   buildTotalsRow,
   formatMonthLabel,
+  currentMonthKey,
   HIST_PNL_SEGMENTS,
 } from '$lib/data/historicalPnlByMonth.js';
 
@@ -259,6 +260,110 @@ describe('buildFlatRows', () => {
       expect(rows[0][`${seg}_gross`]).toBeNull();
       expect(rows[0][`${seg}_net`]).toBeNull();
     }
+  });
+});
+
+describe('currentMonthKey', () => {
+  it('slices a YYYY-MM-DD string down to its YYYY-MM month', () => {
+    expect(currentMonthKey('2026-12-03')).toBe('2026-12');
+    expect(currentMonthKey('2026-01-31')).toBe('2026-01');
+  });
+
+  it('defaults to a real IST-derived value when called with no argument', () => {
+    // Not asserting a specific value (the wall clock) — just that it
+    // resolves to a well-formed YYYY-MM key with no throw.
+    expect(currentMonthKey()).toMatch(/^\d{4}-\d{2}$/);
+  });
+});
+
+// 2026-12-03 — "MTD" (month-to-date) row support. `buildFlatRows`'
+// `currentMonth` override (an injectable param, same shape as
+// `tradingSessionDateIST(nowMs)` elsewhere in this app) lets these tests
+// pin "today" instead of depending on the real wall clock.
+describe('buildFlatRows — isMtd flag and MTD-last ordering', () => {
+  it('flags only the row matching currentMonth as isMtd; a prior month stays unflagged', () => {
+    const resp = {
+      cells: [
+        { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
+        { account: 'Z1####', month: '2026-11', realized_pnl: -11000 },
+      ],
+      segment_cells: [], segment_net_cells: [],
+    };
+    const rows = buildFlatRows(resp, { currentMonth: '2026-11' });
+    const oct = rows.find((r) => r.month === '2026-10');
+    const nov = rows.find((r) => r.month === '2026-11');
+    expect(oct.isMtd).toBe(false);
+    expect(nov.isMtd).toBe(true);
+  });
+
+  it('an account with no synced row for currentMonth gets no MTD row — row count unchanged', () => {
+    const resp = {
+      cells: [
+        { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
+        { account: 'Z2####', month: '2026-09', realized_pnl: 1000 },
+      ],
+      segment_cells: [], segment_net_cells: [],
+    };
+    const rows = buildFlatRows(resp, { currentMonth: '2026-12' });
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.isMtd === false)).toBe(true);
+  });
+
+  it('MTD sorts last per account even when the backend returns rows out of order', () => {
+    const resp = {
+      cells: [
+        // Z1#### rows arrive with the current month FIRST, deliberately
+        // out of chronological order — the existing ascending month
+        // sort (not a new "pin MTD" comparator) must still place it last.
+        { account: 'Z1####', month: '2026-11', realized_pnl: -5000 },
+        { account: 'Z1####', month: '2026-09', realized_pnl: 1000 },
+        { account: 'Z1####', month: '2026-10', realized_pnl: 2000 },
+        { account: 'Z2####', month: '2026-11', realized_pnl: 7000 },
+        { account: 'Z2####', month: '2026-08', realized_pnl: 500 },
+      ],
+      segment_cells: [], segment_net_cells: [],
+    };
+    const rows = buildFlatRows(resp, { currentMonth: '2026-11' });
+
+    const z1 = rows.filter((r) => r.account === 'Z1####');
+    expect(z1.map((r) => r.month)).toEqual(['2026-09', '2026-10', '2026-11']);
+    expect(z1[z1.length - 1].isMtd).toBe(true);
+    expect(z1.slice(0, -1).every((r) => r.isMtd === false)).toBe(true);
+
+    const z2 = rows.filter((r) => r.account === 'Z2####');
+    expect(z2.map((r) => r.month)).toEqual(['2026-08', '2026-11']);
+    expect(z2[z2.length - 1].isMtd).toBe(true);
+  });
+
+  it('month value itself is never rewritten to "MTD" — only the isMtd flag is added', () => {
+    const resp = {
+      cells: [{ account: 'Z1####', month: '2026-11', realized_pnl: 100 }],
+      segment_cells: [], segment_net_cells: [],
+    };
+    const rows = buildFlatRows(resp, { currentMonth: '2026-11' });
+    expect(rows[0].month).toBe('2026-11');
+    expect(rows[0].isMtd).toBe(true);
+  });
+
+  it('defaults currentMonth to currentMonthKey() when no override is passed', () => {
+    const resp = {
+      cells: [{ account: 'Z1####', month: currentMonthKey(), realized_pnl: 100 }],
+      segment_cells: [], segment_net_cells: [],
+    };
+    const rows = buildFlatRows(resp);
+    expect(rows[0].isMtd).toBe(true);
+  });
+
+  it('totals (via buildTotalsRow) are unaffected by the isMtd flag', () => {
+    const resp = {
+      cells: [
+        { account: 'Z1####', month: '2026-10', realized_pnl: 50000 },
+        { account: 'Z1####', month: '2026-11', realized_pnl: -11000 },
+      ],
+      segment_cells: [], segment_net_cells: [],
+    };
+    const rows = buildFlatRows(resp, { currentMonth: '2026-11' });
+    expect(buildTotalsRow(rows).total).toBe(39000);
   });
 });
 
