@@ -298,7 +298,13 @@ class TestUnheldAnchorBaselineDbFallback:
     def test_ohlcv_daily_tier_used_when_daily_book_empty(self):
         pairs = {("NSE", "NIFTY 50")}
         session_db = _mock_session([])          # daily_book: no match
-        session_ohlcv = _mock_session([("NSE", "NIFTY 50", 24800.0)])
+        # Row is dated EXACTLY the prior_trading_day passed below — the
+        # 4th column (`date`) is now selected and re-checked in Python;
+        # see TestOhlcvDailyExactDateMatchFix2026_12_03 for the case
+        # where it does NOT match.
+        session_ohlcv = _mock_session(
+            [("NSE", "NIFTY 50", 24800.0, date(2026, 11, 26))]
+        )
         calls = {"n": 0}
 
         def _session_factory():
@@ -309,7 +315,7 @@ class TestUnheldAnchorBaselineDbFallback:
             out = asyncio.run(
                 pos._model_fetch_unheld_anchor_baseline(
                     pairs, datetime(2026, 11, 27, 8, 0, tzinfo=IST),
-                    date(2026, 11, 27),
+                    date(2026, 11, 26),  # the real prior trading day
                 )
             )
         assert out == {("NSE", "NIFTY 50"): 24800.0}
@@ -351,6 +357,146 @@ class TestUnheldAnchorBaselineDbFallback:
                 )
             )
         assert out == {}
+
+
+# ---------------------------------------------------------------------------
+# Fix 2026-12-03 — confirmed live prod defect: tier (c) used to accept
+# any ohlcv_daily row with `date < session_date` ("most recent before
+# today"), never checking it was actually dated the real prior trading
+# day. `ohlcv_daily` is populated only opportunistically (whenever a
+# chart happens to be fetched), so a gap in that history let a STALE row
+# substitute for the real prior-session close, corrupting σ-calibration.
+# Live-confirmed case: GOLD27FEBFUT's latest pre-session row was dated
+# 2026-12-01 (close 124694) while the real prior trading day (2026-12-02,
+# ref 2026-12-03) closed at 127084 — a ~2390-point gap that overstated a
+# live GOLD 125000 CE leg's loss by about ₹481,000.
+# ---------------------------------------------------------------------------
+
+class TestOhlcvDailyExactDateMatchFix2026_12_03:
+    def test_stale_row_from_before_the_real_prior_trading_day_is_rejected(self):
+        """(a) Reproduces the exact live bug: an ohlcv_daily row dated
+        ONE SESSION BEFORE the real prior trading day must NOT be used
+        as S_base — the anchor is left unresolved (missing from `out`),
+        never silently substituted."""
+        pairs = {("MCX", "GOLD27FEBFUT")}
+        session_db = _mock_session([])  # daily_book: no sibling/snapshot match
+        # The only row ohlcv_daily happens to have is from Dec 1 — one
+        # session before the real prior trading day (Dec 2).
+        session_ohlcv = _mock_session(
+            [("MCX", "GOLD27FEBFUT", 124694.0, date(2026, 12, 1))]
+        )
+        calls = {"n": 0}
+
+        def _session_factory():
+            calls["n"] += 1
+            return session_db if calls["n"] == 1 else session_ohlcv
+
+        with patch("backend.api.database.async_session", side_effect=_session_factory):
+            out = asyncio.run(
+                pos._model_fetch_unheld_anchor_baseline(
+                    pairs, datetime(2026, 12, 3, 8, 0, tzinfo=IST),
+                    date(2026, 12, 2),  # the REAL prior trading day
+                )
+            )
+        assert out == {}, (
+            "a row dated Dec 1 must never substitute for the real prior "
+            "trading day (Dec 2) — this is the confirmed-live GOLD27FEBFUT "
+            "defect (124694 stale vs the correct 127084)"
+        )
+
+    def test_row_dated_exactly_the_prior_trading_day_is_still_used(self):
+        """(b) No regression: a row dated EXACTLY the real prior trading
+        day is still accepted and used."""
+        pairs = {("MCX", "GOLD27FEBFUT")}
+        session_db = _mock_session([])
+        session_ohlcv = _mock_session(
+            [("MCX", "GOLD27FEBFUT", 127084.0, date(2026, 12, 2))]
+        )
+        calls = {"n": 0}
+
+        def _session_factory():
+            calls["n"] += 1
+            return session_db if calls["n"] == 1 else session_ohlcv
+
+        with patch("backend.api.database.async_session", side_effect=_session_factory):
+            out = asyncio.run(
+                pos._model_fetch_unheld_anchor_baseline(
+                    pairs, datetime(2026, 12, 3, 8, 0, tzinfo=IST),
+                    date(2026, 12, 2),
+                )
+            )
+        assert out == {("MCX", "GOLD27FEBFUT"): 127084.0}
+
+    def test_end_to_end_stale_row_leaves_leg_fields_none_not_fabricated(self):
+        """(a), end-to-end: with NO sibling GOLD27FEBFUT row in the
+        batch and ohlcv_daily only holding a stale Dec-1 row, the GOLD
+        option leg's `model_price`/`model_day_pnl` must both stay `None`
+        — never silently priced off the wrong baseline."""
+        now = datetime(2026, 12, 3, 10, 0, tzinfo=IST)
+        rows = [
+            _row(tradingsymbol="GOLD27FEB125000CE", exchange="MCX",
+                 quantity=-400, last_price=50.0, prev_close=120.0,
+                 underlying_ltp=126500.0),
+        ]
+        session_db = _mock_session([])
+        session_ohlcv = _mock_session(
+            [("MCX", "GOLD27FEBFUT", 124694.0, date(2026, 12, 1))]
+        )
+        calls = {"n": 0}
+
+        def _session_factory():
+            calls["n"] += 1
+            return session_db if calls["n"] == 1 else session_ohlcv
+
+        with patch(
+            "backend.brokers.broker_apis.fetch_holidays", return_value=set()
+        ), patch(
+            "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
+        ), patch(
+            "backend.api.database.async_session", side_effect=_session_factory,
+        ):
+            asyncio.run(pos._enrich_model_day_pnl(rows))
+
+        assert rows[0].model_price is None
+        assert rows[0].model_day_pnl is None
+
+    def test_sibling_row_path_is_unaffected_by_this_fix(self):
+        """(c) When the underlying's own anchor future IS held as a
+        sibling row in the same batch, `_model_fetch_unheld_anchor_
+        baseline` (this fix's own function) is never even reached —
+        confirming the fix doesn't perturb the tier (a) sibling path at
+        all."""
+        now = datetime(2026, 12, 3, 10, 0, tzinfo=IST)
+        S_base = 127084.0
+        rows = [
+            _row(tradingsymbol="GOLD27FEBFUT", exchange="MCX",
+                 quantity=2, last_price=129000.0, prev_close=S_base),
+            # Strike kept OTM relative to S_base (127084) so `ltp_base`
+            # (500) is a valid, reconciling premium — an ITM strike with
+            # a premium below intrinsic value fails the σ-calibration
+            # bisection (`_theo_baseline_reconciles`) by construction.
+            _row(tradingsymbol="GOLD27FEB130000CE", exchange="MCX",
+                 quantity=-400, last_price=600.0, prev_close=500.0,
+                 underlying_ltp=129000.0),
+        ]
+
+        with patch(
+            "backend.brokers.broker_apis.fetch_holidays", return_value=set()
+        ), patch(
+            "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
+        ), patch.object(
+            pos, "_model_fetch_unheld_anchor_baseline",
+            side_effect=AssertionError("must not be called — sibling resolves it"),
+        ):
+            asyncio.run(pos._enrich_model_day_pnl(rows))
+
+        # Futures leg priced via its own prev_close/last_price (tier a
+        # input, untouched by this fix).
+        assert rows[0].model_day_pnl == pytest.approx(2 * (129000.0 - S_base))
+        # Option leg priced too — proving the sibling-resolved S_base
+        # reached the option pricer without ever touching the DB-fallback
+        # function this fix changed.
+        assert rows[1].model_day_pnl is not None
 
 
 # ---------------------------------------------------------------------------
@@ -641,8 +787,8 @@ class TestClosedHoursAnchorTsMismatchFixed:
 
         received_calls = []
 
-        async def _spy_fetch(pairs, cutoff, session_date):
-            received_calls.append((pairs, cutoff, session_date))
+        async def _spy_fetch(pairs, cutoff, prior_trading_day):
+            received_calls.append((pairs, cutoff, prior_trading_day))
             return {("NSE", "NIFTY 50"): S_thu}
 
         with patch(
@@ -655,13 +801,18 @@ class TestClosedHoursAnchorTsMismatchFixed:
         ):
             asyncio.run(pos._enrich_model_day_pnl(rows, anchor_ts=anchor_ts))
 
-        # The resolver was asked for FRIDAY's session boundary (cutoff/
-        # session_date derived from anchor_ts), never Saturday's.
+        # The resolver was asked for the REAL prior trading day relative
+        # to FRIDAY's own session (Thursday) — derived from anchor_ts,
+        # never from Saturday's wall-clock session (which would resolve
+        # to Friday instead, one session too late; see this module's
+        # 2026-12-03 fix docstring on `_model_fetch_unheld_anchor_
+        # baseline`).
         assert len(received_calls) == 1
-        _pairs, cutoff, session_date = received_calls[0]
-        assert session_date == date(2026, 11, 27), (
-            f"session_date must be anchor_ts's own session (Friday), "
-            f"got {session_date} — this is the exact mis-anchoring bug"
+        _pairs, cutoff, prior_trading_day = received_calls[0]
+        assert prior_trading_day == date(2026, 11, 26), (
+            f"prior_trading_day must be the close BEFORE anchor_ts's own "
+            f"session (Thursday, the day before Friday), "
+            f"got {prior_trading_day} — this is the exact mis-anchoring bug"
         )
         assert cutoff == datetime(2026, 11, 27, 8, 0, tzinfo=IST), (
             f"cutoff must be the 08:00 IST start of anchor_ts's own "
@@ -705,8 +856,8 @@ class TestClosedHoursAnchorTsMismatchFixed:
         ]
         received_calls = []
 
-        async def _spy_fetch(pairs, cutoff, session_date):
-            received_calls.append((cutoff, session_date))
+        async def _spy_fetch(pairs, cutoff, prior_trading_day):
+            received_calls.append((cutoff, prior_trading_day))
             return {("NSE", "NIFTY 50"): 24500.0}
 
         with patch(
@@ -720,13 +871,13 @@ class TestClosedHoursAnchorTsMismatchFixed:
             asyncio.run(pos._enrich_model_day_pnl(rows, anchor_ts=anchor_ts_utc))
 
         assert len(received_calls) == 1
-        cutoff, session_date = received_calls[0]
+        cutoff, prior_trading_day = received_calls[0]
         assert cutoff == datetime(2026, 11, 27, 8, 0, tzinfo=IST), (
             f"a UTC-supplied anchor_ts must still resolve to Friday 08:00 "
             f"IST, got {cutoff} — the exact bug a missing astimezone(IST) "
             f"normalisation would reopen (08:00 UTC == 13:30 IST)"
         )
-        assert session_date == date(2026, 11, 27)
+        assert prior_trading_day == date(2026, 11, 26)
 
 
 class TestZeroLiveTickEverRan:

@@ -3132,7 +3132,7 @@ def _model_sibling_anchor_closes(rows: list, anchor_pairs_needed: set) -> dict:
     return out
 
 
-async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) -> dict:
+async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, prior_trading_day) -> dict:
     """Tier (b)+(c) of S_base resolution, for anchor pairs with NO sibling
     row in the current batch (the underlying isn't itself held right now).
     Batched (one or two round trips total, never per-row) — same pattern
@@ -3152,17 +3152,51 @@ async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) 
           `_override_stale_close_from_snapshot` uses) — covers an
           underlying that WAS held/snapshotted by some other account
           before the prior session's close.
-      (c) `ohlcv_daily` close, `date < session_date` — covers a pure
-          index (e.g. "NIFTY 50") or any anchor never held as a
-          position/holding at all. Confirmed live coverage on dev for
-          NIFTY 50 / NIFTY BANK / MCX bimonthly future contracts
-          (GOLD/SILVER-cycle) at build time.
+      (c) `ohlcv_daily` close, `date == prior_trading_day` (EXACT match,
+          fixed 2026-12-03 — see below) — covers a pure index (e.g.
+          "NIFTY 50") or any anchor never held as a position/holding at
+          all. Confirmed live coverage on dev for NIFTY 50 / NIFTY BANK /
+          MCX bimonthly future contracts (GOLD/SILVER-cycle) at build
+          time.
+
+    *prior_trading_day* is the caller's own already-resolved
+    `_model_prior_trading_day(ref)` result — the IDENTICAL "close before
+    this session" day the σ-calibration `baseline_ts` anchor (built in
+    `_enrich_model_day_pnl`) is derived from, reused here rather than a
+    second, independently-reimplemented "prior day" rule.
+
+    Fixed 2026-12-03 (confirmed live prod defect): tier (c) previously
+    used `date < session_date` — "the MOST RECENT ohlcv_daily row before
+    today", not "the row dated EXACTLY the real prior trading day".
+    `ohlcv_daily` is populated only opportunistically, whenever a chart
+    happens to be fetched for that symbol — never on a fixed daily
+    schedule — so for an anchor with a gap in its chart-fetch history,
+    `<` could silently pick a close from days (confirmed: one full day)
+    before the real prior session, corrupting σ-calibration against a
+    stale spot and materially distorting `model_price`/`model_day_pnl`
+    for every option leg anchored to that contract. A row whose own
+    `date` doesn't exactly equal `prior_trading_day` is now rejected —
+    enforced BOTH in the SQL `WHERE` and again in Python against the
+    returned `date` column, so a test (or a future loosening of the
+    `WHERE` clause) can't silently reopen this gap. A miss on the exact
+    date now means `None` for that one anchor (see caller) — the correct
+    "unavailable, not stale" answer per this module's missing-vs-zero
+    convention — never a silent substitute.
 
     Keyed by `(exchange, symbol)` throughout — never a bare symbol — same
     collision-avoidance reasoning as `_model_sibling_anchor_closes`.
     Returns {} (never raises) on any DB error so a baseline-resolution
     problem degrades to "skip these underlyings", never a 500 for the
-    whole positions response."""
+    whole positions response.
+
+    NOTE (residual, NOT fixed here — out of this fix's scope): tier (b)
+    above has the identical staleness-class risk — it accepts the latest
+    `daily_book` row with `captured_at < cutoff` with no check that row's
+    own session is `prior_trading_day`. An anchor whose most recent
+    cross-account snapshot is a week old would still be served as
+    "yesterday's close". The one-line shape of that fix would be
+    `session_date_of(captured_at) == prior_trading_day`, mirroring this
+    function's own tier (c) fix."""
     if not pairs:
         return {}
     from sqlalchemy import text as _sql_text
@@ -3198,15 +3232,22 @@ async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) 
     try:
         async with async_session() as session:
             result2 = await session.execute(_sql_text("""
-                SELECT DISTINCT ON (exchange, symbol) exchange, symbol, close
+                SELECT DISTINCT ON (exchange, symbol) exchange, symbol, close, date
                 FROM ohlcv_daily
-                WHERE date < :session_date
+                WHERE date = :prior_trading_day
                   AND (UPPER(exchange), symbol) IN (
                       SELECT e, s FROM UNNEST(CAST(:exchs AS text[]), CAST(:syms AS text[])) AS t(e, s)
                   )
                 ORDER BY exchange, symbol, date DESC
-            """).bindparams(session_date=session_date), {"exchs": exchs2, "syms": syms2})
-            for exch, sym, close in result2.all():
+            """).bindparams(prior_trading_day=prior_trading_day), {"exchs": exchs2, "syms": syms2})
+            for exch, sym, close, row_date in result2.all():
+                # Belt-and-suspenders: reject any row whose own date isn't
+                # EXACTLY prior_trading_day, even though the WHERE clause
+                # above already enforces this against a real DB — see this
+                # function's own docstring for the staleness bug this
+                # double-enforcement closes.
+                if row_date != prior_trading_day:
+                    continue
                 if close is not None and float(close) > 0:
                     out[(str(exch).upper(), str(sym))] = float(close)
     except Exception as exc:
@@ -3287,21 +3328,31 @@ def _model_session_boundary_cutoff(ref):
     return _dt.combine(session_date_of(ref), _time(8, 0), tzinfo=ref.tzinfo)
 
 
-async def _model_resolve_option_s_base_map(rows: list, anchor_pairs_needed: set, ref) -> dict:
+async def _model_resolve_option_s_base_map(
+    rows: list, anchor_pairs_needed: set, ref, prior_trading_day,
+) -> dict:
     """Resolve S_base for every needed anchor pair — tier (a) sibling row
     first (no DB), tier (b)/(c) DB fallback for whatever's left — both
     anchored to *ref*'s own trading session (never wall-clock now when
     *ref* is a closed-hours `anchor_ts`; see `_enrich_model_day_
     pnl`'s own `anchor_ts` docstring). Extracted to keep that function
-    under the radon complexity gate."""
+    under the radon complexity gate.
+
+    *prior_trading_day* — the caller's own already-resolved
+    `_model_prior_trading_day(ref)` result, passed straight through to
+    tier (c)'s exact-date match (`_model_fetch_unheld_anchor_baseline`).
+    Threaded in from the caller (fixed 2026-12-03) rather than this
+    function deriving its own `session_date_of(ref)` value, so S_base's
+    own resolved date and the σ-calibration `baseline_ts` anchor built
+    from the SAME `prior_trading_day` in `_enrich_model_day_pnl` can
+    never independently disagree about which prior session is meant."""
     sibling_close = _model_sibling_anchor_closes(rows, anchor_pairs_needed)
     missing = anchor_pairs_needed - sibling_close.keys()
     db_close: dict = {}
     if missing:
-        from backend.api.algo.expiry_freeze import session_date_of
         cutoff = _model_session_boundary_cutoff(ref)
         db_close = await _model_fetch_unheld_anchor_baseline(
-            missing, cutoff, session_date_of(ref),
+            missing, cutoff, prior_trading_day,
         )
     return {**db_close, **sibling_close}
 
@@ -3400,17 +3451,22 @@ async def _enrich_model_day_pnl(rows: list, *, anchor_ts=None) -> None:
          `_model_price_futures_leg` (unchanged, still gated on `_model_
          leg_has_resolved_baseline`). These two are DELIBERATELY gated
          differently — `model_price` is available strictly MORE often.
-      3. Option-candidate underlyings' baseline close (S_base) resolved,
+      3. One shared `prior_trading_day` resolved ONCE
+         (`_model_prior_trading_day(ref)`) — reused for BOTH step 4's
+         tier (c) exact-date match AND step 5's approximate `baseline_ts`
+         (`datetime.combine(prior_trading_day, time(15, 30))`), so S_base's
+         own resolved date and the σ-calibration time anchor can never
+         independently disagree about which prior session is meant
+         (fixed 2026-12-03 — see `_model_fetch_unheld_anchor_baseline`'s
+         own docstring for the staleness bug this closes).
+      4. Option-candidate underlyings' baseline close (S_base) resolved,
          anchored to `ref = anchor_ts or now`: tier (a) sibling row in
          this batch (`_model_sibling_anchor_closes`, no DB — a sibling
          row's own `prev_close` is ALREADY anchored to the same session
          by construction), else tier (b)/(c) DB fallback (`_model_fetch_
          unheld_anchor_baseline`, ONE batched round trip per tier, never
-         per-row), bounded by `_model_session_boundary_cutoff(ref)` /
-         `session_date_of(ref)`.
-      4. One shared approximate `baseline_ts` resolved
-         (`_model_prior_trading_day(ref)`) — reused for every option leg's
-         σ calibration this call.
+         per-row), tier (b) bounded by `_model_session_boundary_cutoff(ref)`,
+         tier (c) bounded by the exact `prior_trading_day` from step 3.
       5. Each option leg priced via `_model_price_one_option_candidate`,
          gated on `_model_leg_has_resolved_baseline` (same new-position
          guard as futures) — returns `(model_price, model_day_pnl)`
@@ -3458,11 +3514,18 @@ async def _enrich_model_day_pnl(rows: list, *, anchor_ts=None) -> None:
         if not opt_candidates:
             return
 
-        S_base_map = await _model_resolve_option_s_base_map(rows, anchor_pairs_needed, ref)
+        # Resolved ONCE and reused for BOTH the tier (c) exact-date match
+        # inside `_model_resolve_option_s_base_map` AND `baseline_ts`
+        # below — never two independent calls that could disagree about
+        # which prior session is meant (fixed 2026-12-03).
+        prior_day = await _model_prior_trading_day(ref)
+
+        S_base_map = await _model_resolve_option_s_base_map(
+            rows, anchor_pairs_needed, ref, prior_day,
+        )
         if not S_base_map:
             return
 
-        prior_day = await _model_prior_trading_day(ref)
         baseline_ts = _dt.combine(prior_day, _time(15, 30), tzinfo=ref.tzinfo)
 
         for i, (p, anchor_exch, anchor_sym) in opt_candidates.items():
