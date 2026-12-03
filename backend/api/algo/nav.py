@@ -60,15 +60,20 @@ section below, which is kept, unedited, purely as incident history):
       and had to be corrected after live reconciliation against
       ZJ6294's real numbers).
     - everything else (futures, or any row the parser can't classify):
-      `pnl`, ungated — see `_kite_nonoption_term()`'s own docstring for
-      the UNVERIFIED futures-settlement assumption this isolates (does
-      NSE/MCX's daily cash settlement of futures MTM separately touch
+      `_kite_nonoption_term()` — see that function's own docstring for
+      the full UNVERIFIED-but-IMPLEMENTED (2026-12-04) futures-
+      settlement assumption: an overnight-carried leg
+      (`overnight_quantity != 0`) uses today-only M2M (`m2m`/
+      `day_change_val`), a same-session leg uses `pnl`. Does NSE/MCX's
+      daily cash settlement of futures MTM separately touch
       `opening_balance` for a carried position's prior-day move? Not
       resolved either way by 2026-12-03's live data — both Kite
-      accounts' only two futures rows were opened same-session. See
-      the dated CLAUDE.md entry for the diagnostic query that settles
-      it, and this function's own docstring for what to change if the
-      answer turns out to be "yes").
+      accounts' only two futures rows were opened same-session, where
+      `pnl == m2m == day_change_val`, so this choice did not move that
+      day's reported numbers. See the dated CLAUDE.md entry for the
+      diagnostic that settles it (and the corrected per-outcome
+      action table — an earlier version of that diagnostic here was
+      itself wrong and has been replaced).
 
   `cumulative_realized_pnl`/`cash_flows_net` are now PURELY
   INFORMATIONAL for every account (never load-bearing for `nav`) — see
@@ -77,9 +82,23 @@ section below, which is kept, unedited, purely as incident history):
   introduced, so no downstream route/test consumer that branches on
   that string needs to change; only `"v5"`'s MEANING changed.
 
-  Live before/after (2026-12-03, same probe moment, Kite accounts
-  only): ZG0790 ₹1,11,19,348.68 → ₹1,17,68,560.85; ZJ6294
-  ₹87,01,762.51 → ₹89,93,469.50.
+  `by_account[acct]` also carries `nav_cash`/`nav_positions` (2026-12-04
+  addition) — the exact two terms THIS row's `nav` was built from
+  (Kite: `kite_cash`/`kite_positions_mtm`; non-Kite:
+  `cash`/`positions_mtm_v4`), so `nav == nav_cash + nav_positions +
+  holdings_mtm` holds universally. The pre-existing `cash`/`pos_m2m`
+  informational fields do NOT sum to `nav` for a Kite row anymore —
+  known frontend consumers of that older assumption
+  (`PerformancePage.svelte`'s NAV grid,
+  `pulseColumns.js:mkNavBreakdownCols()`) have NOT yet been updated to
+  read the new fields — see the dated CLAUDE.md entry.
+
+  Before/after reported below is computed on the raw margins/positions
+  rows captured by a live prod probe on 2026-12-03, BEFORE this fix
+  was written — it is not yet independently re-observed post-deploy:
+  ZG0790 ₹1,11,19,348.68 → ₹1,17,68,560.85; ZJ6294 ₹87,01,762.51 →
+  ₹89,93,469.50 (unaffected by the 2026-12-04 futures refinement —
+  both accounts' futures rows were opened same-session that day).
 
   Dhan/Groww (`broker_kind != "kite"`) formula is UNCHANGED, byte-
   identical to the 2026-11-30 "UNCOVERED account" bullet below.
@@ -260,6 +279,19 @@ above). Three NEW keys — `cumulative_realized_pnl`, `cash_flows_net`
 (per-account only, `"v5"` or `"v4_fallback"`) — are additive: present
 in `by_account` (and the first two also at the top level) for any
 future consumer, but not read by any pre-v5 route/struct.
+
+AMENDMENT (2026-12-04): "keeps working with no caller-side change
+needed" above is true only in the narrow sense of key/shape
+compatibility (no KeyError). It is NOT true in the sense of "still
+displays a correct NAV breakdown" — at least two frontend consumers
+(`PerformancePage.svelte`'s NAV grid, `pulseColumns.js:
+mkNavBreakdownCols()`) render `cash + pos_m2m + holdings_mtm` as a
+visual explanation of `nav` for a Kite row, and that no longer sums
+correctly post-2026-12-03 (the row's real breakdown is `nav_cash +
+nav_positions + holdings_mtm` — see `_nav_account_row()`'s own
+docstring). This was NOT fixed as part of the Kite real-cash NAV fix
+(frontend is out of that fix's domain) — see the dated CLAUDE.md entry
+for the required frontend-agent follow-up.
 """
 
 from __future__ import annotations
@@ -1486,11 +1518,13 @@ async def _fetch_positions_from_snapshot(
     passed, mutated in place with each account's OLD v4 COMBINED
     positions leg (`_positions_from_df` — `unrealised[qty!=0] +
     realised`, UNCHANGED, never reimplemented a second time). This is
-    the positions term `compute_firm_nav()` uses for any account with no
-    `broker_pnl_history` coverage — see `_fetch_realized_pnl_phase()`'s
-    own docstring for why that account's `cumulative_realized_pnl` term
-    cannot be trusted, and why the OLD v4 formula (cash included) is
-    used for it instead, in full, rather than a partial v5/v4 blend.
+    the positions term `compute_firm_nav()` uses for every NON-KITE
+    account (today: Dhan/Groww) — see `_nav_account_row()`'s own
+    docstring for the exact per-account branch, keyed on broker
+    identity since the 2026-12-03 Kite real-cash NAV fix (previously
+    keyed on `broker_pnl_history` coverage — that framing is now
+    stale; coverage no longer determines which formula any account
+    uses).
 
     `kite_positions_mtm_by_account` (2026-12-03 fix — optional,
     additive): mutated in place with each account's
@@ -1988,24 +2022,23 @@ async def _fetch_realized_pnl_phase(
       3. NO COVERAGE AT ALL (no `broker_pnl_history` rows for this
          account's masked form — today: every Dhan/Groww account,
          confirmed via a live prod query; see nav.py's module docstring)
-         → `covered=False`. `compute_firm_nav()` uses the OLD v4 formula
-         (cash included) for this account's `nav` instead of this
-         function's own v5 value. This is a DELIBERATE, currently-
-         permanent per-account formula choice for any broker with no
-         historical P&L sync — NOT a degradation, and NOT flagged
+         → `covered=False`. This NO LONGER changes which formula drives
+         `nav` for ANY account (that is `_resolve_broker_kind_for_account()`'s
+         job alone, since the 2026-12-03 Kite real-cash NAV fix — see
+         nav.py's module docstring). `covered=False` here is NOT flagged
          `_UNDERSTATED_TAG` for this reason (2026-11-30, operator-
-         approved — see nav.py's module docstring: this was a real
-         defect in an earlier version of this redesign, since fixed).
-         This function's own return value for such an account is still
-         today's day-scoped realised leg only — correct, informational,
-         just not what drives that account's `nav` anymore.
+         approved). This function's own return value for such an
+         account is still today's day-scoped realised leg only —
+         correct, informational, feeding `by_account[acct]
+         ["cumulative_realized_pnl"]` for display only.
       4. COVERAGE QUERY FAILED (the `get_accumulated_pnl()` call itself
          raised this cycle — `_fetch_pnl_coverage()` returns `None` for
          `cumulative_by_masked_account`; see that function's own
          docstring for why this is distinct from case 3) → every account
-         is treated as `covered=False` (the OLD v4 formula, same as case
-         3) BUT this IS flagged `_UNDERSTATED_TAG` — a genuine, transient
-         fetch failure, not a deliberate per-broker choice.
+         is treated as `covered=False`, same as case 3, BUT this IS
+         flagged `_UNDERSTATED_TAG` — a genuine, transient fetch
+         failure, not a deliberate per-broker choice. This still has no
+         effect on which formula drives `nav`.
 
     Mask-collision guard: `BrokerPnlHistory.account` stores only the
     MASKED form (`mask_account()` is not idempotent and not guaranteed
@@ -2094,9 +2127,13 @@ def _rpp_resolve_account_total(
     Returns `(value, covered)`. `value` is ALWAYS a correctly-computed
     informational figure, regardless of `covered` — it is what
     `compute_firm_nav()` writes into `by_account[acct]
-    ["cumulative_realized_pnl"]` for display, never what decides which
-    formula drives that account's `nav` (that is `covered` alone, per
-    this function's own caller).
+    ["cumulative_realized_pnl"]` for display. `covered` itself is STILL
+    computed and returned (feeds `_nav_account_row()`'s unused-but-kept
+    parameter and the realized-pnl understated-flagging logic above),
+    but it is NO LONGER what decides which formula drives that
+    account's `nav` — since the 2026-12-03 Kite real-cash NAV fix, that
+    is `_resolve_broker_kind_for_account()` alone (see nav.py's module
+    docstring's "Kite real-cash NAV fix" section for why).
 
     2026-11-30 (operator-approved): the "no broker_pnl_history coverage"
     case — a genuine, deliberate, currently-permanent per-account state
@@ -2245,22 +2282,21 @@ def _nav_account_row(
 
 async def compute_firm_nav() -> dict:
     """Return today's NAV plus the breakdown components — firm-level AND
-    per-account. v5 formula, PER-ACCOUNT (2026-11-30, operator-approved
-    fix) — see nav.py's module docstring for the full rationale and the
-    GOLD26NOV125000PE defect it fixes, and for why a firm-wide "always
-    v5" formula was itself a regression for any account with no
-    `broker_pnl_history` coverage.
+    per-account. Kite real-cash formula, PER-ACCOUNT, keyed on broker
+    IDENTITY (2026-12-03/04 fix) — see nav.py's module docstring's
+    "Kite real-cash NAV fix" section for the full rationale, the two
+    defects it fixes, and why keying on `broker_pnl_history` coverage
+    (the 2026-11-30 design) was itself part of Defect A.
 
     Per-account branching (the actual fix): each account's OWN `nav`
-    contribution uses v5 (cash excluded) when that account has real
-    `broker_pnl_history` coverage, or the OLD v4 formula (cash included)
-    when it does not — see `_nav_account_row()`'s own docstring for the
-    exact two formulas and `_fetch_realized_pnl_phase()`'s docstring for
-    the three ways an account can end up `covered=False`. The firm-wide
-    `nav` is the SUM of each account's own, correctly-chosen `nav` — not
-    a separate firm-level formula — so `sum(row.nav for row in
-    by_account.values()) == nav` holds by construction, across BOTH
-    branches at once.
+    contribution uses the Kite real-cash formula (`holdings_mtm +
+    kite_positions_mtm + kite_cash`) when `_resolve_broker_kind_for_account()`
+    resolves it as Kite, or the OLD v4 formula (cash included, byte-
+    identical, unchanged) otherwise — see `_nav_account_row()`'s own
+    docstring for the exact two formulas. The firm-wide `nav` is the
+    SUM of each account's own, correctly-chosen `nav` — not a separate
+    firm-level formula — so `sum(row.nav for row in by_account.values())
+    == nav` holds by construction, across BOTH branches at once.
 
     Shape:
         {
@@ -2269,11 +2305,14 @@ async def compute_firm_nav() -> dict:
                                              # cash_sod + option_premium, summed
                                              # across ALL accounts regardless of
                                              # which formula drove their own `nav`
+                                             # — NEVER load-bearing for `nav` for
+                                             # ANY account, Kite included
           "positions_mtm":          float,  # INFORMATIONAL aggregate — Σ
                                              # unrealised_live (OPEN positions only)
           "holdings_mtm":           float,  # unchanged — Σ holding.cur_val
           "cumulative_realized_pnl": float, # INFORMATIONAL aggregate — see
-                                             # _fetch_realized_pnl_phase
+                                             # _fetch_realized_pnl_phase; never
+                                             # load-bearing for `nav` for any account
           "cash_flows_net":          float, # INFORMATIONAL aggregate — always
                                              # 0.0 today, see _resolve_net_cash_flows
           "accounts":        list[str],   # which broker codes contributed
@@ -2281,8 +2320,10 @@ async def compute_firm_nav() -> dict:
           "understated":     list[str],   # subset of errors that make "nav" wrong
           "by_account": {
               "<account_code>": {
-                  "cash": float,            # informational, see above
-                  "pos_m2m": float,         # unrealised_live only (v5 term)
+                  "cash": float,            # informational, see above — does
+                                             # NOT sum to this row's own nav
+                  "pos_m2m": float,         # unrealised_live only — informational,
+                                             # does NOT sum to this row's own nav
                   "holdings_mtm": float,
                   "cumulative_realized_pnl": float,  # informational
                   "cash_flows_net": float,            # informational
@@ -2290,18 +2331,32 @@ async def compute_firm_nav() -> dict:
                                              # _nav_account_row()
                   "nav_formula": str,       # "v5" or "v4_fallback" — which
                                              # formula produced this row's `nav`
+                                             # (STRING unchanged from 2026-11-30;
+                                             # "v5"'s MEANING changed 2026-12-03)
+                  "nav_cash": float,        # ADDITIVE (2026-12-04) — the real
+                                             # cash term this row's nav used
+                  "nav_positions": float,   # ADDITIVE (2026-12-04) — the real
+                                             # positions term this row's nav used
+                                             # nav == nav_cash + nav_positions +
+                                             # holdings_mtm, UNIVERSALLY, both branches
               }, ...
           },
         }
 
     Every pre-v5 key is UNCHANGED IN NAME (callers reading `.get("nav")` /
     `.get("cash_total")` / etc., or `by_account[...]["cash"/"pos_m2m"/
-    "holdings_mtm"/"nav"]`, need no change). The top-level `cash_total`/
-    `positions_mtm`/`by_account[...]["cash"/"pos_m2m"]` keys are now
-    INFORMATIONAL AGGREGATES ONLY — they do not, by themselves, tell you
-    which formula drove any given account's `nav`; read that account's
-    own `nav_formula` for that. `cumulative_realized_pnl`, `cash_flows_net`
-    and `nav_formula` are additive keys not read by any pre-v5 consumer.
+    "holdings_mtm"/"nav"]`, need no SIGNATURE change). The top-level
+    `cash_total`/`positions_mtm`/`by_account[...]["cash"/"pos_m2m"]` keys
+    are INFORMATIONAL AGGREGATES ONLY — they do not, by themselves, tell
+    you which formula drove any given account's `nav`, and for a Kite
+    row they do NOT sum to that row's own `nav` at all anymore (use
+    `nav_cash`/`nav_positions` for that). `cumulative_realized_pnl`,
+    `cash_flows_net`, `nav_formula`, `nav_cash` and `nav_positions` are
+    additive keys not read by any pre-2026-11-30 consumer — but at least
+    two KNOWN consumers of the OLDER cash/pos_m2m-sums-to-nav assumption
+    (`PerformancePage.svelte`'s NAV grid, `pulseColumns.js:
+    mkNavBreakdownCols()`) have NOT yet been updated to read the new
+    fields as of this writing — see the dated CLAUDE.md entry.
 
     Each broker-account call is wrapped in its own try/except so a
     single offline broker doesn't break the whole snapshot. The
@@ -2314,8 +2369,9 @@ async def compute_firm_nav() -> dict:
     `compute_firm_nav()` call). It is built by `_accumulate_by_account()`
     re-running the SAME per-account-filtered `_funds_from_df` /
     `_positions_unrealised_only_from_df` / `_positions_from_df` (v4) /
-    `_holdings_from_df` calls the firm-level aggregates use, plus
-    `_fetch_realized_pnl_phase()`'s own per-account resolution, so
+    `_holdings_from_df` / `_funds_kite_cash_from_df` /
+    `_positions_kite_mtm_from_df` calls the firm-level aggregates use,
+    plus `_fetch_realized_pnl_phase()`'s own per-account resolution, so
     `sum(row.nav for row in by_account.values()) == nav` holds by
     construction (module-level invariant test:
     `backend/tests/test_nav_by_account.py`).

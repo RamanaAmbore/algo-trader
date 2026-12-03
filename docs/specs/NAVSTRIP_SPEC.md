@@ -505,9 +505,10 @@ formula for a Kite account: (A) it substituted real cash for the Console-synced
     carried-leg branch assumes NSE/MCX's daily futures-MTM cash settlement DOES separately move
     `opening_balance` for a carried position's prior-day move — not resolved either way by
     2026-12-03's live data (both Kite accounts' only two futures rows were opened same-session,
-    where `pnl == m2m == day_change_val`). See CLAUDE.md's dated entry for the diagnostic
-    (compare `opening_balance`'s day-over-day change against the prior day's `m2m`) and what to
-    revert if it comes back negative.
+    where `pnl == m2m == day_change_val`). See CLAUDE.md's dated entry for the diagnostic — it
+    must compare `(opening_balance − option_premium)` day-over-day, NOT `opening_balance` alone,
+    and reads per-account against a 3-way outcome table (confirms both assumptions / confirms the
+    cash model but not futures settlement / the cash model itself is wrong).
 - `holdings_mtm`: unchanged — Σ `cur_val` (qty × LTP) across holdings.
 - `cumulative_realized_pnl`/`cash_flows_net`: now PURELY INFORMATIONAL for every account (Kite
   included) — never load-bearing for `nav`.
@@ -517,9 +518,11 @@ formula for a Kite account: (A) it substituted real cash for the Console-synced
   both branches, exposed on `NavByAccountRow` ([routes/nav.py](backend/api/routes/nav.py)) so a
   breakdown popup can reconcile without branching on `nav_formula`.
 
-**Live before/after (2026-12-03, same probe moment)**: ZG0790 ₹1,11,19,348.68 → ₹1,17,68,560.85
-(+₹6,49,212); ZJ6294 ₹87,01,762.51 → ₹89,93,469.50 (+₹2,91,707). Unaffected by the 2026-12-04
-futures refinement above (both accounts' futures rows were opened same-session that day).
+**Before/after, computed on the raw margins + positions rows captured by a live prod probe on
+2026-12-03 (before this fix was written — not yet independently re-observed post-deploy)**:
+ZG0790 ₹1,11,19,348.68 → ₹1,17,68,560.85 (+₹6,49,212); ZJ6294 ₹87,01,762.51 → ₹89,93,469.50
+(+₹2,91,707). Unaffected by the 2026-12-04 futures refinement above (both accounts' futures rows
+were opened same-session that day).
 
 **Rules**:
 - Firm `nav` = Σ of each account's own `nav`.
