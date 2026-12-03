@@ -316,6 +316,38 @@ class PositionRow(msgspec.Struct):
     # repriced is reported unavailable, same convention as
     # `prev_settlement_pnl` and `underlying_ltp` above.
     model_day_pnl: Optional[float] = None
+    # Sibling of `model_day_pnl` above (same 2026-12-02 redesign) — the
+    # RAW per-unit model-derived price itself (same scale as `last_price`
+    # / `average_price`, NOT qty-scaled, NOT diffed against `prev_close`),
+    # computed by the identical `routes/positions.py:_enrich_model_
+    # day_pnl()` pass. For an OPTION leg this is the frozen-vol
+    # Black-Scholes/Black-76 theoretical price at the CURRENT spot and
+    # CURRENT time-to-expiry ("price_now") — meant to sit alongside
+    # `last_price` so the operator can compare the model's fair value
+    # against the actual traded LTP. For a FUTURES leg this is simply
+    # `last_price` itself — a future has no implied-vol component, so
+    # there is no separate pricing formula to apply (see
+    # `_model_price_futures_leg_now`'s own docstring).
+    #
+    # Availability is NOT symmetric with `model_day_pnl`:
+    #   - FUTURES: available whenever `last_price` itself resolves to a
+    #     real positive number — independent of whether a genuine prior-
+    #     session baseline exists for this leg (unlike `model_day_pnl`,
+    #     which needs `prev_close` to diff against). A futures leg opened
+    #     THIS session has no `model_day_pnl` yet but DOES have a
+    #     `model_price` the instant `last_price` itself is known.
+    #   - OPTIONS: NOT independently available — the Black-Scholes/
+    #     Black-76 price needs a calibrated σ (`sigma_base`), and σ is
+    #     only ever calibrated FROM the leg's own prior-session baseline
+    #     (`S_base`/`ltp_base` at baseline time). With no baseline there
+    #     is no σ and therefore no model price at all, so for an option
+    #     leg `model_price` and `model_day_pnl` are populated or left
+    #     `None` TOGETHER.
+    #
+    # `None` (never 0.0, missing-vs-zero convention) for a flat
+    # (quantity == 0) or non-F&O row, and for any leg this redesign's own
+    # pricing helpers can't resolve — never a silently-fabricated 0.
+    model_price: Optional[float] = None
 
 
 class PositionsSummaryRow(msgspec.Struct):

@@ -420,11 +420,12 @@ class TestPriceOptionLegHandComputed:
         S_now = 5600.0  # spot rallied overnight
 
         p = {"strike": K, "opt_type": "CE", "expiry": expiry, "kind": "opt", "root": "CRUDEOIL"}
-        delta = pos._model_price_option_leg(
+        price_now, delta = pos._model_price_option_leg(
             p, S_base, ltp_base, qty=3000, is_mcx=True,
             baseline_ts=baseline_ts, S_now=S_now, now=now,
         )
         assert delta is not None
+        assert price_now is not None
 
         T_now = days_to_expiry(expiry, ref=now, close_time=(23, 30)) / 365.0
         price_now_real_sigma = black_76(S_now, K, T_now, 0.07, sigma_real, "CE")
@@ -435,6 +436,11 @@ class TestPriceOptionLegHandComputed:
         assert delta == pytest.approx(expected, rel=0.05)
         # Spot rallied + CE held -> a model GAIN, not a loss.
         assert delta > 0
+        # price_now (the raw per-unit model price) matches the SAME
+        # hand-computed Black-76 value, and agrees algebraically with
+        # delta (delta == qty * (price_now - ltp_base)).
+        assert price_now == pytest.approx(price_now_real_sigma, rel=0.05)
+        assert delta == pytest.approx(3000 * (price_now - ltp_base))
 
     def test_nse_option_matches_hand_computed_black_scholes(self):
         S_base, K, sigma_real = 24500.0, 24500.0, 0.14
@@ -446,15 +452,19 @@ class TestPriceOptionLegHandComputed:
         S_now = 24300.0  # spot fell — PE should gain
 
         p = {"strike": K, "opt_type": "PE", "expiry": expiry, "kind": "opt", "root": "NIFTY"}
-        delta = pos._model_price_option_leg(
+        price_now, delta = pos._model_price_option_leg(
             p, S_base, ltp_base, qty=50, is_mcx=False,
             baseline_ts=baseline_ts, S_now=S_now, now=now,
         )
         assert delta is not None
+        assert price_now is not None
         T_now = days_to_expiry(expiry, ref=now, close_time=(15, 30)) / 365.0
-        expected = 50 * (black_scholes(S_now, K, T_now, 0.07, sigma_real, "PE") - ltp_base)
+        price_now_real_sigma = black_scholes(S_now, K, T_now, 0.07, sigma_real, "PE")
+        expected = 50 * (price_now_real_sigma - ltp_base)
         assert delta == pytest.approx(expected, rel=0.05)
         assert delta > 0
+        assert price_now == pytest.approx(price_now_real_sigma, rel=0.05)
+        assert delta == pytest.approx(50 * (price_now - ltp_base))
 
     def test_reconciliation_failure_returns_none(self):
         """A baseline captured AFTER the option's own expiry (T_base <= 0,
@@ -465,20 +475,22 @@ class TestPriceOptionLegHandComputed:
         baseline_ts = datetime(2026, 11, 24, 15, 30, tzinfo=IST)  # AFTER expiry
         now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
         p = {"strike": 5500.0, "opt_type": "CE", "expiry": expiry, "kind": "opt", "root": "CRUDEOIL"}
-        delta = pos._model_price_option_leg(
+        price_now, delta = pos._model_price_option_leg(
             p, S_base=5550.0, ltp_base=80.0, qty=100, is_mcx=True,
             baseline_ts=baseline_ts, S_now=5600.0, now=now,
         )
         assert delta is None
+        assert price_now is None, "both values must be None TOGETHER, never price_now alone"
 
     def test_missing_strike_returns_none(self):
         p = {"strike": None, "opt_type": "CE", "expiry": date(2026, 12, 18), "kind": "opt"}
-        delta = pos._model_price_option_leg(
+        price_now, delta = pos._model_price_option_leg(
             p, S_base=5550.0, ltp_base=80.0, qty=100, is_mcx=True,
             baseline_ts=datetime(2026, 11, 24, 15, 30, tzinfo=IST),
             S_now=5600.0, now=datetime(2026, 11, 25, 10, 0, tzinfo=IST),
         )
         assert delta is None
+        assert price_now is None
 
 
 # ---------------------------------------------------------------------------
@@ -915,3 +927,247 @@ class TestWireRoundTrip:
         r.model_day_pnl = 777.0
         masked = msgspec.structs.replace(r, account="T#####1")
         assert masked.model_day_pnl == 777.0
+
+
+# ---------------------------------------------------------------------------
+# `PositionRow.model_price` (2026-12-02 sibling-field redesign) —
+# `_model_price_futures_leg_now` and `_model_price_one_option_candidate`'s
+# new (price_now, delta) return shape.
+#
+# Asymmetry under test: a FUTURES leg's raw `model_price` (= `last_price`)
+# needs no baseline at all, so it's available strictly MORE often than
+# `model_day_pnl` (whose delta formula DOES need `prev_close`). An OPTION
+# leg's raw `model_price` is the Black-Scholes/Black-76 price at a
+# CALIBRATED σ, and σ is only ever calibrated FROM the leg's own baseline —
+# so for an option leg the two fields are populated or left None TOGETHER,
+# never independently.
+# ---------------------------------------------------------------------------
+
+class TestFuturesLegPriceNow:
+    def test_returns_last_price_when_valid(self):
+        r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
+                  quantity=10, last_price=65000.0, prev_close=64500.0)
+        assert pos._model_price_futures_leg_now(r) == pytest.approx(65000.0)
+
+    def test_none_when_last_price_zero(self):
+        r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
+                  quantity=10, last_price=0.0, prev_close=64500.0)
+        assert pos._model_price_futures_leg_now(r) is None
+
+    def test_none_when_last_price_malformed(self):
+        r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX", quantity=10)
+        import msgspec as _msc
+        bad = _msc.structs.replace(r, last_price=float("nan"))
+        # NaN > 0 is False in Python, so this degrades to a real `None`
+        # — never a fabricated/leaked NaN — same convention the futures
+        # delta helper already relies on.
+        assert pos._model_price_futures_leg_now(bad) is None
+
+    def test_available_even_with_no_resolved_baseline(self):
+        """A futures leg opened THIS session (`prev_settlement_pnl is
+        None`) has NO `model_day_pnl` — asserted here via the unchanged,
+        already-tested `_model_price_futures_leg` — yet `model_price` is
+        still available. This is the exact availability asymmetry
+        `PositionRow.model_price`'s own docstring documents."""
+        r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
+                  quantity=10, last_price=65000.0, prev_close=64500.0,
+                  prev_settlement_pnl=None)
+        assert pos._model_price_futures_leg(r) is None, "sanity: delta unavailable"
+        assert pos._model_price_futures_leg_now(r) == pytest.approx(65000.0), (
+            "model_price must still resolve — it needs no baseline at all"
+        )
+
+    def test_available_even_with_baseline_stale(self):
+        r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
+                  quantity=10, last_price=65000.0, prev_close=64500.0,
+                  prev_settlement_pnl=-10.0, baseline_stale=True)
+        assert pos._model_price_futures_leg(r) is None, "sanity: delta unavailable"
+        assert pos._model_price_futures_leg_now(r) == pytest.approx(65000.0)
+
+
+class TestOptionCandidatePriceNow:
+    """`_model_price_one_option_candidate` returns `(model_price,
+    model_day_pnl)` — both derived from ONE σ calibration, so they can
+    never independently disagree about whether a leg priced."""
+
+    def test_price_now_matches_hand_computed_black_76_and_agrees_with_delta(self):
+        S_base, K, sigma_real = 5550.0, 5500.0, 0.22
+        expiry = date(2026, 12, 18)
+        baseline_ts = datetime(2026, 11, 24, 15, 30, tzinfo=IST)
+        now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
+        T_base = days_to_expiry(expiry, ref=baseline_ts, close_time=(23, 30)) / 365.0
+        ltp_base = black_76(S_base, K, T_base, 0.07, sigma_real, "CE")
+        S_now = 5600.0
+
+        r = _row(tradingsymbol="CRUDEOIL26DEC5500CE", exchange="MCX",
+                 quantity=3000, prev_close=ltp_base, underlying_ltp=S_now)
+        p = {"strike": K, "opt_type": "CE", "expiry": expiry, "kind": "opt", "root": "CRUDEOIL"}
+
+        price_now, delta = pos._model_price_one_option_candidate(
+            r, p, "MCX", "CRUDEOIL26DECFUT",
+            {("MCX", "CRUDEOIL26DECFUT"): S_base}, baseline_ts, now,
+        )
+        assert price_now is not None and delta is not None
+
+        T_now = days_to_expiry(expiry, ref=now, close_time=(23, 30)) / 365.0
+        expected_price = black_76(S_now, K, T_now, 0.07, sigma_real, "CE")
+        assert price_now == pytest.approx(expected_price, rel=0.05)
+        # The two returned values must agree algebraically — delta IS
+        # qty * (price_now - ltp_base), the identity `grammar.
+        # _theo_reprice_opt_leg` enforces internally — proving the
+        # extraction in grammar.py didn't desynchronize the two.
+        assert delta == pytest.approx(r.quantity * (price_now - ltp_base))
+
+    def test_both_none_together_when_no_resolved_baseline(self):
+        """Unlike the futures case, an option leg opened THIS session
+        (`prev_settlement_pnl is None`) gets NEITHER field — there is no
+        σ to price against without a baseline."""
+        r = _row(tradingsymbol="CRUDEOIL26DEC5500CE", exchange="MCX",
+                 quantity=3000, prev_close=80.0, underlying_ltp=5600.0,
+                 prev_settlement_pnl=None)
+        p = {"strike": 5500.0, "opt_type": "CE", "expiry": date(2026, 12, 18),
+             "kind": "opt", "root": "CRUDEOIL"}
+        price_now, delta = pos._model_price_one_option_candidate(
+            r, p, "MCX", "CRUDEOIL26DECFUT",
+            {("MCX", "CRUDEOIL26DECFUT"): 5550.0},
+            datetime(2026, 11, 24, 15, 30, tzinfo=IST),
+            datetime(2026, 11, 25, 10, 0, tzinfo=IST),
+        )
+        assert price_now is None
+        assert delta is None
+
+    def test_both_none_together_on_calibration_failure(self):
+        """A baseline captured AFTER the option's own expiry (T_base<=0 —
+        the same degenerate shape `TestPriceOptionLegHandComputed.
+        test_reconciliation_failure_returns_none` uses) must leave BOTH
+        fields None, never price_now alone."""
+        expiry = date(2026, 11, 20)
+        baseline_ts = datetime(2026, 11, 24, 15, 30, tzinfo=IST)  # AFTER expiry
+        now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
+        r = _row(tradingsymbol="CRUDEOIL26NOV5500CE", exchange="MCX",
+                 quantity=100, prev_close=80.0, underlying_ltp=5600.0)
+        p = {"strike": 5500.0, "opt_type": "CE", "expiry": expiry, "kind": "opt", "root": "CRUDEOIL"}
+        price_now, delta = pos._model_price_one_option_candidate(
+            r, p, "MCX", "CRUDEOIL26NOVFUT",
+            {("MCX", "CRUDEOIL26NOVFUT"): 5550.0}, baseline_ts, now,
+        )
+        assert price_now is None
+        assert delta is None
+
+    def test_both_none_together_when_s_base_unresolved(self):
+        r = _row(tradingsymbol="CRUDEOIL26DEC5500CE", exchange="MCX",
+                 quantity=100, prev_close=80.0, underlying_ltp=5600.0)
+        p = {"strike": 5500.0, "opt_type": "CE", "expiry": date(2026, 12, 18),
+             "kind": "opt", "root": "CRUDEOIL"}
+        price_now, delta = pos._model_price_one_option_candidate(
+            r, p, "MCX", "CRUDEOIL26DECFUT", {},  # no S_base resolved for this anchor
+            datetime(2026, 11, 24, 15, 30, tzinfo=IST),
+            datetime(2026, 11, 25, 10, 0, tzinfo=IST),
+        )
+        assert price_now is None
+        assert delta is None
+
+
+class TestEnrichEndToEndModelPrice:
+    """End-to-end: `_enrich_model_day_pnl` stamps `model_price` across a
+    mixed batch (equity + futures + option), matching `model_day_pnl`'s
+    own row-type classification boundary, but with the futures/options
+    availability asymmetry documented above."""
+
+    def test_mixed_batch_model_price_across_row_types(self):
+        S_base, K, sigma_real = 65000.0, 64500.0, 0.16
+        expiry = date(2026, 12, 18)
+        now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
+        T_base = days_to_expiry(expiry, ref=datetime(2026, 11, 24, 15, 30, tzinfo=IST),
+                                 close_time=(23, 30)) / 365.0
+        ltp_base = black_76(S_base, K, T_base, 0.07, sigma_real, "CE")
+        S_now = 65800.0
+
+        rows = [
+            _row(tradingsymbol="RELIANCE", exchange="NSE",
+                 quantity=10, last_price=2500.0, prev_close=2480.0),
+            _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
+                 quantity=5, last_price=S_now, prev_close=S_base),
+            _row(tradingsymbol="GOLD26DEC64500CE", exchange="MCX",
+                 quantity=10, last_price=999.0, prev_close=ltp_base,
+                 underlying_ltp=S_now),
+        ]
+
+        with patch(
+            "backend.brokers.broker_apis.fetch_holidays", return_value=set()
+        ), patch(
+            "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
+        ):
+            asyncio.run(pos._enrich_model_day_pnl(rows))
+
+        # Equity row — never classified as F&O, stays at the schema
+        # default None (same convention as model_day_pnl for this row).
+        assert rows[0].model_price is None
+
+        # Futures row — model_price == last_price exactly, no vol component.
+        assert rows[1].model_price == pytest.approx(S_now)
+
+        # Option row — model_price is the Black-76 theoretical price,
+        # close to the hand-computed value at the SAME frozen sigma.
+        assert rows[2].model_price is not None
+        T_now_real = days_to_expiry(expiry, ref=now, close_time=(23, 30)) / 365.0
+        price_now_real_sigma = black_76(S_now, K, T_now_real, 0.07, sigma_real, "CE")
+        assert rows[2].model_price == pytest.approx(price_now_real_sigma, rel=0.05)
+
+        # The option row's model_day_pnl and model_price agree
+        # algebraically — same identity proven at the unit level above,
+        # now proven through the full orchestrator too.
+        assert rows[2].model_day_pnl == pytest.approx(
+            10 * (rows[2].model_price - ltp_base)
+        )
+
+    def test_futures_model_price_survives_even_when_day_pnl_has_no_baseline(self):
+        """End-to-end proof of the futures availability asymmetry: a
+        futures leg with NO resolved baseline gets `model_price` (=
+        last_price) but no `model_day_pnl`."""
+        rows = [
+            _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
+                 quantity=5, last_price=65800.0, prev_close=65000.0,
+                 prev_settlement_pnl=None),
+        ]
+        now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
+        with patch(
+            "backend.brokers.broker_apis.fetch_holidays", return_value=set()
+        ), patch(
+            "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
+        ):
+            asyncio.run(pos._enrich_model_day_pnl(rows))
+
+        assert rows[0].model_price == pytest.approx(65800.0)
+        assert rows[0].model_day_pnl is None
+
+
+class TestModelPriceWireRoundTrip:
+    """`PositionRow.model_price` round-trips as JSON null when unset —
+    same missing-vs-zero convention `TestWireRoundTrip` above pins for
+    `model_day_pnl`."""
+
+    def test_none_round_trips_as_json_null_not_zero(self):
+        import msgspec
+        r = _row(tradingsymbol="X")
+        assert r.model_price is None
+        raw = msgspec.json.encode(r)
+        assert b'"model_price":null' in raw
+        decoded = msgspec.json.decode(raw, type=PositionRow)
+        assert decoded.model_price is None
+
+    def test_real_value_round_trips_exactly(self):
+        import msgspec
+        r = _row(tradingsymbol="X")
+        r.model_price = 999.25
+        raw = msgspec.json.encode(r)
+        assert b'"model_price":999.25' in raw
+        decoded = msgspec.json.decode(raw, type=PositionRow)
+        assert decoded.model_price == pytest.approx(999.25)
+
+    def test_structs_replace_preserves_the_field_through_scope_and_mask(self):
+        import msgspec
+        r = _row(tradingsymbol="X", account="TEST001")
+        r.model_price = 888.0
+        masked = msgspec.structs.replace(r, account="T#####1")
+        assert masked.model_price == 888.0

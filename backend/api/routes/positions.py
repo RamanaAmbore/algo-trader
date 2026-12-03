@@ -3057,6 +3057,28 @@ def _model_price_futures_leg(r) -> "float | None":
     return _theo_reprice_fut_leg({"qty": r.quantity, "S_base": prev_close}, last_price)
 
 
+def _model_price_futures_leg_now(r) -> "float | None":
+    """The raw per-unit `model_price` for ONE futures leg — `last_price`
+    itself. See `PositionRow.model_price`'s own docstring: a future has
+    no implied-vol component, so its "model" price IS its live traded
+    price, with no separate Black-Scholes/Black-76 formula to apply.
+
+    Deliberately NOT gated by `_model_leg_has_resolved_baseline(r)` —
+    that gate exists purely for `model_day_pnl`'s DIFF against
+    `prev_close`, which this raw current-price field has no need of at
+    all. Available strictly MORE often than `model_day_pnl` as a direct
+    consequence: a futures leg opened THIS session (no genuine prior-
+    session baseline yet) still gets a valid `model_price` the instant
+    `last_price` itself resolves to a real positive number.
+
+    Returns `None` (never 0) when `last_price` isn't yet resolved."""
+    try:
+        last_price = float(r.last_price or 0.0)
+    except (TypeError, ValueError):
+        return None
+    return last_price if last_price > 0 else None
+
+
 def _model_leg_has_resolved_baseline(r) -> bool:
     """True when *r* has a GENUINE prior-session `daily_book` baseline —
     `prev_settlement_pnl is not None` (the same "has a real baseline"
@@ -3193,17 +3215,20 @@ async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) 
 
 
 def _model_price_option_leg(p: dict, S_base: float, ltp_base: float, qty: int,
-                           is_mcx: bool, baseline_ts, S_now: float, now) -> "float | None":
-    """One option leg's model Day P&L — calibrate σ at baseline,
-    reprice "now", diff. REUSES the SEPARATE loss-guard feature's own
-    pure calibration function VERBATIM, `agent_engine._capture_opt_leg_
-    baseline(p, S_base, ltp_base, qty, is_mcx, baseline_ts)`: same
-    implied-vol bisection, same `agent_engine._theo_baseline_reconciles`
-    sanity check (returns `None` on a non-reconciling calibration — e.g.
-    an expiry-day/near-zero-time-value contract — exactly the guard the
-    separate feature relies on), same returned baseline-dict shape. NO
-    new Black-Scholes/Black-76 math is written here or anywhere in this
-    redesign.
+                           is_mcx: bool, baseline_ts, S_now: float, now) -> "tuple[float | None, float | None]":
+    """One option leg's model price + model Day P&L — calibrate σ at
+    baseline, reprice "now", diff. REUSES the SEPARATE loss-guard
+    feature's own pure calibration function VERBATIM, `agent_engine.
+    _capture_opt_leg_baseline(p, S_base, ltp_base, qty, is_mcx,
+    baseline_ts)`: same implied-vol bisection, same `agent_engine._theo_
+    baseline_reconciles` sanity check (returns `None` on a non-
+    reconciling calibration — e.g. an expiry-day/near-zero-time-value
+    contract — exactly the guard the separate feature relies on), same
+    returned baseline-dict shape. NO new Black-Scholes/Black-76 math is
+    written here or anywhere in this redesign, and `grammar.py` itself is
+    left COMPLETELY UNTOUCHED (2026-12-02 `model_price` addition) — this
+    function calls the real-money `loss-positions-total` guard's own
+    `grammar._theo_reprice_opt_leg` exactly as before.
 
     This function differs from that feature ONLY in what it feeds that
     calibration: durable `ltp_base`/`S_base` (this leg's own prior-session
@@ -3214,16 +3239,31 @@ def _model_price_option_leg(p: dict, S_base: float, ltp_base: float, qty: int,
     module's `alert_state`/`_LIVE_THEO_DAILY_LOSS_CACHE` — it's a pure
     function of its explicit arguments.
 
-    Reprices via `grammar._theo_reprice_opt_leg` VERBATIM (frozen σ,
-    current spot, current time-to-expiry). Returns `None` on any
-    calibration or reprice failure."""
+    Returns `(model_price_now, model_day_pnl_delta)` — both `None`
+    together on any calibration or reprice failure (an option leg's raw
+    price has no existence apart from a resolved baseline; see
+    `PositionRow.model_price`'s own docstring). `model_day_pnl_delta` is
+    computed via `grammar._theo_reprice_opt_leg` VERBATIM (frozen σ,
+    current spot, current time-to-expiry) — unchanged from before this
+    field was added. `model_price_now` is extracted from the SAME
+    calibrated baseline `b` with ZERO new math and ZERO changes to
+    `grammar.py`: `_theo_reprice_opt_leg`'s own formula is `qty ×
+    (price_now − ltp_base)`, so calling it again with `qty=1` and
+    `ltp_base=0.0` collapses that formula to exactly `price_now`
+    (`1 × (price_now − 0.0) == price_now` in IEEE arithmetic) — reusing
+    the identical σ/spot/time-to-expiry inputs the delta call just used,
+    so the two values can never disagree about whether this leg priced."""
     from backend.api.algo.agent_engine import _capture_opt_leg_baseline
     from backend.api.algo.grammar import _theo_reprice_opt_leg
 
     b = _capture_opt_leg_baseline(p, S_base, ltp_base, qty, is_mcx, baseline_ts)
     if b is None:
-        return None
-    return _theo_reprice_opt_leg(b, S_now, now)
+        return None, None
+    delta = _theo_reprice_opt_leg(b, S_now, now)
+    if delta is None:
+        return None, None
+    price_now = _theo_reprice_opt_leg({**b, "qty": 1, "ltp_base": 0.0}, S_now, now)
+    return price_now, delta
 
 
 def _model_session_boundary_cutoff(ref):
@@ -3267,27 +3307,38 @@ async def _model_resolve_option_s_base_map(rows: list, anchor_pairs_needed: set,
 
 
 def _model_price_one_option_candidate(r, p: dict, anchor_exch: str, anchor_sym: str,
-                                     S_base_map: dict, baseline_ts, now) -> "float | None":
+                                     S_base_map: dict, baseline_ts, now) -> "tuple[float | None, float | None]":
     """One option candidate's gating + pricing — extracted from
     `_enrich_model_day_pnl`'s per-leg loop to keep that function
-    under the radon complexity gate. Returns `None` on any gate,
-    calibration, or reprice failure — same "skip, never fabricate"
-    convention every other helper in this family uses."""
+    under the radon complexity gate. Returns `(model_price_now,
+    model_day_pnl_delta)` — both `None` together on any gate,
+    calibration, or reprice failure, same "skip, never fabricate"
+    convention every other helper in this family uses.
+
+    Delegates both values to `_model_price_option_leg` (unchanged
+    signature) — one σ calibration per leg, `grammar.py` itself left
+    completely untouched by the 2026-12-02 `model_price` addition. See
+    that function's own docstring for how `model_price`/`model_day_pnl`
+    are derived from the identical baseline so they can never
+    independently disagree about whether a leg priced (and why an
+    OPTION leg's raw price has no existence apart from a resolved
+    baseline at all, unlike a futures leg's — `PositionRow.model_price`'s
+    own docstring)."""
     from backend.api.algo.derivatives import is_mcx_underlying
     if not _model_leg_has_resolved_baseline(r):
-        return None
+        return None, None
     S_base = S_base_map.get((anchor_exch, anchor_sym))
     if S_base is None or S_base <= 0:
-        return None
+        return None, None
     try:
         ltp_base = float(r.prev_close or 0.0)
     except (TypeError, ValueError):
-        return None
+        return None, None
     if ltp_base <= 0:
-        return None
+        return None, None
     S_now = getattr(r, "underlying_ltp", None)
     if not S_now or S_now <= 0:
-        return None
+        return None, None
     is_mcx = is_mcx_underlying(p.get("root") or "")
     try:
         return _model_price_option_leg(
@@ -3295,12 +3346,12 @@ def _model_price_one_option_candidate(r, p: dict, anchor_exch: str, anchor_sym: 
         )
     except Exception as exc:
         logger.debug(f"[MODEL-DAY-PNL] option reprice failed for {r.tradingsymbol}: {exc}")
-        return None
+        return None, None
 
 
 async def _enrich_model_day_pnl(rows: list, *, anchor_ts=None) -> None:
-    """In-place: stamp `model_day_pnl` on every non-flat F&O
-    position row, computed FRESH on every call from durable data only —
+    """In-place: stamp `model_day_pnl` AND `model_price` on every non-flat
+    F&O position row, computed FRESH on every call from durable data only —
     no process-memory cache, no dependency on any live background tick
     having ever run this session. See the module-comment block above this
     function for the full rationale (2026-12-01 redesign of the HTTP
@@ -3343,10 +3394,12 @@ async def _enrich_model_day_pnl(rows: list, *, anchor_ts=None) -> None:
     Pipeline:
       1. `_model_classify_rows` — pure Pass-1 classification (futures vs.
          option candidates, which underlying-anchor closes are needed).
-      2. Futures legs priced directly (`_model_price_futures_leg`) — no
-         further DB work. Gated on `_model_leg_has_resolved_baseline` —
-         a position opened THIS session has no genuine baseline and must
-         never be priced against a stale broker `close_price`.
+      2. Futures legs: `model_price` is stamped from `_model_price_
+         futures_leg_now` (= `last_price`, no baseline needed at all —
+         see that function's own docstring), and `model_day_pnl` from
+         `_model_price_futures_leg` (unchanged, still gated on `_model_
+         leg_has_resolved_baseline`). These two are DELIBERATELY gated
+         differently — `model_price` is available strictly MORE often.
       3. Option-candidate underlyings' baseline close (S_base) resolved,
          anchored to `ref = anchor_ts or now`: tier (a) sibling row in
          this batch (`_model_sibling_anchor_closes`, no DB — a sibling
@@ -3358,17 +3411,22 @@ async def _enrich_model_day_pnl(rows: list, *, anchor_ts=None) -> None:
       4. One shared approximate `baseline_ts` resolved
          (`_model_prior_trading_day(ref)`) — reused for every option leg's
          σ calibration this call.
-      5. Each option leg priced (`_model_price_option_leg`), gated on
-         `_model_leg_has_resolved_baseline` (same new-position guard as
-         futures), reusing `row.underlying_ltp` (already stamped by
-         `_enrich_position_greeks` moments earlier) as S_now — no second
-         broker quote call — and real wall-clock `now` for T_now.
+      5. Each option leg priced via `_model_price_one_option_candidate`,
+         gated on `_model_leg_has_resolved_baseline` (same new-position
+         guard as futures) — returns `(model_price, model_day_pnl)`
+         TOGETHER from the SAME σ calibration (an option leg's raw price
+         has no existence apart from a resolved baseline, unlike a
+         futures leg's — see `PositionRow.model_price`'s own docstring),
+         reusing `row.underlying_ltp` (already stamped by `_enrich_
+         position_greeks` moments earlier) as S_now — no second broker
+         quote call — and real wall-clock `now` for T_now.
 
     A leg that can't be priced (no resolved baseline, missing S_base,
     calibration failure, reprice failure) is simply left at the schema
-    default `None` — never a fabricated 0. Any unexpected exception at
-    the top level is caught and logged; this field is additive and must
-    never 500 (or blank) the whole positions response."""
+    default `None` for whichever field(s) couldn't resolve — never a
+    fabricated 0. Any unexpected exception at the top level is caught and
+    logged; these fields are additive and must never 500 (or blank) the
+    whole positions response."""
     if not rows:
         return
     try:
@@ -3390,6 +3448,9 @@ async def _enrich_model_day_pnl(rows: list, *, anchor_ts=None) -> None:
         fut_idx, opt_candidates, anchor_pairs_needed = _model_classify_rows(rows)
 
         for i in fut_idx:
+            price_now = _model_price_futures_leg_now(rows[i])
+            if price_now is not None:
+                rows[i].model_price = price_now
             delta = _model_price_futures_leg(rows[i])
             if delta is not None:
                 rows[i].model_day_pnl = delta
@@ -3405,9 +3466,11 @@ async def _enrich_model_day_pnl(rows: list, *, anchor_ts=None) -> None:
         baseline_ts = _dt.combine(prior_day, _time(15, 30), tzinfo=ref.tzinfo)
 
         for i, (p, anchor_exch, anchor_sym) in opt_candidates.items():
-            delta = _model_price_one_option_candidate(
+            price_now, delta = _model_price_one_option_candidate(
                 rows[i], p, anchor_exch, anchor_sym, S_base_map, baseline_ts, now,
             )
+            if price_now is not None:
+                rows[i].model_price = price_now
             if delta is not None:
                 rows[i].model_day_pnl = delta
     except Exception as exc:
