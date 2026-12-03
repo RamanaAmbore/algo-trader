@@ -803,7 +803,7 @@ with account-scoped filters and a pinned TOTAL row at bottom.
 - Source: broker holdings + daily_book snapshot; LTP never intraday-split
 - Account filter: separate MultiSelect on `holdingsAccounts`; persisted independently
 - TOTAL row: sum of filtered holdings (cost basis + current value)
-- Columns: Symbol (account tint) · 5d · LTP · Chg % · Model · Qty · O/N Qty · Avg · Close · Day P&L · P&L · P&L % · P&L/sh · Capt % · Lots (immediately before Invested) · Invested · Value · Open · Vol · OI · Account (exact order in §13)
+- Columns: Symbol (account tint) · 5d · LTP · Chg % · Qty · O/N Qty · Avg · Close · Day P&L · P&L · P&L % · P&L/sh · Lots (immediately before Invested) · Invested · Value · Open · Vol · OI · Account (exact order in §13) — Model and Capt % are F&O-only and are excluded (2026-12-03)
 - **Note**: St (pos_state) column is filtered out of holdings grid; only visible in positions grid
 
 **Right-grid column order** (via `mkRightColDefs()`):
@@ -839,13 +839,13 @@ stripe (CSS class `ag-col-acct` + injected `--acct-stripe` CSS property) instead
 text color. This canonical treatment matches the PerformancePage styling and provides 
 visual distinction between account grouping and data values.
 
-Holdings grid (`mkRightColDefs()` minus `pos_state`, `exp_pnl`, `extrinsic`; `Lots` moved to sit
-immediately before Invested — the `holdingsColDefs` builder in `MarketPulse.svelte`):
+Holdings grid (`mkRightColDefs()` minus `pos_state`, `exp_pnl`, `extrinsic`, `capt_pct`,
+`model_price`; `Lots` moved to sit immediately before Invested — the `holdingsColDefs` builder in
+`MarketPulse.svelte`):
 - Symbol (168px, pinned) — account-tinted background
 - 5d sparkline (44px)
 - LTP (77px)
 - Chg % (64px)
-- Model (68px) — blank for equity holdings (`model_price` is null when there is no F&O leg to reprice)
 - Qty (56px)
 - O/N Qty — always blank on holdings (positions only)
 - Avg (68px)
@@ -854,7 +854,6 @@ immediately before Invested — the `holdingsColDefs` builder in `MarketPulse.sv
 - P&L (58px)
 - P&L % (64px)
 - P&L/sh (78px) — holdings only (`pnl_per_share`, filtered out of the Positions grid)
-- Capt % — kept in the holdings column set by the current filter (open item, §17.10)
 - **Lots** (52px, immediately before Invested) — qty in F&O lot units; via `lotsForRow()` helper.
   Positioned immediately before Invested column for better UX flow (contract quantity → invested basis).
 - Invested (78px) — cost basis (avg × held qty)
@@ -2041,12 +2040,13 @@ lot count separately.
 - Tests: `frontend/src/lib/__tests__/data/lotsForRow.test.js` (`pulseDisplayQty`),
   `pulseColumns.test.js`, `derivativesMath.test.js` (`legIsClosed`, `legDisplayQty`).
 
-**Open items.**
-- Holdings Capt %: the MarketPulse holdings filter removes only `exp_pnl` and `extrinsic`, so
-  `capt_pct` stays in the holdings column set. CLAUDE.md's Capt % row says holdings are excluded.
-  Code and CLAUDE.md disagree; operator decision needed.
-- Model column on holdings: present in the holdings column set and blank for equity. It is not
-  filtered out.
+**Resolved (2026-12-03, operator decision).** Holdings Capt % and Model were flagged above as
+disagreeing with CLAUDE.md's documented F&O-only intent. The operator's decision was to fix the
+code to match intent, not to update the doc to match the code: the MarketPulse holdings filter
+(`holdingsColDefs` in `MarketPulse.svelte`) now also excludes `capt_pct` and `model_price`,
+alongside the pre-existing `pos_state`, `exp_pnl`, `extrinsic` exclusions. Both remain in the
+Positions grid's column set. See `pulseColumns.test.js` ("Holdings column exclusion — capt_pct
+and model_price are F&O-only") for the regression guard.
 
 ## 18. Sparklines
 

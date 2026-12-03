@@ -4009,9 +4009,13 @@
     // pinnedBottomRowData semantics).
     // Holdings grid omits the pos_state column (pair/orphan/GTT state
     // is a positions-only concept; showing it on holdings rows misleads).
+    // capt_pct and model_price are F&O-only concepts too (lifetime P&L vs.
+    // theoretical Exp P&L, and the frozen-vol Black-Scholes/Black-76 model
+    // reprice) — equity holdings have no model-derived price or theoretical
+    // payoff to compare against, so both are excluded here (2026-12-03).
     const holdingsColDefs = (() => {
       const cols = rightColDefs.filter(c =>
-        !['pos_state', 'exp_pnl', 'extrinsic'].includes(c.colId)
+        !['pos_state', 'exp_pnl', 'extrinsic', 'capt_pct', 'model_price'].includes(c.colId)
       );
       const lotsIdx   = cols.findIndex(c => c.colId === 'lots');
       const invValIdx = cols.findIndex(c => c.colId === 'inv_val');

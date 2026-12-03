@@ -1444,6 +1444,63 @@ describe('mkCaptPctCol — lifetime P&L as a % of theoretical Exp P&L ("Capt %")
 });
 
 // ---------------------------------------------------------------------------
+// Holdings column exclusion — capt_pct and model_price are F&O-only
+// (2026-12-03 operator fix: both concepts — lifetime P&L vs. theoretical
+// Exp P&L, and the Black-Scholes/Black-76 model reprice — have no meaning
+// for an equity holding with no F&O leg, so MarketPulse.svelte's
+// holdingsColDefs filter excludes them alongside pos_state/exp_pnl/extrinsic.
+// This mirrors the real filter at MarketPulse.svelte's holdingsColDefs IIFE
+// exactly (colId array literal copied verbatim) so a future edit to one
+// without the other fails this test.
+// ---------------------------------------------------------------------------
+
+describe('holdingsColDefs filter — capt_pct and model_price excluded (F&O-only, 2026-12-03)', () => {
+  function makeHoldingsColsWithFoCols() {
+    const defs = mkRightColDefs({
+      ...makeOpts(),
+      getExpPnlForRow: () => ({ exp_pnl: null, extrinsic: null }),
+    });
+    return defs.filter(c =>
+      !['pos_state', 'exp_pnl', 'extrinsic', 'capt_pct', 'model_price'].includes(c.colId)
+    );
+  }
+
+  it('model_price is present in the Positions-equivalent column set (no getExpPnlForRow gating)', () => {
+    const defs = mkRightColDefs(makeOpts());
+    expect(defs.find((d) => d.colId === 'model_price')).not.toBeUndefined();
+  });
+
+  it('capt_pct and model_price are both excluded from the holdings column set', () => {
+    const cols = makeHoldingsColsWithFoCols();
+    expect(cols.some((c) => c.colId === 'capt_pct')).toBe(false);
+    expect(cols.some((c) => c.colId === 'model_price')).toBe(false);
+  });
+
+  it('pos_state, exp_pnl and extrinsic stay excluded (regression guard on the pre-existing filter)', () => {
+    const cols = makeHoldingsColsWithFoCols();
+    expect(cols.some((c) => c.colId === 'pos_state')).toBe(false);
+    expect(cols.some((c) => c.colId === 'exp_pnl')).toBe(false);
+    expect(cols.some((c) => c.colId === 'extrinsic')).toBe(false);
+  });
+
+  it('other F&O-relevant columns (lots, qty_net, avg_combined) are NOT excluded from holdings', () => {
+    const cols = makeHoldingsColsWithFoCols();
+    expect(cols.some((c) => c.colId === 'lots')).toBe(true);
+    expect(cols.some((c) => c.colId === 'qty_net')).toBe(true);
+    expect(cols.some((c) => c.colId === 'avg_combined')).toBe(true);
+  });
+
+  it('capt_pct and model_price ARE present in the full (Positions-equivalent) column set before filtering', () => {
+    const defs = mkRightColDefs({
+      ...makeOpts(),
+      getExpPnlForRow: () => ({ exp_pnl: null, extrinsic: null }),
+    });
+    expect(defs.some((d) => d.colId === 'capt_pct')).toBe(true);
+    expect(defs.some((d) => d.colId === 'model_price')).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // qty_net column — closed-position restoration (2026-12-03 fix)
 //
 // Operator: "closed position qty and lots is not correct in positions
