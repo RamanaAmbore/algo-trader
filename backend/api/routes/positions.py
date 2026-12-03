@@ -3149,9 +3149,13 @@ async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, prior_trading_
     are SESSION-BOUNDARY gated instead:
       (b) `daily_book`, `kind IN ('positions', 'holdings')`,
           `captured_at < cutoff` (the same settlement cutoff
-          `_override_stale_close_from_snapshot` uses) — covers an
-          underlying that WAS held/snapshotted by some other account
-          before the prior session's close.
+          `_override_stale_close_from_snapshot` uses), narrowed to the
+          row whose OWN session (`expiry_freeze.session_date_of
+          (captured_at)`) is EXACTLY `prior_trading_day` (fixed
+          2026-12-03, same defect class as tier (c) below — see that
+          fix's own docstring) — covers an underlying that WAS held/
+          snapshotted by some other account before the prior session's
+          close.
       (c) `ohlcv_daily` close, `date == prior_trading_day` (EXACT match,
           fixed 2026-12-03 — see below) — covers a pure index (e.g.
           "NIFTY 50") or any anchor never held as a position/holding at
@@ -3189,18 +3193,22 @@ async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, prior_trading_
     problem degrades to "skip these underlyings", never a 500 for the
     whole positions response.
 
-    NOTE (residual, NOT fixed here — out of this fix's scope): tier (b)
-    above has the identical staleness-class risk — it accepts the latest
-    `daily_book` row with `captured_at < cutoff` with no check that row's
-    own session is `prior_trading_day`. An anchor whose most recent
-    cross-account snapshot is a week old would still be served as
-    "yesterday's close". The one-line shape of that fix would be
-    `session_date_of(captured_at) == prior_trading_day`, mirroring this
-    function's own tier (c) fix."""
+    Fixed 2026-12-03 (tier b, twin of the tier (c) fix above): tier (b)
+    previously accepted the single most-recent `daily_book` row with
+    `captured_at < cutoff` with no check that row's OWN session actually
+    IS `prior_trading_day` — an anchor whose most recent cross-account
+    snapshot was a week old would have been served as "yesterday's
+    close". `expiry_freeze.session_date_of(captured_at)` (the SAME
+    helper `_model_prior_trading_day`/`_model_session_boundary_cutoff`
+    already use for this exact "which trading session" question — never
+    a second, independently-reimplemented rule) is now compared against
+    `prior_trading_day`; a mismatch means `None` for that one anchor,
+    same missing-vs-zero convention as tier (c)."""
     if not pairs:
         return {}
     from sqlalchemy import text as _sql_text
     from backend.api.database import async_session
+    from backend.api.algo.expiry_freeze import session_date_of
 
     out: dict = {}
     exchs = [p[0] for p in pairs]
@@ -3208,7 +3216,7 @@ async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, prior_trading_
     try:
         async with async_session() as session:
             result = await session.execute(_sql_text("""
-                SELECT DISTINCT ON (exchange, symbol) exchange, symbol, ltp
+                SELECT DISTINCT ON (exchange, symbol) exchange, symbol, ltp, captured_at
                 FROM daily_book
                 WHERE kind IN ('positions', 'holdings')
                   AND ltp IS NOT NULL AND ltp > 0
@@ -3218,7 +3226,13 @@ async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, prior_trading_
                   )
                 ORDER BY exchange, symbol, captured_at DESC
             """).bindparams(cutoff=cutoff), {"exchs": exchs, "syms": syms})
-            for exch, sym, ltp in result.all():
+            for exch, sym, ltp, captured_at_val in result.all():
+                # Reject the single most-recent pre-cutoff row unless its
+                # OWN session is EXACTLY prior_trading_day — see this
+                # function's own docstring for the staleness bug this
+                # closes (twin of the tier (c) fix below).
+                if session_date_of(captured_at_val) != prior_trading_day:
+                    continue
                 if ltp is not None and float(ltp) > 0:
                     out[(str(exch).upper(), str(sym))] = float(ltp)
     except Exception as exc:

@@ -282,7 +282,11 @@ class TestSiblingAnchorClose:
 class TestUnheldAnchorBaselineDbFallback:
     def test_daily_book_tier_resolves(self):
         pairs = {("NSE", "NIFTY 50")}
-        session = _mock_session([("NSE", "NIFTY 50", 24850.0)])
+        # captured_at dated EXACTLY the prior_trading_day argument below
+        # — required by tier (b)'s 2026-12-03 exact-session fix.
+        session = _mock_session(
+            [("NSE", "NIFTY 50", 24850.0, datetime(2026, 11, 27, 15, 30, tzinfo=IST))]
+        )
         with patch("backend.api.database.async_session", return_value=session):
             out = asyncio.run(
                 pos._model_fetch_unheld_anchor_baseline(
@@ -357,6 +361,87 @@ class TestUnheldAnchorBaselineDbFallback:
                 )
             )
         assert out == {}
+
+
+# ---------------------------------------------------------------------------
+# Fix 2026-12-03 — twin defect, tier (b) `daily_book`: the single
+# most-recent row with `captured_at < cutoff` was accepted with no check
+# that row's OWN session (`expiry_freeze.session_date_of(captured_at)`)
+# is actually `prior_trading_day`. An anchor whose most recent
+# cross-account snapshot was a week old would have been served as
+# "yesterday's close". Flagged as a residual in the tier (c) fix above;
+# closed here, same shape, same missing-vs-zero convention.
+# ---------------------------------------------------------------------------
+
+class TestDailyBookTierExactSessionMatchFix2026_12_03:
+    def test_stale_daily_book_row_is_rejected(self):
+        """A `daily_book` row captured during a session BEFORE the real
+        prior trading day must never substitute for it."""
+        pairs = {("MCX", "GOLD27FEBFUT")}
+        # The only daily_book row for this anchor was captured during
+        # Dec 1's session — one session BEFORE the real prior trading
+        # day (Dec 2).
+        session = _mock_session(
+            [("MCX", "GOLD27FEBFUT", 124694.0,
+              datetime(2026, 12, 1, 23, 45, tzinfo=IST))]
+        )
+        with patch("backend.api.database.async_session", return_value=session):
+            out = asyncio.run(
+                pos._model_fetch_unheld_anchor_baseline(
+                    pairs, datetime(2026, 12, 3, 8, 0, tzinfo=IST),
+                    date(2026, 12, 2),  # the REAL prior trading day
+                )
+            )
+        assert out == {}, (
+            "a daily_book row captured during Dec 1's session must never "
+            "substitute for the real prior trading day (Dec 2) — same "
+            "staleness-class defect as the tier (c) ohlcv_daily fix above"
+        )
+
+    def test_row_captured_during_prior_trading_day_session_is_used(self):
+        """No regression: a row captured during the real prior trading
+        day's own session is still accepted and used."""
+        pairs = {("MCX", "GOLD27FEBFUT")}
+        session = _mock_session(
+            [("MCX", "GOLD27FEBFUT", 127084.0,
+              datetime(2026, 12, 2, 23, 45, tzinfo=IST))]
+        )
+        with patch("backend.api.database.async_session", return_value=session):
+            out = asyncio.run(
+                pos._model_fetch_unheld_anchor_baseline(
+                    pairs, datetime(2026, 12, 3, 8, 0, tzinfo=IST),
+                    date(2026, 12, 2),
+                )
+            )
+        assert out == {("MCX", "GOLD27FEBFUT"): 127084.0}
+
+    def test_end_to_end_stale_daily_book_row_leaves_leg_fields_none(self):
+        """End-to-end: with no sibling GOLD27FEBFUT row in the batch and
+        the only daily_book row dated one session too early, the GOLD
+        option leg's `model_price`/`model_day_pnl` must both stay
+        `None` — never silently priced off the wrong baseline."""
+        now = datetime(2026, 12, 3, 10, 0, tzinfo=IST)
+        rows = [
+            _row(tradingsymbol="GOLD27FEB130000CE", exchange="MCX",
+                 quantity=-400, last_price=600.0, prev_close=500.0,
+                 underlying_ltp=126500.0),
+        ]
+        session = _mock_session(
+            [("MCX", "GOLD27FEBFUT", 124694.0,
+              datetime(2026, 12, 1, 23, 45, tzinfo=IST))]
+        )
+
+        with patch(
+            "backend.brokers.broker_apis.fetch_holidays", return_value=set()
+        ), patch(
+            "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
+        ), patch(
+            "backend.api.database.async_session", return_value=session,
+        ):
+            asyncio.run(pos._enrich_model_day_pnl(rows))
+
+        assert rows[0].model_price is None
+        assert rows[0].model_day_pnl is None
 
 
 # ---------------------------------------------------------------------------
@@ -710,7 +795,14 @@ class TestEnrichEndToEndViaDbFallback:
                  quantity=50, last_price=50.0, prev_close=ltp_base,
                  underlying_ltp=S_now),
         ]
-        db_session = _mock_session([("NSE", "NIFTY 50", S_base)])
+        # captured_at dated EXACTLY the real prior trading day (Nov 24,
+        # the same session the hand-computed T_base above anchors to) —
+        # tier (b)'s own 2026-12-03 exact-session fix requires this to
+        # resolve; see TestDailyBookTierExactSessionMatchFix2026_12_03
+        # for the case where it does NOT match.
+        db_session = _mock_session(
+            [("NSE", "NIFTY 50", S_base, datetime(2026, 11, 24, 15, 30, tzinfo=IST))]
+        )
 
         with patch(
             "backend.brokers.broker_apis.fetch_holidays", return_value=set()
