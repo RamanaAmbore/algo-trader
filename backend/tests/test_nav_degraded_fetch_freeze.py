@@ -419,6 +419,13 @@ class TestComputeFirmNavFreezesOnDegradedAccount:
             "backend.api.algo.nav._resolve_conn_keys",
             new=AsyncMock(return_value=["ZG0790", "DH6847"]),
         ), patch(
+            # 2026-12-03 Kite real-cash NAV fix: per-account formula is
+            # now keyed on broker identity, not broker_pnl_history
+            # coverage — DH6847 must resolve as non-Kite so it keeps the
+            # unchanged v4 fallback this test's own docstring expects.
+            "backend.brokers.registry._broker_id_for",
+            side_effect=lambda a: "dhan" if str(a).upper().startswith("DH") else "zerodha_kite",
+        ), patch(
             "backend.api.helpers.snapshot_gate._any_segment_open", return_value=True,
         ), patch(
             "backend.brokers.broker_apis.fetch_margins",
@@ -440,16 +447,15 @@ class TestComputeFirmNavFreezesOnDegradedAccount:
         assert snap["cash_total"] == pytest.approx(30000.0), (
             "DH6847's LKG cash leg must not silently collapse to 0"
         )
-        # This file's own autouse `_no_realized_pnl_phase_by_default`
-        # fixture neutralizes `_fetch_realized_pnl_phase()` to a bare
-        # `AsyncMock(return_value=0.0)` that never populates
-        # `covered_by_account` — so every account here defaults to
-        # `covered=False` (the v4 fallback). Per the 2026-11-30
-        # per-account fix, that means `nav` for BOTH accounts correctly
-        # INCLUDES cash via the v4 formula — exactly the pre-v5 answer,
-        # and exactly this test's own point (the margins LKG leg
-        # freezing into `nav`, not silently zeroing).
-        assert snap["by_account"]["ZG0790"]["nav_formula"] == "v4_fallback"
+        # 2026-12-03 Kite real-cash NAV fix: ZG0790 (Kite, via the
+        # `_broker_id_for` mock above) now ALWAYS uses the Kite
+        # real-cash formula, regardless of broker_pnl_history coverage
+        # — both this synthetic fixture's zero premium/positions values
+        # and the v4 fallback happen to agree numerically here (30000),
+        # so this test's actual point (the margins LKG leg freezing
+        # into `nav`, not silently zeroing) is unaffected either way.
+        # DH6847 (Dhan, via the mock) keeps the unchanged v4 fallback.
+        assert snap["by_account"]["ZG0790"]["nav_formula"] == "v5"
         assert snap["by_account"]["DH6847"]["nav_formula"] == "v4_fallback"
         assert snap["nav"] == pytest.approx(30000.0)
         assert snap["errors"], "a degraded fetch must populate errors, never stay silent"

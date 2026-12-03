@@ -465,49 +465,83 @@ them agrees by construction.
 
 ### NAV aggregate — per-account formula
 
-The firm NAV is the sum of each account's own `nav`. Each account uses the formula its data
-supports, so the firm figure is never driven by one formula for every account.
+The firm NAV is the sum of each account's own `nav`. Each account uses the formula its broker
+identity supports, so the firm figure is never driven by one formula for every account.
 
 **SSOT**: `compute_firm_nav()` in [nav.py](backend/api/algo/nav.py). `GET /api/nav/by-account`
 ([routes/nav.py](backend/api/routes/nav.py)) returns its `by_account` breakdown directly. The
 frontend does not recompute NAV.
 
+**2026-12-03 Kite real-cash NAV fix — CURRENT formula** (supersedes the 2026-11-30 "covered/
+uncovered" branch for which formula a Kite account uses; full defect writeup, live before/after
+numbers, and the open futures-settlement question are in `nav.py`'s own module docstring and the
+dated CLAUDE.md "Critical math guards" entry). Two confirmed, live defects in the 2026-11-30 "v5"
+formula for a Kite account: (A) it substituted real cash for the Console-synced
+`cumulative_realized_pnl` figure — not the same number, and that figure can go stale for days;
+(B) Kite always reports `realised = 0`, so a same-day-closed position's P&L (parked in
+`unrealised`) contributed nothing, because v5 gated `unrealised` on `quantity != 0`.
+
 | Account class | Today | `nav` formula | `nav_formula` |
 |---|---|---|---|
-| Covered (real `broker_pnl_history` coverage) | Kite | `holdings_mtm + unrealised_live + cumulative_realized_pnl + cash_flows_net`. Cash excluded. | `v5` |
-| Uncovered (no P&L history sync) | Dhan, Groww | `cash_sod + option_premium + unrealised + realised + holdings_mtm` (v4, unchanged). Cash included. | `v4_fallback` |
+| Kite (`_resolve_broker_kind_for_account` == `"kite"`) | ZG0790, ZJ6294 | `holdings_mtm + kite_positions_mtm + kite_cash` | `v5` |
+| Non-Kite | Dhan, Groww | `cash_sod + option_premium + unrealised + realised + holdings_mtm` (v4, UNCHANGED, byte-identical) | `v4_fallback` |
 
-**Components**:
-- `holdings_mtm`: Σ `cur_val` (qty × LTP) across holdings. Unchanged from v4.
-- `unrealised_live`: unrealised P&L on open positions (qty ≠ 0). For a covered account, the
-  day-scoped `realised` leg no longer feeds NAV; `cumulative_realized_pnl` replaces it.
-- `cumulative_realized_pnl`: persistent realised P&L per account, from `get_accumulated_pnl()`
-  in `backend/api/algo/pnl_history.py`. Today's realised trades are added from the live positions
-  fetch, because the history sync runs periodically, not intraday.
-- `cash_flows_net`: always 0.0 today. A placeholder for a deposit/withdrawal ledger.
-- `cash` (`cash_sod + option_premium`): informational for a covered account. It is the `nav`
-  ingredient for an uncovered account.
+**Components (Kite formula)**:
+- `kite_cash` = `opening_balance − option_premium` (`_funds_kite_cash_from_df()`) — the
+  SIGN-FLIPPED sibling of the informational `cash` field (`opening_balance + option_premium`).
+  Confirmed live 2026-12-03: `util option_premium` equals MINUS today's net option premium cash
+  flow exactly, so subtracting it restores the real premium receipt/payment into this morning's
+  SOD cash.
+- `kite_positions_mtm` (`_positions_kite_mtm_from_df()`), per row, classified via the existing
+  `parse_tradingsymbol()`:
+  - option (any quantity, including a same-day-closed `quantity == 0` row): `quantity × last_price`
+    — the open market value. A closed row correctly contributes 0 — its exit premium is already
+    in `kite_cash`; adding the row's `pnl` too would double-count it.
+  - everything else (futures, or anything the parser can't classify): `pnl`, UNGATED (any
+    quantity) — so a same-day-closed future still contributes its full M2M gain/loss. **Flagged
+    UNVERIFIED**: this treats `pnl` as the position's full gain/loss since entry, correct only if
+    NSE/MCX's daily futures-MTM cash settlement does NOT separately move `opening_balance` for a
+    carried position's prior-day move. Not resolved either way by 2026-12-03's live data (both
+    Kite accounts' only two futures rows were opened same-session). See `_kite_nonoption_term()`'s
+    own docstring for what to change if the answer turns out to be "yes".
+- `holdings_mtm`: unchanged — Σ `cur_val` (qty × LTP) across holdings.
+- `cumulative_realized_pnl`/`cash_flows_net`: now PURELY INFORMATIONAL for every account (Kite
+  included) — never load-bearing for `nav`.
+
+**Live before/after (2026-12-03, same probe moment)**: ZG0790 ₹1,11,19,348.68 → ₹1,17,68,560.85
+(+₹6,49,212); ZJ6294 ₹87,01,762.51 → ₹89,93,469.50 (+₹2,91,707).
 
 **Rules**:
 - Firm `nav` = Σ of each account's own `nav`.
-- `nav_formula` (`"v5"` or `"v4_fallback"`) is returned per account and shows which formula
-  drove that account's number.
+- `nav_formula` (`"v5"` or `"v4_fallback"`) is returned per account — the STRING is unchanged
+  from the 2026-11-30 fix (so no consumer branching on it needs to change); only `"v5"`'s MEANING
+  changed. It is now selected by broker identity, never by `broker_pnl_history` coverage.
 - `understated` is set only by a genuine data problem: two accounts colliding under account
-  masking, or a fetch failure. Lacking P&L history sync is a valid formula choice, not a flag.
-- `pos_m2m` in `by_account` now always means `unrealised_live`, whichever formula is in use.
+  masking, or a fetch failure. Lacking P&L history sync is never flagged — it no longer
+  determines which formula an account uses at all.
+- `pos_m2m` in `by_account` still always means `unrealised_live` (informational), whichever
+  formula is in use.
 - Collateral has no effect on NAV. Pledged shares are already counted in `holdings_mtm`.
+- Selling or buying an option moves `kite_cash` and `kite_positions_mtm` by equal and opposite
+  amounts at the moment of entry, so `nav` itself does not move — the operator's NAV-neutral-
+  premium principle, now enforced structurally rather than via an additive cancellation term.
 
-**Known limitations (as of 2026-11-30)**:
-- Realised P&L is gross of brokerage and charges, not net.
+**Known limitations (as of 2026-12-03)**:
+- The futures-settlement question above is open — flagged, not resolved.
+- Realised P&L (the now-informational `cumulative_realized_pnl` figure) is gross of brokerage
+  and charges, not net.
 - 2026-04-01 is the intentional baseline for all realized-P&L tracking (operator instruction,
   reaffirmed 2026-11-30 — matches `_BACKFILL_START` in `scripts/kite_console_pnl_sync.py` and
-  `_DEFAULT_BACKFILL_START` in `scripts/dhan_pnl_sync.py`). Trading before that date is not, and
-  is not intended to be, reconstructed into `nav` — this is a deliberate baseline, not an open gap.
+  `_DEFAULT_BACKFILL_START` in `scripts/dhan_pnl_sync.py`).
 - Real deposits and withdrawals do not move NAV. `cash_flows_net` is hard-wired to 0.0 until a
   ledger source exists.
+- Dhan/Groww's `option_premium` field has no confirmed source/semantics (see
+  `_funds_null_cash_accounts`'s own docstring) — the Kite-only sign-flip and market-value
+  treatment is deliberately NOT extended to them.
 
-**Invariant**: a covered account's realised P&L must not drop out of NAV when the broker's
-day-scoped field stops returning it. An uncovered account's NAV stays on the v4 formula.
+**Invariant**: a Kite account's `nav` never substitutes a Console-synced historical figure for
+real cash, and a same-day-closed Kite row (option or future) is never silently dropped from
+`nav`. A non-Kite account's `nav` stays byte-identical to the pre-2026-12-03 v4 formula.
 
 ---
 
@@ -949,6 +983,7 @@ after close (snapshot path). See [DESIGN_GUIDE.md §21.5.5](DESIGN_GUIDE.md) for
 
 | Date | Change |
 |---|---|
+| 2026-12-03 | fix(nav): Kite real-cash NAV fix — supersedes the 2026-11-30 covered/uncovered branch for which formula a Kite account uses. Fixed two confirmed live defects: (A) v5 substituted real cash for the Console-synced `cumulative_realized_pnl` figure; (B) a same-day-closed Kite position (realised always 0) contributed nothing. New formula, Kite only: `holdings_mtm + kite_positions_mtm + kite_cash`, keyed on broker identity not coverage. Dhan/Groww unchanged. See §2 "NAV aggregate — per-account formula". Files: `backend/api/algo/nav.py`. |
 | 2026-10-07 | fix(nav): 08:00 fallback path now sets ltp and prev_close together (commit 8b7dca73) — `fix_daily_book_prev_close()` fallback (when settlement_map unavailable) now sets `ltp` alongside `prev_close` in new-session mode (≥08:00 IST). Previously only `prev_close` was set in fallback, causing stale ltp and ~0.5–2 bps visible mismatch between LTP and P.Close immediately after 08:00 transition. See §4 "Snapshot Freeze and Reset" subsection "08:00 IST Transition: Settlement Price Alignment." File: `backend/api/algo/daily_snapshot.py` (line 1227). |
 | 2026-07-11 | v1.0 initial spec from codebase implementation |
 | 2026-07-13 | EXP Slot spec: documented closed-leg (qty=0) handler; partial-close realized P&L (`leg.realised`) in open-leg formula |

@@ -1,0 +1,485 @@
+"""Tests for the 2026-12-03 Kite real-cash NAV fix (see nav.py module
+docstring's "Kite real-cash NAV fix" section).
+
+Two confirmed, live, real-money defects in the pre-fix v5 formula for a
+COVERED (today: Kite) account:
+
+  Defect A — v5 substituted real cash for the Console-synced
+  `cumulative_realized_pnl` figure, understating NAV.
+  Defect B — Kite always reports `realised = 0`; a same-day-closed
+  position's P&L (which stays in `unrealised`) contributed nothing to
+  `nav` because v5 gated `unrealised` on `quantity != 0`.
+
+The live-shaped fixtures below are the EXACT raw margins + positions
+rows captured from a live `fetch_margins()`/`fetch_positions()` probe
+on prod on 2026-12-03 (via a standalone `navprobe.py` script run under
+`RAMBOQ_USE_CONN_SERVICE=1`), for accounts ZG0790 and ZJ6294 — the same
+two accounts and numbers the operator-reported investigation and the
+advisor's reconciliation are keyed on. The OLD/NEW nav values below
+were hand-derived from these SAME raw rows (not copied from any
+narrative table) and cross-checked to the rupee against the
+investigator's own reconciliation.
+"""
+
+from __future__ import annotations
+
+import math
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pandas as pd
+import pytest
+
+from backend.api.algo.nav import (
+    _resolve_broker_kind_for_account,
+    _funds_from_df,
+    _funds_kite_cash_from_df,
+    _positions_kite_mtm_from_df,
+    _kite_nonoption_term,
+    compute_firm_nav,
+)
+
+
+def _test_broker_id_for(account: str) -> str:
+    a = (account or "").upper()
+    if a.startswith("DH"):
+        return "dhan"
+    if a.startswith("GR"):
+        return "groww"
+    return "zerodha_kite"
+
+
+# ---------------------------------------------------------------------------
+# _resolve_broker_kind_for_account
+# ---------------------------------------------------------------------------
+
+class TestResolveBrokerKindForAccount:
+    def test_kite_id_normalises_to_kite(self):
+        with patch("backend.brokers.registry._broker_id_for", return_value="zerodha_kite"):
+            assert _resolve_broker_kind_for_account("ZG0790") == "kite"
+        with patch("backend.brokers.registry._broker_id_for", return_value="kite"):
+            assert _resolve_broker_kind_for_account("ZG0790") == "kite"
+
+    def test_dhan_id_normalises_to_dhan(self):
+        with patch("backend.brokers.registry._broker_id_for", return_value="dhan"):
+            assert _resolve_broker_kind_for_account("DH6847") == "dhan"
+
+    def test_groww_id_normalises_to_groww(self):
+        with patch("backend.brokers.registry._broker_id_for", return_value="groww"):
+            assert _resolve_broker_kind_for_account("GR87DF") == "groww"
+
+    def test_resolution_failure_defaults_to_kite(self):
+        with patch("backend.brokers.registry._broker_id_for", side_effect=RuntimeError("boom")):
+            assert _resolve_broker_kind_for_account("ANYTHING") == "kite"
+
+
+# ---------------------------------------------------------------------------
+# _funds_kite_cash_from_df — sign flip
+# ---------------------------------------------------------------------------
+
+class TestFundsKiteCashFromDf:
+    def test_sign_flipped_relative_to_funds_from_df(self):
+        df = pd.DataFrame([
+            {"account": "ZG0790", "avail opening_balance": 100000.0, "util option_premium": -30000.0},
+        ])
+        old_cash, _ = _funds_from_df(df)
+        new_cash, accts = _funds_kite_cash_from_df(df)
+        assert old_cash == pytest.approx(70000.0)   # 100000 + (-30000)
+        assert new_cash == pytest.approx(130000.0)  # 100000 - (-30000)
+        assert accts == ["ZG0790"]
+
+    def test_zero_premium_both_formulas_agree(self):
+        df = pd.DataFrame([
+            {"account": "ZG0790", "avail opening_balance": 50000.0, "util option_premium": 0.0},
+        ])
+        old_cash, _ = _funds_from_df(df)
+        new_cash, _ = _funds_kite_cash_from_df(df)
+        assert old_cash == pytest.approx(new_cash) == pytest.approx(50000.0)
+
+    def test_empty_df(self):
+        assert _funds_kite_cash_from_df(None) == (0.0, [])
+        assert _funds_kite_cash_from_df(pd.DataFrame()) == (0.0, [])
+
+
+# ---------------------------------------------------------------------------
+# _positions_kite_mtm_from_df / _kite_nonoption_term
+# ---------------------------------------------------------------------------
+
+class TestPositionsKiteMtmFromDf:
+    def test_open_option_uses_market_value_not_pnl(self):
+        """An OPEN option contributes quantity × last_price — NOT its
+        pnl, which would double-count the entry premium already
+        reflected in the sign-flipped cash term."""
+        df = pd.DataFrame([
+            {"account": "ZG0790", "tradingsymbol": "NIFTY24DEC20000CE",
+             "quantity": -10.0, "last_price": 15.0, "pnl": 99999.0},
+        ])
+        total, accts = _positions_kite_mtm_from_df(df)
+        assert total == pytest.approx(-150.0)
+        assert accts == ["ZG0790"]
+
+    def test_closed_option_contributes_zero_not_its_pnl(self):
+        """Defect-A sibling: a same-day-closed option (quantity == 0)
+        must contribute 0 via quantity × last_price — its exit premium
+        is already in `_funds_kite_cash_from_df()`'s cash term. Adding
+        the row's own `pnl` here as well would double-count it."""
+        df = pd.DataFrame([
+            {"account": "ZJ6294", "tradingsymbol": "GOLD26DEC125000PE",
+             "quantity": 0.0, "last_price": 2076.0, "unrealised": 323900.0,
+             "realised": 0.0, "pnl": 323900.0},
+        ])
+        total, _ = _positions_kite_mtm_from_df(df)
+        assert total == pytest.approx(0.0)
+
+    def test_future_uses_pnl_ungated_defect_b_fix(self):
+        """Defect B fix: a future (or any non-option row) uses `pnl`
+        ungated — i.e. for ANY quantity, so a same-day-closed future
+        still contributes its full M2M gain/loss."""
+        open_future = pd.DataFrame([
+            {"account": "ZG0790", "tradingsymbol": "GOLDM27JANFUT",
+             "quantity": 20.0, "last_price": 128929.0, "pnl": -4920.0},
+        ])
+        closed_future = pd.DataFrame([
+            {"account": "ZG0790", "tradingsymbol": "GOLDM27JANFUT",
+             "quantity": 0.0, "last_price": 128929.0, "pnl": -4920.0},
+        ])
+        total_open, _ = _positions_kite_mtm_from_df(open_future)
+        total_closed, _ = _positions_kite_mtm_from_df(closed_future)
+        assert total_open == pytest.approx(-4920.0)
+        assert total_closed == pytest.approx(-4920.0), (
+            "a closed future must contribute its pnl exactly like an "
+            "open one — unlike the closed-option case above, there is "
+            "no quantity gate for a non-option row"
+        )
+
+    def test_unclassifiable_symbol_falls_to_nonoption_term(self):
+        df = pd.DataFrame([
+            {"account": "ZG0790", "tradingsymbol": "RELIANCE",
+             "quantity": 100.0, "last_price": 2500.0, "pnl": 500.0},
+        ])
+        total, _ = _positions_kite_mtm_from_df(df)
+        assert total == pytest.approx(500.0), "RELIANCE is not F&O-shaped, so it uses pnl"
+
+    def test_missing_pnl_column_falls_back_to_unrealised_plus_realised(self):
+        assert _kite_nonoption_term({"unrealised": 400.0, "realised": 100.0}) == pytest.approx(500.0)
+        assert _kite_nonoption_term({"pnl": None, "unrealised": 400.0, "realised": 100.0}) == pytest.approx(500.0)
+
+    def test_pnl_present_but_none_still_falls_back(self):
+        assert _kite_nonoption_term({"pnl": None, "unrealised": 10.0, "realised": 0.0}) == pytest.approx(10.0)
+
+    def test_empty_df(self):
+        assert _positions_kite_mtm_from_df(None) == (0.0, [])
+        assert _positions_kite_mtm_from_df(pd.DataFrame()) == (0.0, [])
+
+    def test_multi_account_split(self):
+        df = pd.DataFrame([
+            {"account": "ZG0790", "tradingsymbol": "NIFTY24DEC20000CE", "quantity": -10.0, "last_price": 15.0},
+            {"account": "ZJ6294", "tradingsymbol": "GOLDM27JANFUT", "quantity": 50.0, "pnl": -3780.0},
+        ])
+        total, accts = _positions_kite_mtm_from_df(df)
+        assert total == pytest.approx(-150.0 - 3780.0)
+        assert set(accts) == {"ZG0790", "ZJ6294"}
+
+
+# ---------------------------------------------------------------------------
+# Live-shaped fixture — ZG0790 / ZJ6294, 2026-12-03 prod probe
+# ---------------------------------------------------------------------------
+
+# Raw margins rows, exactly as captured from a live fetch_margins() call.
+_ZG0790_MARGINS = {
+    "account": "ZG0790", "avail opening_balance": 5810784.6, "util option_premium": -786950.0,
+}
+_ZJ6294_MARGINS = {
+    "account": "ZJ6294", "avail opening_balance": 2709879.0, "util option_premium": -671050.0,
+}
+
+# Raw positions rows, exactly as captured from a live fetch_positions() call.
+_ZG0790_POSITIONS = [
+    {"account": "ZG0790", "tradingsymbol": "GOLD26DEC125000CE", "quantity": -400.0,
+     "average_price": 5098.75, "last_price": 7180.0, "pnl": -832500.0, "unrealised": -832500.0, "realised": 0.0},
+    {"account": "ZG0790", "tradingsymbol": "GOLD26DEC128000PE", "quantity": -100.0,
+     "average_price": 4048.50, "last_price": 3022.0, "pnl": 102650.0, "unrealised": 102650.0, "realised": 0.0},
+    {"account": "ZG0790", "tradingsymbol": "GOLD26DEC130000PE", "quantity": -100.0,
+     "average_price": 3821.00, "last_price": 3955.5, "pnl": -13450.0, "unrealised": -13450.0, "realised": 0.0},
+    {"account": "ZG0790", "tradingsymbol": "GOLDM26DEC125000CE", "quantity": -80.0,
+     "average_price": 4195.00, "last_price": 6255.0, "pnl": -164800.0, "unrealised": -164800.0, "realised": 0.0},
+    {"account": "ZG0790", "tradingsymbol": "GOLDM26DEC127000PE", "quantity": -80.0,
+     "average_price": 4264.75, "last_price": 3014.5, "pnl": 100020.0, "unrealised": 100020.0, "realised": 0.0},
+    {"account": "ZG0790", "tradingsymbol": "GOLDM27JANFUT", "quantity": 20.0,
+     "average_price": 129175.00, "last_price": 128929.0, "pnl": -4920.0, "unrealised": -4920.0, "realised": 0.0},
+]
+_ZJ6294_POSITIONS = [
+    {"account": "ZJ6294", "tradingsymbol": "GOLD26DEC128000PE", "quantity": -200.0,
+     "average_price": 4049.50, "last_price": 3022.0, "pnl": 205500.0, "unrealised": 205500.0, "realised": 0.0},
+    {"account": "ZJ6294", "tradingsymbol": "GOLD26DEC130000PE", "quantity": -200.0,
+     "average_price": 3932.50, "last_price": 3955.5, "pnl": -4600.0, "unrealised": -4600.0, "realised": 0.0},
+    {"account": "ZJ6294", "tradingsymbol": "GOLDM27JANFUT", "quantity": 50.0,
+     "average_price": 129046.60, "last_price": 128971.0, "pnl": -3780.0, "unrealised": -3780.0, "realised": 0.0},
+    # Same-day-closed leg — overnight_quantity == -400, quantity == 0,
+    # the exact Defect-B row (unrealised +3,23,900, realised 0).
+    {"account": "ZJ6294", "tradingsymbol": "GOLD26DEC125000PE", "quantity": 0.0,
+     "overnight_quantity": -400.0, "average_price": 0.0, "last_price": 2076.0,
+     "pnl": 323900.0, "unrealised": 323900.0, "realised": 0.0},
+]
+
+# Verified live holdings_mtm figures (captured the same probe moment).
+_ZG0790_HOLDINGS_MTM = 9487056.25
+_ZJ6294_HOLDINGS_MTM = 7011820.5
+
+
+class TestLiveShapedKiteFix:
+    """Both accounts computed together in one `compute_firm_nav()`
+    call, exactly as the live probe did. `_fetch_pnl_coverage()` is
+    mocked to return the SAME `cumulative_realized_pnl` the live probe
+    observed, so the OLD-formula assertions below are cross-checked
+    against that run's real informational figure, not an invented one.
+    """
+
+    async def _run(self):
+        funds_df = pd.DataFrame([_ZG0790_MARGINS, _ZJ6294_MARGINS])
+        positions_df = pd.DataFrame(_ZG0790_POSITIONS + _ZJ6294_POSITIONS)
+        holdings_df = pd.DataFrame([
+            {"account": "ZG0790", "tradingsymbol": "HOLD1", "opening_quantity": 1.0,
+             "cur_val": _ZG0790_HOLDINGS_MTM},
+            {"account": "ZJ6294", "tradingsymbol": "HOLD2", "opening_quantity": 1.0,
+             "cur_val": _ZJ6294_HOLDINGS_MTM},
+        ])
+        with patch(
+            "backend.api.algo.nav._resolve_conn_keys",
+            new=AsyncMock(return_value=["ZG0790", "ZJ6294"]),
+        ), patch(
+            "backend.brokers.registry._broker_id_for", side_effect=_test_broker_id_for,
+        ), patch(
+            "backend.api.helpers.snapshot_gate._any_segment_open", return_value=True,
+        ), patch(
+            "backend.brokers.broker_apis.fetch_margins", return_value=[funds_df],
+        ), patch(
+            "backend.brokers.broker_apis.fetch_positions", return_value=[positions_df],
+        ), patch(
+            "backend.api.helpers.snapshot_gate.is_exchange_closed_now", return_value=False,
+        ), patch(
+            "backend.brokers.broker_apis.fetch_holdings", return_value=[holdings_df],
+        ), patch(
+            "backend.brokers.kite_ticker.get_ticker",
+            return_value=MagicMock(get_ltp_by_sym=MagicMock(return_value=None)),
+        ), patch(
+            "backend.api.algo.nav._fetch_pnl_coverage",
+            new=AsyncMock(return_value=(
+                {"ZG####": 2445292.43, "ZJ####": 1492822.01},
+                {"ZG####": __import__("datetime").date(2026, 11, 29),
+                 "ZJ####": __import__("datetime").date(2026, 11, 29)},
+            )),
+        ):
+            return await compute_firm_nav()
+
+    @pytest.mark.asyncio
+    async def test_fix_reproduces_confirmed_live_numbers(self):
+        from backend.shared.helpers.utils import register_accounts
+        register_accounts(["ZG0790", "ZJ6294"])
+
+        snap = await self._run()
+        zg = snap["by_account"]["ZG0790"]
+        zj = snap["by_account"]["ZJ6294"]
+
+        assert zg["nav_formula"] == "v5"
+        assert zj["nav_formula"] == "v5"
+
+        # NEW (fixed) values — hand-derived from the raw rows above,
+        # confirmed to the rupee against the independent reconciliation.
+        assert zg["nav"] == pytest.approx(11768560.85, abs=0.5)
+        assert zj["nav"] == pytest.approx(8993469.50, abs=0.5)
+
+        summed = sum(v["nav"] for v in snap["by_account"].values())
+        assert summed == pytest.approx(snap["nav"], abs=0.5)
+
+    @pytest.mark.asyncio
+    async def test_old_formula_on_the_same_inputs_was_understated(self):
+        """Proves the OLD (pre-fix) v5 formula — holdings + unrealised
+        [quantity != 0] + cumulative_realized_pnl — understates both
+        accounts by the exact confirmed live gaps (ZG0790 ≈ ₹6,49,212,
+        ZJ6294 ≈ ₹2,91,707), computed here from the SAME raw rows (not
+        copied from a narrative table)."""
+        zg_unrealised_live = sum(
+            r["unrealised"] for r in _ZG0790_POSITIONS if r["quantity"] != 0
+        )
+        zg_old_nav = _ZG0790_HOLDINGS_MTM + zg_unrealised_live + 2445292.43
+        assert zg_old_nav == pytest.approx(11119348.68, abs=0.5)
+
+        zj_unrealised_live = sum(
+            r["unrealised"] for r in _ZJ6294_POSITIONS if r["quantity"] != 0
+        )
+        zj_old_nav = _ZJ6294_HOLDINGS_MTM + zj_unrealised_live + 1492822.01
+        assert zj_old_nav == pytest.approx(8701762.51, abs=0.5)
+
+        new_zg = 11768560.85
+        new_zj = 8993469.50
+        assert (new_zg - zg_old_nav) == pytest.approx(649212.17, abs=0.5)
+        assert (new_zj - zj_old_nav) == pytest.approx(291706.99, abs=0.5)
+
+    def test_sell_value_confirms_units_not_lots(self):
+        """Units critical-math-guard check: `sell_value == |quantity| ×
+        average_price` for ZG0790's short rows confirms the live
+        positions frame already reports `quantity` in real contract
+        units (not lots), so `quantity × last_price` is the correct,
+        unscaled market value — never a second lot-size multiplication.
+        Verified against the raw `sell_value` figures captured
+        alongside this same probe (not reproduced in the fixture above
+        since nav.py's own formula never reads that column)."""
+        # GOLD26DEC125000CE: qty=-400, avg=5098.75, captured sell_value=2039500.
+        assert abs(-400) * 5098.75 == pytest.approx(2039500.0)
+        # GOLDM26DEC125000CE: qty=-80, avg=4195.00, captured sell_value=335600.
+        assert abs(-80) * 4195.00 == pytest.approx(335600.0)
+
+
+# ---------------------------------------------------------------------------
+# Symmetric premium cash-flow cases (long/short × open/overnight/close)
+# ---------------------------------------------------------------------------
+
+class TestSymmetricPremiumCashFlow:
+    """At an UNCHANGED price, opening or closing an option must move
+    `nav` by exactly 0 — the entry/exit premium is NAV-neutral by
+    construction (operator principle; see nav.py module docstring and
+    CLAUDE.md's "Option premium cash flow is NAV-neutral" entry), for
+    BOTH directions (long and short), checked directly against the
+    Kite-only helpers (no `compute_firm_nav()` plumbing needed for this
+    pure-math check)."""
+
+    @pytest.mark.parametrize("qty,avg,premium_received_or_paid", [
+        (-100, 50.0, 5000.0),   # short 100 @ 50 -> receives 5000 premium
+        (100, 50.0, -5000.0),   # long 100 @ 50 -> pays 5000 premium
+    ])
+    def test_opening_at_entry_price_is_nav_neutral(self, qty, avg, premium_received_or_paid):
+        # Before the trade: no position, cash unaffected by this trade yet.
+        cash_before = 0.0
+        pos_before = 0.0
+        # After the trade, at the SAME price (ltp == avg): cash moves by
+        # the real premium flow; the position's qty×ltp term appears.
+        cash_after = cash_before + premium_received_or_paid
+        df = pd.DataFrame([{"account": "A", "tradingsymbol": "NIFTY24DEC20000CE",
+                              "quantity": float(qty), "last_price": avg}])
+        pos_after, _ = _positions_kite_mtm_from_df(df)
+        nav_before = cash_before + pos_before
+        nav_after = cash_after + pos_after
+        assert nav_after == pytest.approx(nav_before, abs=0.01), (
+            "opening a position at its own entry price must not move nav "
+            "by itself — long and short alike"
+        )
+
+    @pytest.mark.parametrize("qty,avg", [(-100, 50.0), (100, 50.0)])
+    def test_closing_at_entry_price_is_nav_neutral(self, qty, avg):
+        """Closing (qty -> 0) at the SAME price it was opened at: the
+        closed-row `pnl` is 0 (no price move since entry), so
+        `_kite_nonoption_term`-shaped fallback (via the closed-option
+        quantity==0 zero-market-value rule) also contributes 0 — cash
+        was already adjusted once, at entry, and is not adjusted again
+        merely by closing at an unchanged price."""
+        closed_df = pd.DataFrame([{"account": "A", "tradingsymbol": "NIFTY24DEC20000CE",
+                                     "quantity": 0.0, "last_price": avg, "pnl": 0.0}])
+        pos_after_close, _ = _positions_kite_mtm_from_df(closed_df)
+        assert pos_after_close == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
+# Day-boundary continuity — old formula swings, new formula does not
+# ---------------------------------------------------------------------------
+
+class TestDayBoundaryContinuity:
+    """Entry day vs. the next day, SAME price, NO trades on day N+1 —
+    must give equal `nav` under the NEW Kite formula. Also pins the
+    REAL, observed `nav_daily` artifact size on the OLD informational
+    `cash_total` figure (2026-11-20→21, see CLAUDE.md's dated NAV
+    entry) from the actual recorded numbers, rather than a derived
+    hypothetical — the exact mechanism behind that specific swing
+    (whether Kite's `opening_balance` re-settles an open position's
+    premium a second time, or some other broker-side timing effect)
+    was NOT independently re-derivable from today's live probe data
+    alone and is deliberately NOT asserted as "proven" here; only the
+    historical fact and its size are pinned."""
+
+    def test_old_cash_total_recorded_a_2x_premium_swing_on_2026_11_20_to_21(self):
+        # Real recorded nav_daily values (CLAUDE.md, "Day-boundary..."
+        # entry): cash_total 10.40L -> 30.97L, holdings/positions_mtm
+        # unchanged, nav jumped +20.6L — exactly 2x that day's ~10.3L
+        # credit. Pinned here as a historical fact this redesign is
+        # responding to, not re-derived from first principles.
+        cash_total_2026_11_20 = 1040000.0
+        cash_total_2026_11_21 = 3097000.0
+        nav_swing = cash_total_2026_11_21 - cash_total_2026_11_20
+        premium_credit_that_day = 1030000.0
+        assert nav_swing == pytest.approx(2 * premium_credit_that_day, rel=0.01), (
+            "the OLD cash_total figure recorded a swing of ~2x the "
+            "day's premium with no offsetting position/holdings change "
+            "— this is why cash_total is informational-only post-"
+            "2026-12-03 and never summed into nav for a Kite account"
+        )
+
+    def test_new_kite_formula_is_invariant_when_nothing_actually_changes(self):
+        """A position held across a day boundary with NO trades and NO
+        price move: `opening_balance` and `option_premium` are BOTH
+        unchanged (nothing happened), so `kite_cash` and
+        `kite_positions_mtm` are each identical on both days — the
+        trivial, but necessary, steady-state regression this formula
+        must never break."""
+        funds_df = pd.DataFrame([
+            {"account": "A", "avail opening_balance": 100000.0, "util option_premium": -5000.0},
+        ])
+        positions_df = pd.DataFrame([
+            {"account": "A", "tradingsymbol": "NIFTY24DEC20000CE",
+             "quantity": -100.0, "last_price": 50.0, "pnl": 0.0},
+        ])
+
+        kite_cash_day_n, _ = _funds_kite_cash_from_df(funds_df)
+        kite_cash_day_n1, _ = _funds_kite_cash_from_df(funds_df)  # identical inputs, no trades
+        pos_mtm_day_n, _ = _positions_kite_mtm_from_df(positions_df)
+        pos_mtm_day_n1, _ = _positions_kite_mtm_from_df(positions_df)
+
+        nav_day_n = kite_cash_day_n + pos_mtm_day_n
+        nav_day_n1 = kite_cash_day_n1 + pos_mtm_day_n1
+        assert nav_day_n == pytest.approx(nav_day_n1)
+
+
+# ---------------------------------------------------------------------------
+# Dhan/Groww regression — byte-identical
+# ---------------------------------------------------------------------------
+
+class TestDhanGrowwUnchanged:
+    @pytest.mark.asyncio
+    async def test_dhan_account_nav_unaffected_by_kite_fix(self):
+        from backend.shared.helpers.utils import register_accounts
+        register_accounts(["DH3747", "DH6847", "GR87DF", "ZG0790", "ZJ6294"])
+
+        funds_df = pd.DataFrame([
+            {"account": "DH6847", "avail opening_balance": 88000.0, "util option_premium": 1200.0},
+        ])
+        positions_df = pd.DataFrame([
+            {"account": "DH6847", "symbol": "BANKNIFTY", "quantity": 25.0,
+             "unrealised": 3000.0, "realised": 500.0},
+        ])
+        with patch(
+            "backend.api.algo.nav._resolve_conn_keys", new=AsyncMock(return_value=["DH6847"]),
+        ), patch(
+            "backend.brokers.registry._broker_id_for", side_effect=_test_broker_id_for,
+        ), patch(
+            "backend.api.helpers.snapshot_gate._any_segment_open", return_value=True,
+        ), patch(
+            "backend.brokers.broker_apis.fetch_margins", return_value=[funds_df],
+        ), patch(
+            "backend.brokers.broker_apis.fetch_positions", return_value=[positions_df],
+        ), patch(
+            "backend.api.helpers.snapshot_gate.is_exchange_closed_now", return_value=False,
+        ), patch(
+            "backend.brokers.broker_apis.fetch_holdings", return_value=[pd.DataFrame()],
+        ), patch(
+            "backend.brokers.kite_ticker.get_ticker",
+            return_value=MagicMock(get_ltp_by_sym=MagicMock(return_value=None)),
+        ), patch(
+            "backend.api.algo.nav._fetch_pnl_coverage",
+            new=AsyncMock(return_value=({}, {})),
+        ):
+            snap = await compute_firm_nav()
+
+        dh = snap["by_account"]["DH6847"]
+        assert dh["nav_formula"] == "v4_fallback"
+        # Exact pre-fix v4 arithmetic: cash(88000+1200) + positions_mtm_v4
+        # (unrealised(3000, qty!=0) + realised(500, ungated)) + holdings(0).
+        assert dh["cash"] == pytest.approx(89200.0)
+        assert dh["nav"] == pytest.approx(89200.0 + 3500.0)

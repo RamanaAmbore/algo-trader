@@ -6,8 +6,89 @@ NAV = Σ by_account[account]["nav"]   — EACH account's own, correctly
                                         below), summed across every
                                         funded account.
 
-PER-ACCOUNT FORMULA CHOICE (2026-11-30, operator-approved — this is the
-actual fix, not an implementation detail):
+KITE REAL-CASH NAV FIX (2026-12-03 — CURRENT formula for a Kite
+account; SUPERSEDES the "COVERED account" bullet of the 2026-11-30
+section below, which is kept, unedited, purely as incident history):
+
+  Two confirmed, live, real-money defects in the 2026-11-30 "v5"
+  formula for a COVERED (today: Kite) account:
+
+    Defect A — v5 substituted real cash for the Console-synced
+    `cumulative_realized_pnl` figure. Those are NOT the same number:
+    cash also reflects deposited capital, holdings cost, and premium
+    still owed on open shorts, none of which `cumulative_realized_pnl`
+    captures. Live-verified exact gap on ZG0790 (2026-12-03): the v5
+    formula under-stated NAV by ₹6,49,212; on ZJ6294 by ₹2,91,707.
+
+    Defect B — Kite always reports `realised = 0` on every row. When a
+    position closes same-day, its P&L stays entirely in `unrealised`
+    (confirmed live: ZJ6294's closed GOLD26DEC125000PE, qty 0,
+    `unrealised = +3,23,900`, `realised = 0`). v5 counted `unrealised`
+    only for OPEN (`quantity != 0`) rows and `realised` only for
+    CLOSED (`quantity == 0`) rows — so that closed row contributed
+    NOTHING to NAV, invisible until the next (often-stale) Console
+    sync backfilled it.
+
+  CORRECTED formula, Kite accounts ONLY (selected via `broker_kind ==
+  "kite"`, resolved per account by `_resolve_broker_kind_for_account()`
+  — NEVER by `broker_pnl_history` coverage; see that function's own
+  docstring for why coverage is the wrong key once
+  `cumulative_realized_pnl` no longer drives `nav` for any account):
+
+      nav(kite_account) = holdings_mtm
+                         + kite_positions_mtm   (_positions_kite_mtm_from_df)
+                         + kite_cash            (_funds_kite_cash_from_df)
+
+  `kite_cash` = `opening_balance − option_premium` — the SIGN-FLIPPED
+  sibling of the pre-fix `cash_total` (`opening_balance +
+  option_premium`, which stays unchanged for every account's
+  informational `cash` field and the Dhan/Groww formula below).
+  Confirmed live 2026-12-03: `util option_premium` equals MINUS
+  today's net option premium cash flow exactly — subtracting it
+  restores today's real premium receipt/payment into `opening_balance`
+  (this morning's cash, before today's premium flow).
+
+  `kite_positions_mtm` classifies each row via the existing
+  `parse_tradingsymbol()` parser (never a second regex):
+    - option (`kind == 'opt'`): `quantity × last_price` — the row's
+      open market value, for ANY quantity, including a same-day-
+      closed `quantity == 0` row (which correctly contributes 0 — its
+      exit premium is already in `kite_cash` via the sign flip above;
+      adding the row's `pnl` on top would double-count it — this is
+      the exact point where an earlier draft of this fix, modelled on
+      the task's own hand-worked "qty×LTP PLUS pnl" sketch, was wrong
+      and had to be corrected after live reconciliation against
+      ZJ6294's real numbers).
+    - everything else (futures, or any row the parser can't classify):
+      `pnl`, ungated — see `_kite_nonoption_term()`'s own docstring for
+      the UNVERIFIED futures-settlement assumption this isolates (does
+      NSE/MCX's daily cash settlement of futures MTM separately touch
+      `opening_balance` for a carried position's prior-day move? Not
+      resolved either way by 2026-12-03's live data — both Kite
+      accounts' only two futures rows were opened same-session. See
+      the dated CLAUDE.md entry for the diagnostic query that settles
+      it, and this function's own docstring for what to change if the
+      answer turns out to be "yes").
+
+  `cumulative_realized_pnl`/`cash_flows_net` are now PURELY
+  INFORMATIONAL for every account (never load-bearing for `nav`) — see
+  `_nav_account_row()`'s own docstring. `nav_formula` keeps the SAME
+  two string values ("v5" / "v4_fallback") the 2026-11-30 fix
+  introduced, so no downstream route/test consumer that branches on
+  that string needs to change; only `"v5"`'s MEANING changed.
+
+  Live before/after (2026-12-03, same probe moment, Kite accounts
+  only): ZG0790 ₹1,11,19,348.68 → ₹1,17,68,560.85; ZJ6294
+  ₹87,01,762.51 → ₹89,93,469.50.
+
+  Dhan/Groww (`broker_kind != "kite"`) formula is UNCHANGED, byte-
+  identical to the 2026-11-30 "UNCOVERED account" bullet below.
+
+PER-ACCOUNT FORMULA CHOICE (2026-11-30, operator-approved — kept as
+incident history; the "COVERED account" bullet below is SUPERSEDED by
+the section above for which formula a Kite account actually uses — the
+"UNCOVERED account" bullet is still exactly correct and still governs
+every non-Kite account today):
 
   • COVERED account (real `broker_pnl_history` coverage exists — today:
     Kite accounts) uses the v5 formula, cash EXCLUDED:
@@ -251,6 +332,105 @@ def _funds_from_df(df) -> tuple[float, list[str]]:
     return cash_sum, accounts
 
 
+def _resolve_broker_kind_for_account(acct: str) -> str:
+    """Normalise `backend.brokers.registry._broker_id_for(acct)` (the
+    codebase's one canonical, DB-backed broker-identity resolver — see
+    that function's own docstring for its resolution order) into the
+    same three-bucket vocabulary `broker_apis._broker_kind()` already
+    uses: `"kite"` / `"dhan"` / `"groww"`.
+
+    2026-12-03 Kite real-cash NAV fix (see nav.py module docstring):
+    the per-account formula choice below is now keyed on broker
+    IDENTITY, not on whether `broker_pnl_history` happens to have a
+    synced row for that account (`covered`, as the pre-fix version of
+    this module did). Keying on coverage would have silently applied
+    the Kite-specific formula (sign-flipped premium, `qty × LTP` for
+    options) to any OTHER broker that later gains a Console-style P&L
+    sync — those brokers' raw margins/positions field semantics are not
+    guaranteed to match Kite's, so that formula must stay Kite-only by
+    construction, never by an incidental data-coverage fact.
+
+    Best-effort — any resolution failure (cold registry, DB
+    unreachable) defaults to `"kite"`, matching `_broker_id_for()`'s own
+    documented step-3 default ("every account today is Kite"); this
+    mirrors `broker_apis._broker_kind(broker)`'s identical default for
+    a `None` broker.
+    """
+    try:
+        from backend.brokers.registry import _broker_id_for
+        bid = (_broker_id_for(acct) or "").lower()
+    except Exception:
+        return "kite"
+    if "dhan" in bid:
+        return "dhan"
+    if "groww" in bid:
+        return "groww"
+    return "kite"
+
+
+def _funds_kite_cash_from_df(df) -> tuple[float, list[str]]:
+    """Kite-only per-account cash term for the NAV formula (2026-12-03
+    fix — see nav.py module docstring's "Kite real-cash NAV fix"
+    section): `opening_balance − option_premium`, the SIGN-FLIPPED
+    sibling of `_funds_from_df()`'s informational `cash_total`
+    (`opening_balance + option_premium`).
+
+    Confirmed live 2026-12-03 against ZG0790/ZJ6294's real margins:
+    `util option_premium` equals MINUS today's net option premium cash
+    flow exactly (e.g. ZG0790 sold ₹7,86,950 of premium today —
+    `avail opening_balance - avail cash` showed none of it yet, SOD
+    cash was unchanged — while `util option_premium` read exactly
+    −7,86,950). So `opening_balance` is this morning's cash BEFORE
+    today's premium flow, and SUBTRACTING `option_premium` (a double
+    negative on a short book) restores today's real premium receipt
+    into the figure. `_funds_from_df()`'s `+option_premium` convention
+    is UNCHANGED and must stay that way — it feeds the Dhan/Groww
+    `v4_fallback` nav path (byte-identical, untouched by this fix) and
+    the informational `cash`/`cash_total` display fields for every
+    account, Kite included.
+
+    Returns (cash_sum, accounts) — same shape as `_funds_from_df()`, so
+    it can be used by `_accumulate_by_account()` identically.
+    """
+    if df is None or df.empty:
+        return 0.0, []
+
+    lf = pl.from_pandas(df, nan_to_null=True)
+
+    if "avail opening_balance" in lf.columns:
+        cash_col = pl.col("avail opening_balance").cast(pl.Float64, strict=False).fill_null(0.0)
+    elif "cash" in lf.columns:
+        cash_col = pl.col("cash").cast(pl.Float64, strict=False).fill_null(0.0)
+    else:
+        cash_col = pl.lit(0.0)
+
+    if "util option_premium" in lf.columns:
+        prem_col = pl.col("util option_premium").cast(pl.Float64, strict=False).fill_null(0.0)
+    elif "option_premium" in lf.columns:
+        prem_col = pl.col("option_premium").cast(pl.Float64, strict=False).fill_null(0.0)
+    else:
+        prem_col = pl.lit(0.0)
+
+    cash_sum = float(
+        lf.select((cash_col - prem_col).sum()).to_series()[0] or 0.0
+    )
+
+    accounts: list[str] = []
+    if "account" in lf.columns:
+        accounts = (
+            lf.filter(
+                pl.col("account").is_not_null()
+                & (pl.col("account").cast(str) != "TOTAL")
+                & (pl.col("account").cast(str) != "")
+            )
+            .select(pl.col("account").cast(str).unique())
+            .to_series()
+            .to_list()
+        )
+
+    return cash_sum, accounts
+
+
 def _funds_null_cash_accounts(df) -> list[str]:
     """Return accounts in `df` whose cash figure (avail opening_balance /
     cash) is genuinely null — sibling to `_funds_from_df`, which
@@ -462,6 +642,118 @@ def _positions_realised_only_from_df(df) -> tuple[float, list[str]]:
         )
 
     return real_total, accounts
+
+
+def _kite_nonoption_term(row: dict) -> float:
+    """One row's contribution to the Kite positions M2M leg
+    (`_positions_kite_mtm_from_df()`) for a NON-option row — a future,
+    or any row `parse_tradingsymbol()` cannot classify. Isolated into
+    its own function (2026-12-03 fix) so the UNVERIFIED assumption
+    below can be swapped in ONE place without touching that function's
+    classification logic.
+
+    Returns the row's `pnl` (Kite's native field — confirmed live
+    2026-12-03 to equal `unrealised`, since Kite always reports
+    `realised = 0` on every row), summed UNGATED — i.e. for ANY
+    quantity, so a future closed earlier today still contributes its
+    full M2M gain/loss (the options branch's Defect-B fix, via
+    `quantity × last_price`, has no quantity gate for the identical
+    reason). Falls back to `unrealised + realised` when no `pnl` key is
+    present (a synthetic/test frame; never a second, independently-
+    derived formula — `realised` is summed ungated here exactly as
+    `_positions_legs_from_df()` already does for its own `realised`
+    leg).
+
+    UNVERIFIED, flagged explicitly (2026-12-03; see nav.py module
+    docstring's "Kite real-cash NAV fix" section and the dated
+    CLAUDE.md entry): this treats `pnl` as the position's FULL gain/
+    loss since entry, re-read fresh every day regardless of how many
+    sessions the position has been open — correct ONLY IF NSE/MCX's
+    daily cash settlement of futures MTM does NOT separately credit or
+    debit `avail opening_balance` for a carried position's PRIOR-day
+    move (i.e. SOD cash never itself moves on account of an open
+    future's MTM; only `pnl`, re-read fresh, does — so nothing is ever
+    double-counted). On 2026-12-03's live data this could NOT be
+    confirmed either way: ZG0790's and ZJ6294's only two futures rows
+    both had `overnight_quantity == 0` (opened same session) with
+    `pnl == m2m` exactly, so the two candidate treatments (`pnl`
+    since-entry vs. `m2m` today-only) are numerically identical today,
+    and this fix's reported before/after is unaffected regardless of
+    which is eventually confirmed correct. If SOD cash DOES already
+    absorb a carried future's prior-day MTM, this function must switch
+    to the row's `m2m` field for an overnight-carried
+    (`overnight_quantity != 0`) future, or a multi-day-carried future
+    will be double-counted. See CLAUDE.md's dated entry for the
+    operator-facing diagnostic query that settles this (compare
+    `opening_balance` day-over-day across a session boundary for an
+    account holding a future overnight).
+    """
+    pnl = row.get("pnl")
+    if pnl is not None:
+        try:
+            return float(pnl)
+        except (TypeError, ValueError):
+            pass
+    unr = row.get("unrealised")
+    real = row.get("realised")
+    try:
+        return float(unr or 0.0) + float(real or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _positions_kite_mtm_from_df(df) -> tuple[float, list[str]]:
+    """Kite-only per-account positions M2M leg for the NAV formula
+    (2026-12-03 fix — see nav.py module docstring's "Kite real-cash NAV
+    fix" section). Classifies each row via `parse_tradingsymbol()` (the
+    existing, canonical F&O symbol parser — never a second,
+    independently-maintained regex):
+
+      - option (`kind == 'opt'`): `quantity × last_price` — the row's
+        open market value, for ANY quantity, including a same-day-
+        closed `quantity == 0` row (which correctly contributes 0 —
+        its exit premium is already reflected in
+        `_funds_kite_cash_from_df()`'s sign-flipped cash term; adding
+        the row's `pnl` on top here would double-count it — confirmed
+        live 2026-12-03: ZJ6294's closed GOLD26DEC125000PE reproduces
+        the investigator's "True" NAV only when its `pnl` of +3,23,900
+        is NOT separately added).
+      - everything else (futures, or any row `parse_tradingsymbol`
+        cannot classify as an option): `_kite_nonoption_term(row)` —
+        see that function's own docstring for the isolated, flagged
+        UNVERIFIED futures-settlement assumption.
+
+    Returns (total, accounts) — same shape as `_positions_from_df()`,
+    so `_accumulate_by_account()` can call it identically.
+    """
+    if df is None or df.empty:
+        return 0.0, []
+
+    from backend.api.algo.derivatives import parse_tradingsymbol
+
+    total = 0.0
+    for r in df.to_dict(orient="records"):
+        sym = str(r.get("tradingsymbol") or "")
+        parsed = None
+        if sym:
+            try:
+                parsed = parse_tradingsymbol(sym)
+            except Exception:
+                parsed = None
+        if parsed and parsed.get("kind") == "opt":
+            qty = float(r.get("quantity") or 0.0)
+            ltp = float(r.get("last_price") or 0.0)
+            total += qty * ltp
+        else:
+            total += _kite_nonoption_term(r)
+
+    accounts: list[str] = []
+    if "account" in df.columns:
+        accounts = sorted({
+            str(a) for a in df["account"].dropna().unique()
+            if str(a) and str(a) != "TOTAL"
+        })
+    return total, accounts
 
 
 def _resolve_qty_col(lf):
@@ -886,6 +1178,7 @@ def _recover_missing_margins_accounts(
     expected_accounts: Optional[list[str]], seen: set,
     accounts_in: list[str], errors: list[str],
     by_account: Optional[dict[str, float]],
+    kite_cash_by_account: Optional[dict[str, float]] = None,
 ) -> float:
     """Diff `expected_accounts` (every configured broker account) against
     `seen` (accounts that actually produced a margins row this phase) and
@@ -915,6 +1208,12 @@ def _recover_missing_margins_accounts(
     masked failure, never a legitimate empty state. No-op when
     `expected_accounts` is falsy (caller didn't resolve the account
     list — e.g. existing tests/call sites that predate this check).
+
+    `kite_cash_by_account` (2026-12-03 fix — optional, additive):
+    mutated in place with each recovered account's
+    `_funds_kite_cash_from_df()` leg, the same LKG substitute frame
+    `by_account` already uses, so a recovered account is not silently
+    left out of the NEW Kite cash term either.
     """
     if not expected_accounts:
         return 0.0
@@ -936,6 +1235,8 @@ def _recover_missing_margins_accounts(
         _merge_accounts(accounts_in, accts)
         if by_account is not None:
             _accumulate_by_account(sub, by_account, _funds_from_df)
+        if kite_cash_by_account is not None:
+            _accumulate_by_account(sub, kite_cash_by_account, _funds_kite_cash_from_df)
         errors.append(f"margins: {acct} degraded — served last-known-good")
     return total
 
@@ -944,6 +1245,7 @@ def _fetch_funds_from_cache(
     cached_funds, accounts_in: list[str], errors: list[str],
     by_account: Optional[dict[str, float]],
     expected_accounts: Optional[list[str]],
+    kite_cash_by_account: Optional[dict[str, float]] = None,
 ) -> Optional[float]:
     """Extract cash_total from an already-cached FundsResponse (the
     closed-hours branch of `_fetch_funds_phase`). Returns None on any
@@ -951,6 +1253,16 @@ def _fetch_funds_from_cache(
     — mirrors the original inline try/except exactly, just extracted to
     keep `_fetch_funds_phase`'s cyclomatic complexity under the project's
     D-grade gate.
+
+    `kite_cash_by_account` (2026-12-03 fix — optional, additive):
+    mutated in place with each account's `cash − option_premium` leg
+    (the sign-flipped sibling of the `cash + option_premium` leg this
+    function has always computed into `by_account`) — see
+    `_funds_kite_cash_from_df()`'s own docstring for why the sign
+    differs. `FundsRow.cash` is the schema name for raw Kite's
+    `avail opening_balance` (see `routes/funds.py`'s `_COL_MAP`), so
+    this is the exact same SOD figure, just via the already-built
+    response row instead of a fresh DataFrame read.
     """
     try:
         total = 0.0
@@ -967,6 +1279,10 @@ def _fetch_funds_from_cache(
                 accts.append(acct)
                 if by_account is not None:
                     by_account[acct] = by_account.get(acct, 0.0) + cash + premium
+                if kite_cash_by_account is not None:
+                    kite_cash_by_account[acct] = (
+                        kite_cash_by_account.get(acct, 0.0) + cash - premium
+                    )
                 # 2026-10 audit fix — sibling to the broker-path check in
                 # `_fetch_funds_from_broker`: a FundsRow.cash of None
                 # (the missing-vs-zero convention — see CLAUDE.md) means
@@ -995,6 +1311,7 @@ def _fetch_funds_from_cache(
             )
         total += _recover_missing_margins_accounts(
             expected_accounts, set(accts), accounts_in, errors, by_account,
+            kite_cash_by_account,
         )
         return total
     except Exception as e:
@@ -1006,10 +1323,14 @@ async def _fetch_funds_from_broker(
     accounts_in: list[str], errors: list[str],
     by_account: Optional[dict[str, float]],
     expected_accounts: Optional[list[str]],
+    kite_cash_by_account: Optional[dict[str, float]] = None,
 ) -> float:
     """Live broker margins fetch + LKG substitution + missing-account
     recovery. Extracted from `_fetch_funds_phase` to keep its own
     cyclomatic complexity under the project's D-grade gate.
+
+    `kite_cash_by_account` (2026-12-03 fix — optional, additive): see
+    `_funds_kite_cash_from_df()`'s own docstring.
     """
     from backend.brokers.broker_apis import fetch_margins
     try:
@@ -1035,6 +1356,8 @@ async def _fetch_funds_from_broker(
             _merge_accounts(accounts_in, accts)
             if by_account is not None:
                 _accumulate_by_account(df, by_account, _funds_from_df)
+            if kite_cash_by_account is not None:
+                _accumulate_by_account(df, kite_cash_by_account, _funds_kite_cash_from_df)
             # 2026-10 audit fix: `_funds_from_df` fills a missing cash
             # figure to 0.0 for arithmetic — tag it UNDERSTATED here so a
             # genuine broker-side gap (e.g. Dhan's sodLimit key absent
@@ -1049,6 +1372,7 @@ async def _fetch_funds_from_broker(
                 )
         total += _recover_missing_margins_accounts(
             expected_accounts, attempted, accounts_in, errors, by_account,
+            kite_cash_by_account,
         )
         return total
     except Exception as e:
@@ -1062,6 +1386,7 @@ async def _fetch_funds_phase(
     accounts_in: list[str], errors: list[str],
     by_account: Optional[dict[str, float]] = None,
     expected_accounts: Optional[list[str]] = None,
+    kite_cash_by_account: Optional[dict[str, float]] = None,
 ) -> float:
     """Fetch margin data and return cash_total; mutates accounts_in and errors.
 
@@ -1077,6 +1402,12 @@ async def _fetch_funds_phase(
     `expected_accounts`, when passed, drives
     `_recover_missing_margins_accounts` — see its docstring for why
     margins needs this boundary-agnostic (attrs-independent) check.
+
+    `kite_cash_by_account` (2026-12-03 fix — optional, additive):
+    mutated in place with each account's `cash − option_premium` leg —
+    see `_funds_kite_cash_from_df()`'s own docstring. Threaded through
+    both the cached and live branches so it is populated identically
+    regardless of which path served this cycle's data.
     """
     from backend.api.helpers.snapshot_gate import _any_segment_open
     from backend.api.cache import peek as _peek
@@ -1087,12 +1418,13 @@ async def _fetch_funds_phase(
         if cached_funds is not None:
             total = _fetch_funds_from_cache(
                 cached_funds, accounts_in, errors, by_account, expected_accounts,
+                kite_cash_by_account,
             )
             if total is not None:
                 return total
 
     return await _fetch_funds_from_broker(
-        accounts_in, errors, by_account, expected_accounts,
+        accounts_in, errors, by_account, expected_accounts, kite_cash_by_account,
     )
 
 
@@ -1101,6 +1433,7 @@ async def _fetch_positions_from_snapshot(
     by_account: Optional[dict[str, float]] = None,
     today_realised_by_account: Optional[dict[str, float]] = None,
     positions_mtm_v4_by_account: Optional[dict[str, float]] = None,
+    kite_positions_mtm_by_account: Optional[dict[str, float]] = None,
 ) -> float:
     """Compute the v5 `unrealised_live` leg when every segment is closed,
     using the positions route SSOT. Delegates to _positions_snapshot() from
@@ -1135,6 +1468,14 @@ async def _fetch_positions_from_snapshot(
     own docstring for why that account's `cumulative_realized_pnl` term
     cannot be trusted, and why the OLD v4 formula (cash included) is
     used for it instead, in full, rather than a partial v5/v4 blend.
+
+    `kite_positions_mtm_by_account` (2026-12-03 fix — optional,
+    additive): mutated in place with each account's
+    `_positions_kite_mtm_from_df()` leg. Requires `tradingsymbol` and
+    `last_price` on the synthetic frame below (added alongside `pnl`)
+    so the closed-hours snapshot path classifies options vs. futures
+    identically to the live-fetch branch — `PositionRow` (the snapshot
+    schema) already carries all four fields.
     """
     from backend.api.routes.positions import _positions_snapshot
     import pandas as pd
@@ -1149,9 +1490,12 @@ async def _fetch_positions_from_snapshot(
         df = pd.DataFrame([
             {
                 "account": str(getattr(r, "account", "") or ""),
+                "tradingsymbol": getattr(r, "tradingsymbol", "") or "",
                 "quantity": getattr(r, "quantity", 0) or 0,
+                "last_price": getattr(r, "last_price", 0) or 0,
                 "unrealised": getattr(r, "unrealised", 0) or 0,
                 "realised": getattr(r, "realised", 0) or 0,
+                "pnl": getattr(r, "pnl", None),
             }
             for r in rows
         ])
@@ -1163,6 +1507,8 @@ async def _fetch_positions_from_snapshot(
             _accumulate_by_account(df, today_realised_by_account, _positions_realised_only_from_df)
         if positions_mtm_v4_by_account is not None:
             _accumulate_by_account(df, positions_mtm_v4_by_account, _positions_from_df)
+        if kite_positions_mtm_by_account is not None:
+            _accumulate_by_account(df, kite_positions_mtm_by_account, _positions_kite_mtm_from_df)
         return total
     except Exception as exc:
         errors.append(f"{_UNDERSTATED_TAG}positions_snapshot: {exc}")
@@ -1174,6 +1520,7 @@ async def _fetch_positions_phase(
     by_account: Optional[dict[str, float]] = None,
     today_realised_by_account: Optional[dict[str, float]] = None,
     positions_mtm_v4_by_account: Optional[dict[str, float]] = None,
+    kite_positions_mtm_by_account: Optional[dict[str, float]] = None,
 ) -> float:
     """Fetch positions data and return the v5 `unrealised_live` leg
     (OPEN positions only); mutates accounts_in and errors.
@@ -1207,6 +1554,12 @@ async def _fetch_positions_phase(
     account's OLD v4 COMBINED positions leg (`_positions_from_df`,
     unchanged) — see `_fetch_positions_from_snapshot()`'s own docstring
     for why this feeds `compute_firm_nav()`'s per-account v4 fallback.
+
+    `kite_positions_mtm_by_account` (2026-12-03 fix — optional,
+    additive): mutated in place with each account's
+    `_positions_kite_mtm_from_df()` leg — see that function's own
+    docstring. Threaded through both the closed-hours snapshot branch
+    and the live-fetch branch below.
     """
     from backend.api.helpers.snapshot_gate import _any_segment_open
 
@@ -1214,7 +1567,7 @@ async def _fetch_positions_phase(
     if not mkt_open:
         return await _fetch_positions_from_snapshot(
             accounts_in, errors, by_account, today_realised_by_account,
-            positions_mtm_v4_by_account,
+            positions_mtm_v4_by_account, kite_positions_mtm_by_account,
         )
 
     from backend.brokers.broker_apis import fetch_positions
@@ -1232,6 +1585,8 @@ async def _fetch_positions_phase(
                 _accumulate_by_account(df, today_realised_by_account, _positions_realised_only_from_df)
             if positions_mtm_v4_by_account is not None:
                 _accumulate_by_account(df, positions_mtm_v4_by_account, _positions_from_df)
+            if kite_positions_mtm_by_account is not None:
+                _accumulate_by_account(df, kite_positions_mtm_by_account, _positions_kite_mtm_from_df)
         return total
     except Exception as e:
         errors.append(f"{_UNDERSTATED_TAG}positions: {e}")
@@ -1785,39 +2140,50 @@ def _nav_account_row(
     acct: str, cash: float, unrealised_live: float, holdings_mtm: float,
     cumulative_realized_pnl: float, cash_flows_net: float,
     positions_mtm_v4: float, covered: bool,
+    broker_kind: str = "kite",
+    kite_cash: float = 0.0, kite_positions_mtm: float = 0.0,
 ) -> dict:
     """Builds ONE account's `by_account` row — extracted from
     `compute_firm_nav()` purely to keep that function's own cyclomatic
     complexity under the project's radon D-grade gate.
 
-    2026-11-30 (operator-approved per-account formula fix — see nav.py's
-    module docstring): `covered` selects which formula drives THIS
-    account's `nav`:
-      - `covered=True` (real `broker_pnl_history` coverage exists for
-        this account) → the v5 formula, cash EXCLUDED:
-        `holdings_mtm + unrealised_live + cumulative_realized_pnl +
-        cash_flows_net`.
-      - `covered=False` (no coverage at all, a mask collision, or the
-        coverage query itself failed this cycle — see
-        `_fetch_realized_pnl_phase()`'s own docstring for the three
-        distinct cases) → the OLD v4 formula, cash INCLUDED:
-        `cash + positions_mtm_v4 + holdings_mtm`, where
-        `positions_mtm_v4` is `_positions_from_df`'s unchanged
-        `unrealised[qty!=0] + realised` (ungated) combined leg. This is
-        the exact pre-v5 formula, verbatim — it is what already
-        correctly carried a closed position's realized P&L forward via
-        real cash movement, before this account ever had a persistent
-        `cumulative_realized_pnl` term to rely on instead.
+    2026-12-03 (Kite real-cash NAV fix — see nav.py module docstring's
+    "Kite real-cash NAV fix" section for the full defect and live
+    before/after numbers; SUPERSEDES the 2026-11-30 `covered`-keyed
+    branch below for which FORMULA drives `nav` — `covered` is kept as
+    a parameter purely because `compute_firm_nav()` still needs it for
+    the UNRELATED realized-pnl understated-flagging logic, and the
+    `"v5"` tag string is UNCHANGED so existing route/test consumers
+    that branch on it need no change):
+
+      - `broker_kind == "kite"` → `holdings_mtm + kite_positions_mtm +
+        kite_cash`, where `kite_cash` is
+        `_funds_kite_cash_from_df()`'s `opening_balance −
+        option_premium` and `kite_positions_mtm` is
+        `_positions_kite_mtm_from_df()`'s per-row classified leg
+        (`quantity × last_price` for options, `pnl` ungated for
+        everything else). `cumulative_realized_pnl`/`cash_flows_net`
+        no longer drive `nav` for ANY account — see the module
+        docstring for why relying on the Console-synced
+        `cumulative_realized_pnl` figure in place of real cash was
+        Defect A. Tagged `"v5"` (string unchanged; its MEANING changed).
+      - `broker_kind != "kite"` (today: Dhan/Groww) → UNCHANGED, the
+        exact pre-fix v4 formula, verbatim: `cash + positions_mtm_v4 +
+        holdings_mtm`, where `positions_mtm_v4` is
+        `_positions_from_df`'s `unrealised[qty!=0] + realised`
+        (ungated) combined leg. Tagged `"v4_fallback"`.
 
     Every informational field (`cash`, `pos_m2m`=`unrealised_live`,
     `holdings_mtm`, `cumulative_realized_pnl`, `cash_flows_net`) is
-    returned UNCONDITIONALLY, regardless of `covered` — an operator
+    returned UNCONDITIONALLY, regardless of branch — an operator
     inspecting `by_account` can see every component either way; only
-    the final `nav` value (and the new `nav_formula` tag) differ by
-    branch.
+    the final `nav` value (and the `nav_formula` tag) differ by branch.
+    `kite_cash`/`kite_positions_mtm` are NOT separately exposed in the
+    returned dict (they are intermediate-only) — `nav` itself IS their
+    sum (plus `holdings_mtm`) for a Kite row, so no information is lost.
     """
-    if covered:
-        nav_value = holdings_mtm + unrealised_live + cumulative_realized_pnl + cash_flows_net
+    if broker_kind == "kite":
+        nav_value = holdings_mtm + kite_positions_mtm + kite_cash
         formula = "v5"
     else:
         nav_value = cash + positions_mtm_v4 + holdings_mtm
@@ -1928,9 +2294,16 @@ async def compute_firm_nav() -> dict:
     hold_by_acct: dict[str, float] = {}
     # v4 fallback leg (2026-11-30, operator-approved) — the OLD combined
     # positions_mtm (`unrealised[qty!=0] + realised`, ungated), per
-    # account. Used ONLY for an account with no `broker_pnl_history`
-    # coverage this cycle — see `_nav_account_row()`'s own docstring.
+    # account. Used ONLY for a non-Kite account (today: Dhan/Groww) —
+    # see `_nav_account_row()`'s own docstring.
     positions_mtm_v4_by_acct: dict[str, float] = {}
+    # Kite real-cash NAV fix (2026-12-03) — see nav.py module
+    # docstring's "Kite real-cash NAV fix" section. Populated ONLY for
+    # the two legs that need Kite-specific treatment; every other
+    # account's dict entry stays absent (defaults to 0.0 below), which
+    # is harmless since a non-Kite account's `nav` never reads these.
+    kite_cash_by_acct: dict[str, float] = {}
+    kite_positions_mtm_by_acct: dict[str, float] = {}
 
     # 2026-09-27 council audit: previously called for its registry-
     # populating side-effect only and the result discarded — now also
@@ -1965,10 +2338,13 @@ async def compute_firm_nav() -> dict:
     # (`_funds_null_cash_accounts` et al. — see module docstring for why
     # this was chosen over repurposing the field).
     cash_total, unrealised_live, holdings_mtm = await asyncio.gather(
-        _fetch_funds_phase(accounts_in, errors, cash_by_acct, expected_accounts),
+        _fetch_funds_phase(
+            accounts_in, errors, cash_by_acct, expected_accounts,
+            kite_cash_by_acct,
+        ),
         _fetch_positions_phase(
             accounts_in, errors, unrealised_by_acct, today_realised_by_acct,
-            positions_mtm_v4_by_acct,
+            positions_mtm_v4_by_acct, kite_positions_mtm_by_acct,
         ),
         _fetch_holdings_phase(accounts_in, errors, _ticker, hold_by_acct),
     )
@@ -2082,11 +2458,12 @@ async def compute_firm_nav() -> dict:
         cash_flows_net += cf
 
     # Per-account `by_account` rows, EACH using its own correctly-chosen
-    # formula (v5 when covered, v4 fallback when not — see
-    # `_nav_account_row()`'s own docstring). The firm-wide `nav` is the
-    # SUM of these rows' own `nav` values — never a separate firm-level
-    # formula — so `sum(by_account) == nav` holds by construction for
-    # BOTH branches at once (2026-11-30, operator-approved fix).
+    # formula — Kite real-cash (2026-12-03 fix) vs. the unchanged v4
+    # fallback for every other broker — see `_nav_account_row()`'s own
+    # docstring. The firm-wide `nav` is the SUM of these rows' own
+    # `nav` values — never a separate firm-level formula — so
+    # `sum(by_account) == nav` holds by construction across both
+    # branches at once.
     by_account: dict[str, dict[str, float]] = {}
     for acct in accounts_in:
         c = cash_by_acct.get(acct, 0.0)
@@ -2096,7 +2473,13 @@ async def compute_firm_nav() -> dict:
         cf = cash_flows_by_acct.get(acct, 0.0)
         v4_pos = positions_mtm_v4_by_acct.get(acct, 0.0)
         covered = covered_by_acct.get(acct, False)
-        by_account[acct] = _nav_account_row(acct, c, u, h, r, cf, v4_pos, covered)
+        broker_kind = _resolve_broker_kind_for_account(acct)
+        kite_cash = kite_cash_by_acct.get(acct, 0.0)
+        kite_pos = kite_positions_mtm_by_acct.get(acct, 0.0)
+        by_account[acct] = _nav_account_row(
+            acct, c, u, h, r, cf, v4_pos, covered,
+            broker_kind, kite_cash, kite_pos,
+        )
 
     nav = sum(row["nav"] for row in by_account.values())
 

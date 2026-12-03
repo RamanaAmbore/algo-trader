@@ -34,6 +34,25 @@ from backend.api.algo.nav import (
 )
 
 
+def _test_broker_id_for(account: str) -> str:
+    """Deterministic `_broker_id_for()` stand-in for tests mixing
+    Kite-coded and Dhan/Groww-coded accounts (2026-12-03 Kite real-cash
+    NAV fix — see nav.py module docstring). `_resolve_broker_kind_for_account()`
+    now drives the per-account formula choice directly from broker
+    identity, not `broker_pnl_history` coverage, so any test exercising
+    BOTH a Kite and a non-Kite account in the same `compute_firm_nav()`
+    call must mock this — without it, `_broker_id_for()`'s own
+    documented step-3 default ("every account today is Kite") would
+    misclassify a DH/GR-coded test account as Kite too. Mirrors this
+    deployment's real account-code convention."""
+    a = (account or "").upper()
+    if a.startswith("DH"):
+        return "dhan"
+    if a.startswith("GR"):
+        return "groww"
+    return "zerodha_kite"
+
+
 @pytest.fixture
 def stub_ticker():
     ticker = MagicMock()
@@ -239,29 +258,23 @@ class TestPhaseFunctionsBackwardCompatible:
 class TestComputeFirmNavByAccountInvariant:
     @pytest.mark.asyncio
     async def test_by_account_nav_sums_to_firm_nav(self):
-        """v5 + the 2026-11-30 per-account correction: this test ALSO
-        exercises the real `_fetch_realized_pnl_phase()` (overriding the
-        file's own `_no_realized_pnl_phase_by_default` autouse no-op for
-        the duration of this `with` block) against neither account
-        having any `broker_pnl_history` coverage — the realistic
-        no-local-DB shape this test suite runs under, and also the REAL
-        shape for a freshly-onboarded account of any broker.
+        """2026-12-03 Kite real-cash NAV fix (see nav.py module
+        docstring): per-account formula choice is now keyed on broker
+        IDENTITY (`_resolve_broker_kind_for_account`), not
+        `broker_pnl_history` coverage — this test ALSO exercises the
+        real `_fetch_realized_pnl_phase()` (overriding the file's own
+        `_no_realized_pnl_phase_by_default` autouse no-op for the
+        duration of this `with` block) against neither account having
+        any coverage, to prove that fact alone no longer determines
+        which formula an account uses.
 
-        Per the 2026-11-30 fix, an account with NO coverage at all uses
-        the OLD v4 formula (cash included) for its OWN `nav` — see
-        nav.py's module docstring and `_nav_account_row()`. Both
-        accounts here are uncovered, so BOTH revert to the exact
-        pre-v5 numbers. ZG0790's same-day full exit (qty=0, realised=750)
-        — the exact GOLD26NOV125000PE-style case this redesign targets —
-        still shows `pos_m2m` (now `unrealised_live` only, informational)
-        as 0; its `cumulative_realized_pnl` fallback leg (750,
-        informational) is NOT what drives its `nav` here — the v4
-        fallback's own ungated positions leg (also 750, since the
-        qty=0 row's realised is included unconditionally in
-        `_positions_from_df`) is. Neither account is flagged
-        `_UNDERSTATED_TAG` for lacking coverage — that is the deliberate,
-        correct formula choice, not a degraded state (see the dedicated
-        `test_no_broker_pnl_history_coverage_is_not_understated` below).
+        ZG0790 (Kite, via the `_broker_id_for` mock below) ALWAYS uses
+        the Kite real-cash formula, regardless of coverage. DH6847
+        (Dhan) still uses the unchanged v4 fallback. Neither account is
+        flagged `_UNDERSTATED_TAG` for lacking `broker_pnl_history`
+        coverage — that remains a deliberate, correct, informational-
+        only fact (see `test_no_broker_pnl_history_coverage_is_not_understated`
+        below).
         """
         funds_df = pd.DataFrame([
             {"account": "ZG0790", "avail opening_balance": 10000.0, "util option_premium": 500.0},
@@ -277,6 +290,8 @@ class TestComputeFirmNavByAccountInvariant:
 
         with patch(
             "backend.api.algo.nav._resolve_conn_keys", new=AsyncMock(return_value=["ZG0790", "DH6847"]),
+        ), patch(
+            "backend.brokers.registry._broker_id_for", side_effect=_test_broker_id_for,
         ), patch(
             "backend.api.helpers.snapshot_gate._any_segment_open", return_value=True,
         ), patch(
@@ -311,26 +326,31 @@ class TestComputeFirmNavByAccountInvariant:
         assert summed == pytest.approx(snap["nav"], abs=0.02)
 
         zg = snap["by_account"]["ZG0790"]
-        assert zg["nav_formula"] == "v4_fallback", (
-            "ZG0790 has no broker_pnl_history coverage in this mocked "
-            "scenario — its OWN nav must use the v4 fallback, cash included"
+        assert zg["nav_formula"] == "v5", (
+            "ZG0790 is Kite — it ALWAYS uses the Kite real-cash formula, "
+            "regardless of broker_pnl_history coverage (2026-12-03 fix)"
         )
-        assert zg["cash"] == pytest.approx(10500.0, abs=0.01)
+        assert zg["cash"] == pytest.approx(10500.0, abs=0.01), (
+            "informational aggregate (cash + option_premium) — unchanged"
+        )
         assert zg["pos_m2m"] == pytest.approx(0.0, abs=0.01), (
             "pos_m2m is always unrealised_live only (informational), "
             "regardless of which formula drives this account's nav"
         )
         assert zg["holdings_mtm"] == pytest.approx(15000.0, abs=0.01)
         assert zg["cumulative_realized_pnl"] == pytest.approx(750.0, abs=0.01), (
-            "informational only here — this account's nav is NOT driven "
-            "by this value, since nav_formula == v4_fallback"
+            "informational only — NEVER drives nav for any account "
+            "post-2026-12-03, Kite included"
         )
         assert zg["cash_flows_net"] == pytest.approx(0.0, abs=0.01)
-        assert zg["nav"] == pytest.approx(26250.0, abs=0.01), (
-            "v4 fallback: cash(10500) + positions_mtm_v4(0 unrealised + "
-            "750 realised, ungated) + holdings_mtm(15000) — the exact "
-            "pre-v5 answer, since v4 already carried this realised leg "
-            "forward without needing broker_pnl_history coverage"
+        assert zg["nav"] == pytest.approx(25250.0, abs=0.01), (
+            "Kite real-cash formula: holdings_mtm(15000) + "
+            "kite_positions_mtm(750 — symbol 'NIFTY50' isn't F&O-shaped, "
+            "so it falls to the non-option `pnl` fallback: "
+            "unrealised(0)+realised(750)) + kite_cash(opening_balance(10000) "
+            "− option_premium(500) = 9500) = 25250. Differs from the OLD "
+            "v4-style total (26250) by exactly the 1000 = 2×premium swing "
+            "the sign flip corrects."
         )
 
         dh = snap["by_account"]["DH6847"]
@@ -340,13 +360,15 @@ class TestComputeFirmNavByAccountInvariant:
         assert dh["holdings_mtm"] == pytest.approx(0.0, abs=0.01)
         assert dh["cumulative_realized_pnl"] == pytest.approx(0.0, abs=0.01)
         assert dh["nav"] == pytest.approx(20500.0, abs=0.01), (
-            "cash(20000) + positions_mtm_v4(500) + holdings_mtm(0)"
+            "cash(20000) + positions_mtm_v4(500) + holdings_mtm(0) — "
+            "UNCHANGED, byte-identical to pre-2026-12-03 behaviour"
         )
 
-        assert snap["nav"] == pytest.approx(46750.0, abs=0.01)
-        # Neither account has broker_pnl_history coverage — per the
-        # 2026-11-30 fix, that is NEVER flagged understated by itself
-        # (it is the deliberate, correct per-account formula choice).
+        assert snap["nav"] == pytest.approx(45750.0, abs=0.01)
+        # Neither account has broker_pnl_history coverage — that fact
+        # alone must never mark the snapshot understated (informational
+        # only, for both the Kite real-cash formula and the Dhan/Groww
+        # v4 fallback).
         assert snap["understated"] == [], (
             "lacking broker_pnl_history coverage must not, by itself, "
             "mark the snapshot understated — see nav.py's module docstring"
@@ -397,10 +419,22 @@ class TestComputeFirmNavByAccountInvariant:
             snap = await compute_firm_nav()
 
         zg = snap["by_account"]["ZG0790"]
-        assert zg["nav_formula"] == "v4_fallback"
-        assert zg["cumulative_realized_pnl"] == pytest.approx(1234.0, abs=0.01)
+        assert zg["nav_formula"] == "v5", (
+            "ZG0790 is Kite — always the Kite real-cash formula, "
+            "regardless of broker_pnl_history coverage (2026-12-03 fix)"
+        )
+        assert zg["cumulative_realized_pnl"] == pytest.approx(1234.0, abs=0.01), (
+            "informational only — never drives nav"
+        )
         assert zg["nav"] == pytest.approx(5000.0 + 1234.0, abs=0.01), (
-            "v4 fallback: cash(5000) + positions_mtm_v4(1234) + holdings_mtm(0)"
+            "Kite real-cash formula: holdings_mtm(0) + kite_positions_mtm"
+            "(symbol 'X' isn't F&O-shaped, so the non-option `pnl` "
+            "fallback applies: unrealised(0)+realised(1234)=1234) + "
+            "kite_cash(opening_balance(5000) − option_premium(0)=5000) "
+            "= 6234 — numerically IDENTICAL to the old v4-style total "
+            "here because option_premium is 0 in this fixture (the sign "
+            "flip only matters when premium is nonzero — see "
+            "TestPerAccountFormulaBranching below for that case)"
         )
         assert snap["nav"] == pytest.approx(6234.0, abs=0.01)
         assert snap["understated"] == [], (
@@ -443,7 +477,13 @@ class TestComputeFirmNavByAccountInvariant:
         ):
             snap = await compute_firm_nav()
 
-        assert snap["by_account"]["ZG0790"]["nav_formula"] == "v4_fallback"
+        assert snap["by_account"]["ZG0790"]["nav_formula"] == "v5", (
+            "ZG0790 is Kite — always the Kite real-cash formula, "
+            "regardless of broker_pnl_history coverage (2026-12-03 fix); "
+            "the coverage-query failure is still flagged understated "
+            "below via the cumulative_realized_pnl informational leg, "
+            "even though it no longer drives nav"
+        )
         assert any(
             "ZG0790" in e and "coverage query failed" in e for e in snap["understated"]
         ), "a genuine coverage-query failure must be flagged understated"
@@ -451,89 +491,114 @@ class TestComputeFirmNavByAccountInvariant:
 
 class TestGold26NovTwoDayRegression:
     """Pins the exact GOLD26NOV125000PE narrative from the task brief,
-    across two simulated trading days, for BOTH a broker_pnl_history-
-    COVERED account (Kite-shaped) and an UNCOVERED one (Dhan/Groww-
-    shaped) — because the two use DIFFERENT formulas under the
-    2026-11-30 per-account fix, and that difference is the single most
-    important thing to verify before trusting this redesign fixes the
-    bug it was built for WITHOUT introducing a new regression for an
-    uncovered broker.
+    across two simulated trading days, for BOTH a Kite account and a
+    Dhan/Groww one — because the two use DIFFERENT formulas, and that
+    difference is the single most important thing to verify before
+    trusting this module WITHOUT introducing a regression for either
+    broker.
 
     Day N: the position is open, carrying a running loss of −₹3,53,500
     (`daily_book`/live positions still have the row).
     Day N+1: the position has closed and rolled off — the symbol no
     longer appears in the live positions fetch AT ALL (the exact root
     cause described in nav.py's module docstring and the task brief).
+
+    2026-12-03 Kite real-cash NAV fix — SUPERSEDES this class's
+    pre-fix Kite narrative (kept as history only): the v5 formula that
+    shipped 2026-11-30 carried a rolled-off position's loss forward via
+    the Console-synced `cumulative_realized_pnl` term, which this
+    module's module docstring's "Kite real-cash NAV fix" section
+    documents as Defect A (substituting a stale/approximate figure for
+    real cash). The CORRECTED Kite formula carries the loss forward via
+    real cash instead — `test_covered_account_keeps_the_loss_after_rollout`
+    below now proves this via the SAME day-over-day cash mechanism
+    `test_uncovered_account_survives_rollout_via_v4_cash_inclusive_fallback`
+    already proved for Dhan, rather than via `cumulative_realized_pnl`.
     """
 
     @pytest.mark.asyncio
     async def test_covered_account_keeps_the_loss_after_rollout(self):
-        """COVERED account (e.g. Kite, with real broker_pnl_history
-        rows): once `get_accumulated_pnl()` has synced the month
-        containing this trade, the loss is permanent in
-        `cumulative_realized_pnl` regardless of whether the symbol still
-        appears in today's live positions fetch — this is v5 correctly
-        fixing the bug."""
-        # Register the REAL full account roster first (as Connections.
-        # rebuild_from_db() does at startup/prod) so `mask_account("ZG0790")`
-        # resolves exactly the way it does in production — confirmed via a
-        # live read of `backend.shared.helpers.utils.register_accounts()`'s
-        # own "preserve first-2-chars when unique across the roster" rule:
-        # ZG0790 -> "ZG####" (NOT the ordinal "Z1####" form, which only
-        # applies once 2+ accounts share a broker-letter prefix, e.g. the
-        # two real Dhan accounts). This is also exactly what prod's
-        # `broker_pnl_history.account` column holds for ZG0790 today
-        # (confirmed via a live prod query), so this test's mocked
-        # coverage dict below is keyed the SAME way the real ingestion
-        # script keys it — a mocked `mask_account()` would not have
-        # caught a real runtime-mask-vs-ingest-mask mismatch.
+        """Kite account: the −₹3,53,500 loss survives the symbol
+        rolling off the live positions fetch entirely, via real cash —
+        `opening_balance` on day N+1 already reflects the settled loss,
+        the SAME mechanism the Dhan/Groww v4 fallback has always used.
+        `cumulative_realized_pnl` is deliberately given NO coverage at
+        all here (confirmed-absent, not a query failure) to prove it is
+        NOT what carries the loss forward for a Kite account anymore."""
         from backend.shared.helpers.utils import register_accounts
         register_accounts(["DH3747", "DH6847", "GR87DF", "ZG0790", "ZJ6294"])
 
+        day_n_positions_df = pd.DataFrame([
+            {"account": "ZG0790", "symbol": "GOLD26NOV125000PE", "quantity": 10.0,
+             "unrealised": -353500.0, "realised": 0.0},
+        ])
+        day_n_funds_df = pd.DataFrame([
+            {"account": "ZG0790", "avail opening_balance": 500000.0, "util option_premium": 0.0},
+        ])
         day_n1_positions_df = pd.DataFrame([
             # GOLD26NOV125000PE has already rolled off entirely — no row
             # for it at all, exactly like the real prod symptom.
             {"account": "ZG0790", "symbol": "SOMETHING_ELSE", "quantity": 10.0,
              "unrealised": 200.0, "realised": 0.0},
         ])
-        with patch(
-            "backend.api.algo.nav._resolve_conn_keys", new=AsyncMock(return_value=["ZG0790"]),
-        ), patch(
-            "backend.api.helpers.snapshot_gate._any_segment_open", return_value=True,
-        ), patch(
-            "backend.brokers.broker_apis.fetch_margins", return_value=[pd.DataFrame()],
-        ), patch(
-            "backend.brokers.broker_apis.fetch_positions", return_value=[day_n1_positions_df],
-        ), patch(
-            "backend.api.helpers.snapshot_gate.is_exchange_closed_now", return_value=False,
-        ), patch(
-            "backend.brokers.broker_apis.fetch_holdings", return_value=[pd.DataFrame()],
-        ), patch(
-            "backend.brokers.kite_ticker.get_ticker", return_value=MagicMock(get_ltp_by_sym=MagicMock(return_value=None)),
-        ), patch(
-            "backend.api.algo.nav._fetch_realized_pnl_phase",
-            new=AsyncMock(side_effect=_real_fetch_realized_pnl_phase),
-        ), patch(
-            # Simulates a Kite-shaped account whose broker_pnl_history
-            # sync already covers the month GOLD26NOV125000PE's closing
-            # trade fell in — this is the persistent record, independent
-            # of the live positions fetch. Keyed "ZG####" — the REAL
-            # mask, not a mocked one (see comment above).
-            "backend.api.algo.nav._fetch_pnl_coverage",
-            new=AsyncMock(return_value=(
-                {"ZG####": -353500.0},
-                {"ZG####": __import__("datetime").date(2026, 11, 29)},
-            )),
-        ):
-            snap = await compute_firm_nav()
+        day_n1_funds_df = pd.DataFrame([
+            {"account": "ZG0790", "avail opening_balance": 146500.0, "util option_premium": 0.0},
+        ])
 
-        zg = snap["by_account"]["ZG0790"]
-        assert zg["nav_formula"] == "v5"
-        assert zg["cumulative_realized_pnl"] == pytest.approx(-353500.0, abs=0.01), (
-            "the −₹3,53,500 loss must survive the symbol rolling off "
-            "the live positions fetch entirely — this is the fix"
+        async def _compute_day(funds_df, positions_df):
+            with patch(
+                "backend.api.algo.nav._resolve_conn_keys", new=AsyncMock(return_value=["ZG0790"]),
+            ), patch(
+                "backend.api.helpers.snapshot_gate._any_segment_open", return_value=True,
+            ), patch(
+                "backend.brokers.broker_apis.fetch_margins", return_value=[funds_df],
+            ), patch(
+                "backend.brokers.broker_apis.fetch_positions", return_value=[positions_df],
+            ), patch(
+                "backend.api.helpers.snapshot_gate.is_exchange_closed_now", return_value=False,
+            ), patch(
+                "backend.brokers.broker_apis.fetch_holdings", return_value=[pd.DataFrame()],
+            ), patch(
+                "backend.brokers.kite_ticker.get_ticker", return_value=MagicMock(get_ltp_by_sym=MagicMock(return_value=None)),
+            ), patch(
+                "backend.api.algo.nav._fetch_realized_pnl_phase",
+                new=AsyncMock(side_effect=_real_fetch_realized_pnl_phase),
+            ), patch(
+                "backend.api.algo.nav._fetch_pnl_coverage",
+                new=AsyncMock(return_value=({}, {})),  # confirmed no coverage
+            ):
+                return await compute_firm_nav()
+
+        snap_n = await _compute_day(day_n_funds_df, day_n_positions_df)
+        snap_n1 = await _compute_day(day_n1_funds_df, day_n1_positions_df)
+
+        zg_n = snap_n["by_account"]["ZG0790"]
+        zg_n1 = snap_n1["by_account"]["ZG0790"]
+
+        assert zg_n["nav_formula"] == "v5"
+        assert zg_n1["nav_formula"] == "v5"
+
+        # Day N: holdings(0) + kite_positions_mtm("GOLD26NOV125000PE" IS
+        # F&O-shaped but not parseable by this synthetic fixture's bare
+        # "symbol" column lacking a real tradingsymbol — falls to the
+        # non-option `pnl` fallback: unrealised(-353500)+realised(0)) +
+        # kite_cash(500000 − 0 = 500000).
+        assert zg_n["nav"] == pytest.approx(500000.0 - 353500.0, abs=0.01)
+
+        # Day N+1: the symbol has rolled off entirely — kite_positions_mtm
+        # is now just the unrelated open leg (200) — but kite_cash
+        # (146500) already reflects the loss having settled into real
+        # cash overnight.
+        assert zg_n1["cumulative_realized_pnl"] == pytest.approx(0.0, abs=0.01), (
+            "confirmed-absent coverage, informational only — NOT what "
+            "carries the loss forward for this Kite account; cash is"
         )
-        assert zg["nav"] == pytest.approx(200.0 + -353500.0, abs=0.01)
+        assert zg_n1["nav"] == pytest.approx(146500.0 + 200.0, abs=0.01), (
+            "kite_cash(146500) + kite_positions_mtm(200) + "
+            "holdings_mtm(0) — the −353500 loss survives via cash"
+        )
+        assert zg_n1["nav"] == pytest.approx(zg_n["nav"] + 200.0, abs=0.01)
+        assert snap_n1["understated"] == []
 
     @pytest.mark.asyncio
     async def test_uncovered_account_survives_rollout_via_v4_cash_inclusive_fallback(self):
@@ -584,6 +649,8 @@ class TestGold26NovTwoDayRegression:
         async def _compute_day(funds_df, positions_df):
             with patch(
                 "backend.api.algo.nav._resolve_conn_keys", new=AsyncMock(return_value=["DH6847"]),
+            ), patch(
+                "backend.brokers.registry._broker_id_for", side_effect=_test_broker_id_for,
             ), patch(
                 "backend.api.helpers.snapshot_gate._any_segment_open", return_value=True,
             ), patch(
@@ -642,30 +709,46 @@ class TestGold26NovTwoDayRegression:
 
 
 class TestPerAccountFormulaBranching:
-    """A direct, named assertion of the per-account branching itself
-    (2026-11-30, operator-approved fix) — distinct from the indirect
-    regression-case inferences above. Both accounts carry a NONZERO
-    cash balance and a NONZERO realized-P&L fallback value, so the
-    assertions below can only pass if `cash` is genuinely excluded for
-    the covered account and genuinely included for the uncovered one —
-    not merely coincidentally equal."""
+    """A direct, named assertion of the per-account branching itself.
+
+    2026-12-03 Kite real-cash NAV fix — SUPERSEDES this class's
+    pre-fix name/premise ("covered excludes cash, uncovered includes
+    it"), which was Defect A: a Kite account's `nav` NO LONGER excludes
+    cash — it includes a SIGN-FLIPPED cash term
+    (`opening_balance − option_premium`) specifically so a real option
+    position's premium is never double-counted against its own
+    `quantity × last_price` market-value term. Both accounts here
+    carry a NONZERO premium, so the assertions below can only pass if
+    the sign genuinely differs per broker — not merely coincidentally
+    equal (Dhan's option_premium is 0 in this fixture specifically to
+    keep its unchanged v4 arithmetic simple to verify independently;
+    the premium-sign distinction is Kite-only by design, since Dhan's
+    `option_premium` field has no confirmed source/semantics at all —
+    see `_funds_null_cash_accounts`'s own docstring)."""
 
     @pytest.mark.asyncio
-    async def test_covered_excludes_cash_uncovered_includes_cash(self):
+    async def test_kite_cash_sign_flipped_dhan_cash_unchanged(self):
         from backend.shared.helpers.utils import register_accounts
         register_accounts(["DH3747", "DH6847", "GR87DF", "ZG0790", "ZJ6294"])
 
         funds_df = pd.DataFrame([
-            {"account": "ZG0790", "avail opening_balance": 50000.0, "util option_premium": 0.0},
+            {"account": "ZG0790", "avail opening_balance": 50000.0, "util option_premium": 1000.0},
             {"account": "DH6847", "avail opening_balance": 70000.0, "util option_premium": 0.0},
         ])
         positions_df = pd.DataFrame([
-            {"account": "ZG0790", "symbol": "X", "quantity": 5.0, "unrealised": 1000.0, "realised": 0.0},
+            # A REAL option-shaped symbol for ZG0790 so the
+            # `quantity × last_price` branch of `_positions_kite_mtm_from_df`
+            # is genuinely exercised, not the non-option `pnl` fallback.
+            {"account": "ZG0790", "tradingsymbol": "NIFTY24DEC20000CE",
+             "quantity": -10.0, "last_price": 15.0,
+             "unrealised": 1000.0, "realised": 0.0, "pnl": 1000.0},
             {"account": "DH6847", "symbol": "Y", "quantity": 5.0, "unrealised": 2000.0, "realised": 0.0},
         ])
 
         with patch(
             "backend.api.algo.nav._resolve_conn_keys", new=AsyncMock(return_value=["ZG0790", "DH6847"]),
+        ), patch(
+            "backend.brokers.registry._broker_id_for", side_effect=_test_broker_id_for,
         ), patch(
             "backend.api.helpers.snapshot_gate._any_segment_open", return_value=True,
         ), patch(
@@ -682,13 +765,8 @@ class TestPerAccountFormulaBranching:
             "backend.api.algo.nav._fetch_realized_pnl_phase",
             new=AsyncMock(side_effect=_real_fetch_realized_pnl_phase),
         ), patch(
-            # ZG0790 is covered (real ZG#### mask, per register_accounts
-            # above); DH6847 has no entry at all — uncovered.
             "backend.api.algo.nav._fetch_pnl_coverage",
-            new=AsyncMock(return_value=(
-                {"ZG####": 9000.0},
-                {"ZG####": __import__("datetime").date(2026, 11, 30)},
-            )),
+            new=AsyncMock(return_value=({}, {})),
         ):
             snap = await compute_firm_nav()
 
@@ -698,23 +776,28 @@ class TestPerAccountFormulaBranching:
         assert zg["nav_formula"] == "v5"
         assert dh["nav_formula"] == "v4_fallback"
 
-        # COVERED account: nav excludes cash entirely. If cash(50000)
-        # were included, nav would be 60000; it must not be.
-        assert zg["cash"] == pytest.approx(50000.0, abs=0.01)
-        assert zg["nav"] == pytest.approx(1000.0 + 9000.0, abs=0.01), (
-            "holdings_mtm(0) + unrealised_live(1000) + "
-            "cumulative_realized_pnl(9000) + cash_flows_net(0) — cash "
-            "is NOT a term in this sum"
+        # Kite: cash is SIGN-FLIPPED (opening_balance − premium), and
+        # the option row contributes quantity × last_price, NOT pnl
+        # (which would double-count the premium already reflected in
+        # the sign-flipped cash term).
+        assert zg["cash"] == pytest.approx(51000.0, abs=0.01), (
+            "informational aggregate (cash + premium) — unchanged"
+        )
+        assert zg["nav"] == pytest.approx(
+            0.0 + (-10.0 * 15.0) + (50000.0 - 1000.0), abs=0.01,
+        ), (
+            "holdings_mtm(0) + kite_positions_mtm(qty(-10) × last_price(15) "
+            "= -150, NOT the row's pnl of 1000) + kite_cash(opening_balance"
+            "(50000) − option_premium(1000) = 49000)"
         )
 
-        # UNCOVERED account: nav INCLUDES cash directly.
+        # Dhan: cash is UNCHANGED (opening_balance + premium, premium=0
+        # here) and positions use the unchanged v4 ungated leg.
         assert dh["cash"] == pytest.approx(70000.0, abs=0.01)
         assert dh["nav"] == pytest.approx(70000.0 + 2000.0, abs=0.01), (
             "cash(70000) + positions_mtm_v4(2000) + holdings_mtm(0) — "
-            "cash IS a term in this sum"
+            "byte-identical to the pre-2026-12-03 v4 formula"
         )
-        # Proves cash is load-bearing for the uncovered account's nav:
-        # removing it would change the total by exactly 70000.
         assert dh["nav"] - dh["cash"] == pytest.approx(2000.0, abs=0.01)
 
 
