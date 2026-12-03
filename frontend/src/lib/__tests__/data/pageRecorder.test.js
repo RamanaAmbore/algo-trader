@@ -122,14 +122,21 @@ afterEach(() => { vi.useRealTimers(); });
 // Pure helpers
 // ─────────────────────────────────────────────────────────────────────────
 describe('pickRecorderMime', () => {
-  it('returns the first supported candidate in preference order', () => {
+  // 2026-12-04 (operator): "change current recording format to mp4" —
+  // MP4 is now preferred over WebM (social-platform compatibility), so a
+  // browser offering both picks MP4, not the WebM variant.
+  it('returns the first supported candidate in preference order — MP4 wins over WebM when both are supported', () => {
     const supported = new Set(['video/webm;codecs=vp8,opus', 'video/mp4']);
     const mime = pickRecorderMime((m) => supported.has(m));
-    expect(mime).toBe('video/webm;codecs=vp8,opus');
+    expect(mime).toBe('video/mp4');
   });
-  it('falls back to MP4 when no WebM variant is supported (Safari)', () => {
+  it('prefers MP4 when it is the only thing supported (Safari)', () => {
     const mime = pickRecorderMime((m) => m === 'video/mp4');
     expect(mime).toBe('video/mp4');
+  });
+  it('falls back to WebM when no MP4 variant is supported (Firefox, most default Chromium)', () => {
+    const mime = pickRecorderMime((m) => m === 'video/webm;codecs=vp9,opus');
+    expect(mime).toBe('video/webm;codecs=vp9,opus');
   });
   it('returns empty string when nothing is supported', () => {
     expect(pickRecorderMime(() => false)).toBe('');

@@ -31,17 +31,27 @@ export const RECORDER_MAX_ACTIVE_MS = 120_000;
  *  "warning at 1:45 with ~15s left" lead time against the 2:00 cap. */
 export const RECORDER_WARN_BEFORE_MS = 15_000;
 
-/** MIME candidates in preference order — WebM (VP9+Opus, then VP8+Opus)
- *  first, MP4 variants last (Safari records to MP4, not WebM; some
- *  Chromium builds also expose MP4 recording). Never hardcode `.webm` —
- *  `pickRecorderMime()` / `extForMime()` below are the only places that
- *  decide the actual container. */
+/** MIME candidates in preference order — MP4 (H.264+AAC) first, so any
+ *  browser able to record MP4 directly (Safari always; some Chromium
+ *  builds) does, since MP4 is the format social platforms (Instagram,
+ *  X, WhatsApp, iMessage, etc.) actually accept — WebM uploads are
+ *  rejected or silently re-encoded on several of them, and iOS doesn't
+ *  play WebM at all. Falls back to WebM (VP9+Opus, then VP8+Opus, then
+ *  plain WebM) only on a browser that cannot record MP4 at all (e.g.
+ *  Firefox, and most default Chromium installs) — there is no reliable
+ *  client-side way to force VP9->H.264 transcoding without a heavy WASM
+ *  encoder, so a WebM-only browser still produces WebM; the operator
+ *  gets the best container each specific browser can actually produce.
+ *  2026-12-04 (operator): "change current recording format to mp4" —
+ *  was WebM-first, MP4 last. Never hardcode `.webm` — `pickRecorderMime()`
+ *  / `extForMime()` below are the only places that decide the actual
+ *  container. */
 export const RECORDER_MIME_CANDIDATES = [
+  'video/mp4;codecs=h264,aac',
+  'video/mp4',
   'video/webm;codecs=vp9,opus',
   'video/webm;codecs=vp8,opus',
   'video/webm',
-  'video/mp4;codecs=h264,aac',
-  'video/mp4',
 ];
 
 /**
