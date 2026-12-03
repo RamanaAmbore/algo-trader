@@ -35,12 +35,17 @@ copy is actually exercised, not just assumed.
 Fix: `_ticket_handle_live_place_error` masks `str(e)` ONCE, before
 truncation, via `mask_account_in_text`, and threads the masked copy
 into BOTH `diagnose_live_failure`'s `kite_error` argument and the
-final `HTTPException` detail. Every OTHER consumer of the raw
-`kite_msg` (logger, failure alert, manual-event record, breaker
-alert) is deliberately left on the raw value — those are already
-masked downstream (central log filter / `order_failure_messages()`),
-and re-masking an already-masked string is a documented no-op risk
-(CLAUDE.md's "double-mask guard").
+final `HTTPException` detail. The logger, failure alert, and breaker
+alert consumers of the raw `kite_msg` are deliberately left on the raw
+value — those are already masked downstream (central log filter /
+`order_failure_messages()`), and re-masking an already-masked string
+is a documented no-op risk (CLAUDE.md's "double-mask guard"). The
+manual-event record (`_opl_record_manual_failure`) is NOT in that
+"masked downstream" set — it persists `error=kite_msg` verbatim into
+`AgentEvent.detail`, served unmasked by `/agents/{slug}/events` and
+`/agents/recent-events` — so it masks its own `error=` field locally
+(see `TestManualFailureEventAccountMasking` below, a 2026-12 sibling
+fix to this same file).
 """
 from __future__ import annotations
 

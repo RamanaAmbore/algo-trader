@@ -1470,13 +1470,17 @@ async def _ticket_handle_live_place_error(
     # and feed the masked copy into `diagnose_live_failure` so its own
     # `orig = f" Original: {kite_error[:200]}"` echo — which otherwise
     # carries a second, independent raw copy — is masked at the source
-    # too. The raw `kite_msg` is deliberately left untouched for every
-    # other consumer below (logger, failure alert, manual-event record,
-    # breaker alert) — those already mask downstream (central log filter /
-    # `order_failure_messages()`), and re-masking an already-masked string
-    # there would be a no-op at best, per the "double-mask guard" in
-    # CLAUDE.md, so leaving them on the raw value is the safer, consistent
-    # choice.
+    # too. The raw `kite_msg` is deliberately left untouched for the
+    # logger, failure alert, and breaker alert below — those already mask
+    # downstream (central log filter / `order_failure_messages()`), and
+    # re-masking an already-masked string there would be a no-op at best,
+    # per the "double-mask guard" in CLAUDE.md, so leaving them on the raw
+    # value is the safer, consistent choice. The manual-event record
+    # (`_opl_record_manual_failure`) is the one exception: it persists
+    # `error=kite_msg` verbatim into `AgentEvent.detail`, served unmasked
+    # by `/agents/{slug}/events` and `/agents/recent-events` with no
+    # downstream masking — that helper masks its own `error=` field
+    # internally (2026-12 sibling fix) rather than relying on this one.
     masked_kite_msg = mask_account_in_text(kite_msg) or kite_msg
     # 2026-10-23 audit fix (O8) — a ChaseConfirmTimeout is a CLIENT-SIDE
     # confirm-window timeout (`_start_live_chase`'s `asyncio.wait_for`),
