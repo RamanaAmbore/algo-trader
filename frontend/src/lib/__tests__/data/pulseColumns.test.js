@@ -29,7 +29,7 @@ afterEach(() => {
   _getInstrument.mockReset();
 });
 
-import { mkRightColDefs, mkPrevCol, dirCls, mkPnlCellClass, mkPosSummaryCols, mkHoldSummaryCols, mkDeltaCol, mkThetaCol, mkLtpCol, mkAcctColTrailing, ltpHeatVs, ltpHeatClasses, mkCaptPctCol } from '../../data/pulseColumns.js';
+import { mkRightColDefs, mkPrevCol, dirCls, mkPnlCellClass, mkPosSummaryCols, mkHoldSummaryCols, mkDeltaCol, mkThetaCol, mkLtpCol, mkAcctColTrailing, ltpHeatVs, ltpHeatClasses, mkCaptPctCol, mkNavBreakdownCols } from '../../data/pulseColumns.js';
 import { mergePositionRows, finalizeRows } from '../../data/pulseUnified.js';
 import { baseDayPnlForPosition } from '../../data/nav.js';
 import { directional, pctFmtGrid as realPctFmtGrid } from '../../format.js';
@@ -1592,5 +1592,43 @@ describe('mergePositionRows — lots pass-through (2026-12-03)', () => {
     mergePositionRows(byKey, [legA, legB], true, {}, ctx);
     const row = Object.values(byKey)[0];
     expect(row.lots).toBe(2);
+  });
+});
+
+// ── mkNavBreakdownCols (2026-12-04, Kite real-cash NAV fix follow-up) ────────
+//
+// PerformancePage's NAV grid is the only consumer. Pins: the column that
+// used to read the OLD, no-longer-reconciling `pos_m2m` field now reads
+// `nav_positions` — the field `nav_cash + nav_positions + holdings_mtm`
+// always sums to `nav`, universally (see backend/api/routes/nav.py's
+// `NavByAccountRow` docstring and frontend/src/lib/data/nav.js's
+// `navTotalRow` tests for the numeric proof against real ZG0790 data).
+
+describe('mkNavBreakdownCols — reads nav_positions, not the stale pos_m2m field', () => {
+  const opts = { RA: 'ag-right-aligned-cell', numericHdr: 'num-hdr', aggFmtGrid: ({ value }) => String(value) };
+
+  it('the "Positions" column field is nav_positions, not pos_m2m', () => {
+    const cols = mkNavBreakdownCols(opts);
+    const positionsCol = cols.find(c => c.headerName === 'Positions');
+    expect(positionsCol).toBeDefined();
+    expect(positionsCol.field).toBe('nav_positions');
+    expect(cols.some(c => c.field === 'pos_m2m')).toBe(false);
+    expect(cols.some(c => c.headerName === 'Pos M2M')).toBe(false);
+  });
+
+  it('still carries holdings_mtm and nav, unchanged field names', () => {
+    const cols = mkNavBreakdownCols(opts);
+    expect(cols.some(c => c.field === 'holdings_mtm' && c.headerName === 'Holdings Value')).toBe(true);
+    expect(cols.some(c => c.field === 'nav' && c.headerName === 'NAV')).toBe(true);
+  });
+
+  it('a real ZG0790-shaped row: nav_positions + holdings_mtm + a nav_cash column sums to nav (identity this grid now relies on)', () => {
+    // Real figures, see nav.test.js's navTotalRow suite for the full
+    // derivation from backend/tests/test_nav_kite_real_cash_fix_2026_12_03.py.
+    const row = {
+      nav_cash: 6597734.6, nav_positions: -4316230.0, holdings_mtm: 9487056.25,
+      nav: 11768560.85,
+    };
+    expect(row.nav_cash + row.nav_positions + row.holdings_mtm).toBeCloseTo(row.nav, 2);
   });
 });

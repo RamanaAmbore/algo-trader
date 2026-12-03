@@ -1016,33 +1016,34 @@
   // (below), fed by `GET /api/nav/by-account` → `compute_firm_nav()`
   // (backend/api/algo/nav.py).
   //
-  // STALE-COMMENT CORRECTION (2026-11-30 audit): the comment that used
-  // to live here described a SINGLE firm-wide v4 formula
-  // ("NAV = cash + pos_m2m + holdings"). That stopped being true on
-  // 2026-11-30 — see nav.py's module docstring for the full redesign.
-  // EACH account now uses ONE of TWO different formulas, surfaced per
-  // row via the new "Formula" column below:
+  // STALE-COMMENT CORRECTION (2026-12-04, Kite real-cash NAV fix
+  // follow-up): the comment that used to live here described the
+  // 2026-11-30 "v5 excludes cash" redesign. That stopped being true on
+  // 2026-12-03 — see nav.py's module docstring's "Kite real-cash NAV
+  // fix" section for the full defect and fix. EACH account still uses
+  // ONE of TWO different formulas, surfaced per row via the "Formula"
+  // column below, keyed on broker identity (not `broker_pnl_history`
+  // coverage) — but BOTH formulas now reduce to the identical shape:
   //
-  //   "v5"         (real `broker_pnl_history` coverage — today: Kite):
-  //                NAV = Pos M2M + Holdings Value + Realized P&L
-  //                The Cash column is PURELY INFORMATIONAL for this
-  //                row — it is NOT summed into that row's own NAV.
-  //   "v4_fallback" (no coverage — today: every Dhan/Groww account):
-  //                NAV = Cash + (unrealised + realised, ungated) + Holdings Value
-  //                Cash genuinely IS part of this row's NAV.
+  //   "v5"          (Kite):       NAV = NAV Cash + Positions + Holdings Value
+  //   "v4_fallback" (Dhan/Groww): NAV = NAV Cash + Positions + Holdings Value
   //
-  // So a v5 row's NAV will NOT equal Cash + Pos M2M + Holdings Value —
-  // that is expected, not a bug; check the Formula column before
-  // assuming a column should sum to NAV on any given row.
+  // "NAV Cash"/"Positions" (fields `nav_cash`/`nav_positions`, see
+  // mkNavBreakdownCols' own doc comment) are the EXACT two terms that
+  // row's own NAV was built from — `nav_cash + nav_positions +
+  // holdings_mtm === nav` holds UNIVERSALLY, for every row, regardless
+  // of formula. This grid's Realized P&L column (`cumulative_realized_pnl`)
+  // is now PURELY INFORMATIONAL for every row — it no longer feeds NAV
+  // for a "v5" row (that was the actual bug this fix corrects: the old
+  // "v5" formula substituted a stale Console-synced realized-P&L figure
+  // for real cash — see nav.py's docstring for the live before/after).
   //
-  // `field: 'net'` below is NOT a field-name bug — `_buildNavRows()`
-  // (further down this file) deliberately renames the API's `cash` key
-  // to `net` on both the per-row and TOTAL-row objects it builds for
-  // this grid ("Renames cash → net to match the pre-existing ag-Grid
-  // column schema"). A future audit of this grid should trace through
-  // `_buildNavRows()` before assuming a bare `field:` mismatch against
-  // the raw API struct is a real bug — it was checked explicitly
-  // during the 2026-11-30 audit and confirmed to render correctly.
+  // `field: 'nav_cash'` below reads straight off the API's own
+  // `nav_cash` key via `_buildNavRows()` (further down this file) — no
+  // rename. Prior to this fix the field was aliased `net` ← API's
+  // `cash` key; that alias is gone, since the Cash column's own VALUE
+  // changed (see `_buildNavRows()`'s own comment for why `cash` itself
+  // is no longer displayed here).
   //
   // Surfaced live on the client so the operator can see today's
   // NAV without waiting for the 16:00 IST cron.
@@ -1051,23 +1052,27 @@
     // Width 65/minWidth 56 (2026-11-29 cross-grid width-consistency fix) —
     // matches every other Account column on this page. Was 76.
     { field: 'account',      headerName: 'Account',  width: 65, minWidth: 56, cellClass: acctFill, headerClass: acctFill, cellRenderer: acctCellRenderer, cellStyle: acctCellStyle },
-    { field: 'net',          headerName: 'Cash',         flex: 1, valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr,
-      headerTooltip: 'Start-of-day cash + long-option premium. Informational only for a "v5" row (see Formula column) — the real NAV ingredient only for a "v4_fallback" row.' },
+    { field: 'nav_cash',     headerName: 'Cash',         flex: 1, valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr,
+      headerTooltip: 'This account\'s own NAV-driving cash term — always sums with Positions + Holdings Value to NAV. For a Kite row ("v5"): opening balance minus today\'s net option premium. For a non-Kite row ("v4_fallback"): start-of-day cash + long-option premium (same figure as before this column was renamed).' },
     ...mkNavBreakdownCols({ RA, numericHdr, aggFmtGrid }),
     // Realized P&L (2026-11-30 — previously computed by the backend
     // and silently dropped by this route/grid, see CLAUDE.md's NAV v5
-    // entry). Feeds NAV directly for a "v5" row; informational-only
-    // (gated to fully-exited legs) for a "v4_fallback" row.
+    // entry). PURELY INFORMATIONAL for every row since the 2026-12-03
+    // Kite real-cash NAV fix — it no longer feeds NAV for a "v5" row
+    // (substituting it for real cash was the Defect-A bug that fix
+    // corrects). Kept visible as a firm-wide-realized-P&L reference.
     { field: 'cumulative_realized_pnl', headerName: 'Realized P&L', flex: 1, minWidth: 68,
       valueFormatter: aggFmtGrid, cellClass: RA, type: 'numericColumn', headerClass: numericHdr,
-      headerTooltip: 'Firm-wide historical realized P&L for this account (broker_pnl_history). Feeds NAV for a "v5" row; informational for a "v4_fallback" row.' },
-    // Formula (2026-11-30) — tells the operator which of the two
-    // different per-account NAV formulas produced that row's number,
-    // since "v5" rows exclude Cash from NAV while "v4_fallback" rows
-    // include it. Short text, not a full column, so it stays legible
-    // at mobile widths.
+      headerTooltip: 'Firm-wide historical realized P&L for this account (broker_pnl_history). Informational only — does not feed NAV for either formula.' },
+    // Formula (2026-11-30, tooltip corrected 2026-12-04) — tells the
+    // operator which of the two per-account NAV formulas produced that
+    // row's number. Since the 2026-12-03 Kite real-cash NAV fix, both
+    // formulas reduce to the same shape (NAV Cash + Positions +
+    // Holdings Value) and differ only in how NAV Cash/Positions are
+    // computed per broker — see mkNavBreakdownCols' own doc comment.
+    // Short text, not a full column, so it stays legible at mobile widths.
     { field: 'nav_formula', headerName: 'Formula', width: 58, minWidth: 50,
-      headerTooltip: '"v5" = Pos M2M + Holdings Value + Realized P&L (Cash excluded). "v4_fallback" = Cash + Pos M2M + Holdings Value (old formula, used when there is no broker_pnl_history coverage — today: Dhan/Groww). "mixed" on TOTAL means the accounts summed use different formulas.',
+      headerTooltip: '"v5" (Kite) and "v4_fallback" (Dhan/Groww, shown as "v4") both compute NAV = NAV Cash + Positions + Holdings Value — they differ only in how NAV Cash/Positions are derived per broker. "mixed" on TOTAL means the accounts summed use different formulas.',
       valueFormatter: (p) => p.value === 'v4_fallback' ? 'v4' : (p.value || '—') },
   ], 'account');
 
@@ -1331,8 +1336,17 @@
    * "v5" or "v4_fallback" formula, not one firm-wide formula). This
    * function does NO NAV arithmetic itself — it only filters the
    * already-correct server rows by the account picker and re-sums them
-   * into a TOTAL row via the pure `navTotalRow` helper. Renames
-   * cash → net to match the pre-existing ag-Grid column schema.
+   * into a TOTAL row via the pure `navTotalRow` helper.
+   *
+   * 2026-12-04 (Kite real-cash NAV fix follow-up): the grid's "Cash"/
+   * "Positions" columns now read `nav_cash`/`nav_positions` straight
+   * off the API row — no rename to `net`/`pos_m2m` needed, since those
+   * ARE the API's own field names (`NavByAccountRow` in
+   * backend/api/routes/nav.py). The OLD `cash`/`pos_m2m` → `net`/
+   * `pos_m2m` passthrough is gone: displaying `cash`/`pos_m2m` here
+   * would re-show the exact breakdown that no longer sums to `nav` for
+   * a Kite ("v5") row (see nav.py's "Kite real-cash NAV fix" docstring
+   * section) — `nav_cash`/`nav_positions` always do, for both formulas.
    *
    * `cumulative_realized_pnl` passes straight through (it's a plain
    * sum, same shape as the other money columns — `navTotalRow` is
@@ -1349,8 +1363,8 @@
     );
     const _navRaw = rawNavByAccount.filter(r => navAcctSet.has(r.account));
     const rows = _navRaw.map(r => ({
-      account: r.account, net: r.cash,
-      pos_m2m: r.pos_m2m, holdings_mtm: r.holdings_mtm, nav: r.nav,
+      account: r.account, nav_cash: r.nav_cash,
+      nav_positions: r.nav_positions, holdings_mtm: r.holdings_mtm, nav: r.nav,
       cumulative_realized_pnl: r.cumulative_realized_pnl ?? 0,
       nav_formula: r.nav_formula ?? '',
     }));
@@ -1359,8 +1373,8 @@
     const _formulas = new Set(_navRaw.map(r => r.nav_formula).filter(Boolean));
     const _totalFormula = _formulas.size === 1 ? [..._formulas][0] : (_formulas.size > 1 ? 'mixed' : '');
     const total = _totRaw ? {
-      account: 'TOTAL', net: _totRaw.cash,
-      pos_m2m: _totRaw.pos_m2m, holdings_mtm: _totRaw.holdings_mtm, nav: _totRaw.nav,
+      account: 'TOTAL', nav_cash: _totRaw.nav_cash,
+      nav_positions: _totRaw.nav_positions, holdings_mtm: _totRaw.holdings_mtm, nav: _totRaw.nav,
       cumulative_realized_pnl: _realizedTotal, nav_formula: _totalFormula,
     } : null;
     return { rows, total };

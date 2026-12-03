@@ -551,6 +551,77 @@ describe('navTotalRow', () => {
     const total = navTotalRow(rows);
     expect(total.nav).toBe(1500);
   });
+
+  // ── nav_cash / nav_positions (2026-12-04, Kite real-cash NAV fix) ──────────
+  //
+  // Real ZG0790 figures from the 2026-12-03 live prod probe (backend/tests/
+  // test_nav_kite_real_cash_fix_2026_12_03.py's `_ZG0790_MARGINS`/
+  // `_ZG0790_POSITIONS`/`_ZG0790_HOLDINGS_MTM` and
+  // `test_fix_reproduces_confirmed_live_numbers`, which pins
+  // `nav == nav_cash + nav_positions + holdings_mtm` against this exact
+  // account). `cash`/`pos_m2m` are the OLD informational pair, computed
+  // from the SAME raw rows, included to prove they do NOT reconcile —
+  // the PerformancePage/pulseColumns display bug this fix corrects.
+  const ZG0790_ROW = {
+    account: 'ZG0790',
+    cash: 5023834.6,       // opening_balance + option_premium (informational)
+    pos_m2m: -813000.0,    // Σ unrealised (qty != 0) only (informational)
+    holdings_mtm: 9487056.25,
+    nav_cash: 6597734.6,       // opening_balance - option_premium
+    nav_positions: -4316230.0, // Σ(option qty × last_price) + future pnl
+    nav: 11768560.85,
+    nav_formula: 'v5',
+  };
+
+  it('a real Kite ("v5") row: nav_cash + nav_positions + holdings_mtm reconciles to nav; the OLD cash + pos_m2m + holdings_mtm pair does not', () => {
+    const total = navTotalRow([ZG0790_ROW]);
+    expect(total.nav_cash + total.nav_positions + total.holdings_mtm)
+      .toBeCloseTo(total.nav, 2);
+    expect(total.cash + total.pos_m2m + total.holdings_mtm)
+      .not.toBeCloseTo(total.nav, 2);
+  });
+
+  it('a Dhan/Groww ("v4_fallback") row with a same-day-closed leg: nav_positions includes the realised leg pos_m2m omits, but nav itself is unaffected by the Kite fix', () => {
+    // pos_m2m = unrealised-only (2000); nav_positions = unrealised +
+    // realised (2000 + 1500 = 3500) — the realised leg the OLD display
+    // (cash + pos_m2m + holdings_mtm) silently dropped, per nav.py's own
+    // docstring ("held only approximately... with a partial exit this
+    // session"). nav = cash + nav_positions + holdings_mtm, unchanged
+    // formula for a non-Kite account.
+    const dhanRow = {
+      account: 'DH6847', cash: 50000, pos_m2m: 2000, holdings_mtm: 3000,
+      nav_cash: 50000, nav_positions: 3500, nav: 56500, nav_formula: 'v4_fallback',
+    };
+    const total = navTotalRow([dhanRow]);
+    expect(total.nav_cash + total.nav_positions + total.holdings_mtm)
+      .toBeCloseTo(total.nav, 2);
+    // The OLD pair is off by exactly the 1500 realised leg — a
+    // pre-existing (not Kite-specific) partial-exit gap this fix also
+    // happens to correct for the display, even though the Dhan/Groww
+    // NAV FORMULA itself is byte-identical to before.
+    expect(total.nav - (total.cash + total.pos_m2m + total.holdings_mtm))
+      .toBeCloseTo(1500, 2);
+  });
+
+  it('nav_cash/nav_positions default to 0 (never NaN) for a row from before this fix shipped', () => {
+    const legacyRow = { account: 'OLD1', cash: 1000, pos_m2m: 200, holdings_mtm: 300, nav: 1500 };
+    const total = navTotalRow([legacyRow]);
+    expect(total.nav_cash).toBe(0);
+    expect(total.nav_positions).toBe(0);
+    expect(Number.isNaN(total.nav_cash)).toBe(false);
+    expect(Number.isNaN(total.nav_positions)).toBe(false);
+  });
+
+  it('TOTAL row over both a Kite and a Dhan/Groww row: nav_cash + nav_positions + holdings_mtm reconciles to the summed nav', () => {
+    const dhanRow = {
+      account: 'DH6847', cash: 50000, pos_m2m: 2000, holdings_mtm: 3000,
+      nav_cash: 50000, nav_positions: 3500, nav: 56500, nav_formula: 'v4_fallback',
+    };
+    const total = navTotalRow([ZG0790_ROW, dhanRow]);
+    expect(total.nav).toBeCloseTo(11768560.85 + 56500, 2);
+    expect(total.nav_cash + total.nav_positions + total.holdings_mtm)
+      .toBeCloseTo(total.nav, 2);
+  });
 });
 
 // ── positionsPnlFiltered ─────────────────────────────────────────────────────

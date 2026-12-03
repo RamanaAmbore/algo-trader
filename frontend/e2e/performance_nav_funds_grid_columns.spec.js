@@ -1,44 +1,52 @@
 /**
  * PerformancePage NAV + Funds grid column correctness — Playwright e2e spec.
  *
- * 2026-11-30 audit. The operator reported a suspected blank "Cash"
- * column on the NAV grid (field bound to `net`, while the raw
- * `GET /api/nav/by-account` response shape — `NavByAccountRow` in
- * backend/api/routes/nav.py — has no `net` key at all, only `cash`).
+ * 2026-11-30 audit (historical). The operator reported a suspected
+ * blank "Cash" column on the NAV grid. Audit finding at the time: not a
+ * bug — `_buildNavRows()` renamed the API's `cash` key to `net` so the
+ * grid's `field: 'net'` colDef read it correctly.
  *
- * Audit finding: this is NOT a bug. `PerformancePage.svelte`'s
- * `_buildNavRows()` renames the API's `cash` key to `net` on BOTH the
- * per-row and TOTAL-row objects it hands to ag-Grid, so the grid's
- * `field: 'net'` colDef correctly reads that renamed key. This spec
- * pins that behaviour so a future pass doesn't "fix" a non-bug by
- * changing the colDef to `field: 'cash'` (which WOULD blank the column,
- * since `_buildNavRows()`'s output objects have no `cash` key).
+ * SUPERSEDED 2026-12-04 (Kite real-cash NAV fix follow-up — see
+ * CLAUDE.md's "Kite real-cash NAV fix" entry and nav.py's module
+ * docstring). The 2026-11-30 "v5 excludes cash, informational cash/
+ * pos_m2m/realized-pnl can be summed to NAV" design was itself wrong
+ * for a Kite row: `cash`/`pos_m2m` no longer sum to `nav` at all (off
+ * by ≈₹19.3L on a real ZG0790 probe). The fix exposes two NEW additive
+ * fields on `NavByAccountRow`, `nav_cash`/`nav_positions` — the EXACT
+ * two terms a row's own `nav` was built from — such that
+ * `nav_cash + nav_positions + holdings_mtm === nav` holds UNIVERSALLY,
+ * for BOTH "v5" (Kite) and "v4_fallback" (Dhan/Groww) rows. This grid
+ * now reads those directly: `field: 'nav_cash'` (header "Cash") and
+ * `field: 'nav_positions'` (header "Positions", renamed from "Pos
+ * M2M" — a Kite row's `nav_positions` includes option MARKET VALUE,
+ * not just unrealised P&L, so "M2M" was no longer an accurate label).
+ * No `net`/`pos_m2m` rename survives in `_buildNavRows()` — the field
+ * names on the wire ARE the field names on the grid now.
  *
- * Real gap found and fixed in the same pass: `nav_formula` and
- * `cumulative_realized_pnl` were computed by the backend's
- * `_nav_account_row()` (backend/api/algo/nav.py) but dropped on the
- * floor by both `NavByAccountRow` (no field existed) and
- * `_buildNavRows()` (whitelist map). Each account now uses one of TWO
- * different NAV formulas ("v5" cash-excluded vs "v4_fallback"
- * cash-included) — the new "Formula" and "Realized P&L" columns make
- * that visible instead of silently invisible.
+ * `cumulative_realized_pnl` ("Realized P&L" column) is now PURELY
+ * INFORMATIONAL for every row — it no longer feeds `nav` for a "v5"
+ * row (substituting a stale Console-synced figure for real cash was
+ * the actual Defect-A bug the Dec-3 fix corrects).
  *
- * Also fixed: `mkNavBreakdownCols()`'s "Holdings MTM" header was
- * renamed to "Holdings Value" — the field is `Σ holdings.cur_val`
- * (market value), not a day-change figure; "MTM" there conflicted with
- * NavBreakdown.svelte's OWN "MTM" (which means day P&L on holdings).
+ * Also still pinned: `mkNavBreakdownCols()`'s "Holdings Value" header
+ * (was "Holdings MTM") — the field is `Σ holdings.cur_val` (market
+ * value), not a day-change figure.
  *
  * Five quality dimensions:
  *  1. SSOT   — every assertion reads from the ONE mocked API response;
  *              no hand-computed second total that could drift from it.
+ *              The reconciliation test sums the SAME fixture fields
+ *              the grid itself reads, mirroring the Vitest-level
+ *              `nav_cash + nav_positions + holdings_mtm === nav` proof
+ *              in `frontend/src/lib/__tests__/data/nav.test.js`.
  *  2. Perf   — fully mocked; /api/market/status, /api/holdings,
  *              /api/positions, /api/funds, /api/nav/by-account all
  *              stubbed; no live backend round trip.
- *  3. Stale  — pins the CURRENT `_buildNavRows()` rename behaviour
- *              (cash -> net) so a future agent doesn't "fix" it into a
- *              real blank-column bug; also pins the "Holdings Value"
- *              rename so the old "Holdings MTM" label can't silently
- *              come back.
+ *  3. Stale  — pins the CURRENT direct-field-read behaviour (no `net`/
+ *              `pos_m2m` rename) so a future pass doesn't reintroduce
+ *              the pre-Dec-3 cash/pos_m2m breakdown that no longer
+ *              sums to NAV for a Kite row; also pins "Holdings Value"
+ *              and the new "Positions" header.
  *  4. Reuse  — follows the exact mock/selector pattern established by
  *              frontend/e2e/funds_grid_stale_styling.spec.js (same
  *              endpoints, same grid-disambiguation-by-header-text
@@ -64,37 +72,60 @@ const MARKET_OPEN = {
   is_holiday: false,
 };
 
-// Two accounts: one "v5" (Kite-shaped, cash excluded from nav), one
-// "v4_fallback" (Dhan/Groww-shaped, cash included in nav) — exercises
-// both branches plus the TOTAL row's "mixed" formula aggregation.
+// Two accounts: one "v5" (Kite — real ZG0790 figures from the 2026-12-03
+// live prod probe, see backend/tests/test_nav_kite_real_cash_fix_2026_12_03.py
+// and CLAUDE.md's "Kite real-cash NAV fix" entry), one "v4_fallback"
+// (Dhan-shaped, with a non-zero same-day realised leg so nav_positions
+// != pos_m2m even for a non-Kite row — see nav.py's own docstring: "held
+// only approximately... with a partial exit this session"). Exercises
+// both branches, the pre-existing-but-now-fixed Dhan partial-exit case,
+// and the TOTAL row's "mixed" formula aggregation.
+//
+// ZG0790: cash/pos_m2m are the OLD informational fields (no longer sum
+// to nav); nav_cash/nav_positions are the NEW fields this fix exposes.
+//   nav_cash      = opening_balance(5810784.6) - option_premium(-786950.0) = 6597734.6
+//   nav_positions = Σ(option qty × last_price) + future pnl = -4316230.0
+//   nav           = nav_cash + nav_positions + holdings_mtm = 11768560.85
+//   (cash = 5023834.6, pos_m2m = -813000.0 — the OLD, non-reconciling pair)
 const NAV_ROWS = [
   {
     account: 'ZG0790',
-    cash: 10500.25,
-    pos_m2m: 750.5,
-    holdings_mtm: 15000.0,
+    cash: 5023834.6,
+    pos_m2m: -813000.0,
+    holdings_mtm: 9487056.25,
     cumulative_realized_pnl: 500.0,
-    nav: 16250.5, // pos_m2m + holdings_mtm + cumulative_realized_pnl (v5 — cash excluded)
+    nav_cash: 6597734.6,
+    nav_positions: -4316230.0,
+    nav: 11768560.85,
     nav_formula: 'v5',
   },
   {
+    // v4_fallback, with a same-day-closed leg: pos_m2m (unrealised-only,
+    // 2000.0) + realised (1500.0, already baked into nav_positions by the
+    // backend) = nav_positions 3500.0. nav = cash + nav_positions +
+    // holdings_mtm = 50000 + 3500 + 3000 = 56500 — the OLD cash + pos_m2m +
+    // holdings_mtm sum (55000) is off by exactly the 1500 realised leg.
     account: 'DH6847',
-    cash: 2000.0,
-    pos_m2m: 0.0,
-    holdings_mtm: 0.0,
-    cumulative_realized_pnl: 0.0,
-    nav: 2000.0, // cash + pos_m2m + holdings_mtm (v4_fallback — cash included)
+    cash: 50000.0,
+    pos_m2m: 2000.0,
+    holdings_mtm: 3000.0,
+    cumulative_realized_pnl: 1500.0,
+    nav_cash: 50000.0,
+    nav_positions: 3500.0,
+    nav: 56500.0,
     nav_formula: 'v4_fallback',
   },
 ];
 
 const NAV_TOTAL = {
   account: 'TOTAL',
-  cash: 12500.25,
-  pos_m2m: 750.5,
-  holdings_mtm: 15000.0,
-  cumulative_realized_pnl: 500.0,
-  nav: 18250.5,
+  cash: 5073834.6,
+  pos_m2m: -811000.0,
+  holdings_mtm: 9490056.25,
+  cumulative_realized_pnl: 2000.0,
+  nav_cash: 6647734.6,
+  nav_positions: -4312730.0,
+  nav: 11825060.85,
   nav_formula: 'mixed',
 };
 
@@ -178,11 +209,13 @@ async function navigateAndWaitForNavGrid(page) {
     .waitFor({ state: 'attached', timeout: TIMEOUT });
 }
 
-/** Scopes to the NAV grid specifically (the grid whose header carries
- *  "Cash" + "Pos M2M" + "Holdings Value" + "NAV" + "Formula"). */
+/** Scopes to the NAV grid specifically (the only grid with a
+ *  `nav_formula` column — robust against the "Positions"/"Cash"
+ *  header-text renames this spec itself pins; a header-text filter
+ *  would silently stop matching on the NEXT rename instead). */
 function navGridContainer(page) {
   return page.locator('.ag-theme-ramboq').filter({
-    hasText: /Pos M2M/i,
+    has: page.locator('[col-id="nav_formula"]'),
   }).first();
 }
 
@@ -201,7 +234,7 @@ test.describe('PerformancePage NAV grid — column correctness (2026-11-30 audit
     await installMocks(page);
   });
 
-  test('REGRESSION PIN: Cash column reads the correct value for every row (field: "net" via _buildNavRows rename, NOT a blank-column bug)', async ({ page }) => {
+  test('Cash column reads nav_cash (NOT the old, non-reconciling cash field)', async ({ page }) => {
     await navigateAndWaitForNavGrid(page);
     const grid = navGridContainer(page);
 
@@ -211,12 +244,45 @@ test.describe('PerformancePage NAV grid — column correctness (2026-11-30 audit
     await expect(row2).toHaveCount(1);
 
     // Cash is the SECOND data column (after Account) — col-id is the
-    // colDef's own `field`, which is 'net' (the renamed key). Values go
-    // through aggFmtGrid -> aggCompact (K/L/C compact notation), so
-    // assert the EXACT compacted string rather than raw digits —
-    // 10500.25 -> "11K" (Math.round(10500.25/1000)), 2000.0 -> "2K".
-    await expect(row1.locator('[col-id="net"]')).toHaveText('11K');
-    await expect(row2.locator('[col-id="net"]')).toHaveText('2K');
+    // colDef's own `field`, now 'nav_cash' directly (no rename). Values
+    // go through aggFmtGrid -> aggCompact (K/L/C compact notation), so
+    // assert the EXACT compacted string. ZG0790's nav_cash (6597734.6
+    // -> "65.98L") is DELIBERATELY DIFFERENT from its old, no-longer-
+    // displayed cash (5023834.6 -> "50.24L") — this discriminates a
+    // regression that re-reads the old field from one that reads the
+    // new one correctly. DH6847 (v4_fallback) has nav_cash === cash
+    // (50000.0 -> "50K"), since that branch's formula is unchanged.
+    await expect(row1.locator('[col-id="nav_cash"]')).toHaveText('65.98L');
+    await expect(row1.locator('[col-id="nav_cash"]')).not.toHaveText('50.24L');
+    await expect(row2.locator('[col-id="nav_cash"]')).toHaveText('50K');
+  });
+
+  test('Positions column reads nav_positions (NOT the old, unrealised-only pos_m2m field)', async ({ page }) => {
+    await navigateAndWaitForNavGrid(page);
+    const grid = navGridContainer(page);
+
+    const row1 = grid.locator('.ag-center-cols-container .ag-row[row-id="ZG0790"]');
+    const row2 = grid.locator('.ag-center-cols-container .ag-row[row-id="DH6847"]');
+
+    // ZG0790: nav_positions (-4316230.0 -> "-43.16L") is DELIBERATELY
+    // DIFFERENT from the old pos_m2m (-813000.0 -> "-8.13L") — a Kite
+    // row's nav_positions is option MARKET VALUE, not unrealised P&L.
+    await expect(row1.locator('[col-id="nav_positions"]')).toHaveText('-43.16L');
+    await expect(row1.locator('[col-id="nav_positions"]')).not.toHaveText('-8.13L');
+
+    // DH6847 (v4_fallback, same-day-closed leg): nav_positions (3500.0
+    // -> "4K") includes the 1500.0 realised leg pos_m2m (2000.0 -> "2K")
+    // omits — the pre-existing-but-now-fixed partial-exit case.
+    await expect(row2.locator('[col-id="nav_positions"]')).toHaveText('4K');
+    await expect(row2.locator('[col-id="nav_positions"]')).not.toHaveText('2K');
+  });
+
+  test('Positions column header is "Positions", not the stale "Pos M2M"', async ({ page }) => {
+    await navigateAndWaitForNavGrid(page);
+    const grid = navGridContainer(page);
+
+    await expect(grid.getByRole('columnheader', { name: 'Positions' })).toBeVisible();
+    await expect(grid.getByRole('columnheader', { name: 'Pos M2M' })).toHaveCount(0);
   });
 
   test('Formula column shows "v5" for the covered account and "v4" for the fallback account', async ({ page }) => {
@@ -249,6 +315,26 @@ test.describe('PerformancePage NAV grid — column correctness (2026-11-30 audit
     // column, same as regular rows), NOT in `.ag-center-cols-container`.
     const totalFormulaCell = grid.locator('.ag-floating-bottom-container .ag-row[row-id="TOTAL"]').locator('[col-id="nav_formula"]');
     await expect(totalFormulaCell).toHaveText('mixed');
+  });
+
+  test('TOTAL row Cash/Positions columns are the SUMMED nav_cash/nav_positions, not the old cash/pos_m2m', async ({ page }) => {
+    await navigateAndWaitForNavGrid(page);
+    const grid = navGridContainer(page);
+
+    // The exact numeric reconciliation (nav_cash + nav_positions +
+    // holdings_mtm === nav, to the rupee) is proved in Vitest
+    // (frontend/src/lib/__tests__/data/nav.test.js's navTotalRow suite)
+    // against the real ZG0790 backend-test numbers — compact-notation
+    // rendering here can't carry that precision. This test only pins
+    // that the TOTAL row reads the SUMMED new fields
+    // (nav_cash_total=6647734.6 -> "66.48L", nav_positions_total=
+    // -4312730.0 -> "-43.13L"), not the old cash/pos_m2m totals
+    // (5073834.6 -> "50.74L", -811000.0 -> "-8.11L").
+    const totalRow = grid.locator('.ag-floating-bottom-container .ag-row[row-id="TOTAL"]');
+    await expect(totalRow.locator('[col-id="nav_cash"]')).toHaveText('66.48L');
+    await expect(totalRow.locator('[col-id="nav_cash"]')).not.toHaveText('50.74L');
+    await expect(totalRow.locator('[col-id="nav_positions"]')).toHaveText('-43.13L');
+    await expect(totalRow.locator('[col-id="nav_positions"]')).not.toHaveText('-8.11L');
   });
 
   test('Holdings column is labeled "Holdings Value", not the stale "Holdings MTM"', async ({ page }) => {

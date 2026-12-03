@@ -1077,20 +1077,30 @@ export function mkThetaCol({ RA, numericHdr, aggFmtGrid }) {
 // ─── NAV breakdown columns ───────────────────────────────────────────
 
 /**
- * NAV breakdown column array — [pos_m2m, holdings_mtm, nav].
- * The account and "Cash" (net) columns are caller-managed so this
+ * NAV breakdown column array — [nav_positions, holdings_mtm, nav].
+ * The account and "Cash" (nav_cash) columns are caller-managed so this
  * factory only covers the three numeric breakdown fields. ONLY
  * consumer today: PerformancePage.svelte's NAV grid (navCols).
  *
- * Per-account NAV formula (2026-11-30 redesign — see
- * backend/api/algo/nav.py's module docstring): each account uses ONE
- * of two different formulas, surfaced per row via the grid's own
- * "Formula" column (not built by this factory) —
- *   "v5":          NAV = pos_m2m + holdings_mtm + cumulative_realized_pnl
- *   "v4_fallback": NAV = cash + (unrealised + realised, ungated) + holdings_mtm
- * `pos_m2m` is unrealised-only, ALWAYS, regardless of which formula
- * drives that row's NAV (the `realised` leg it used to include moved
- * to the `cumulative_realized_pnl` column).
+ * Per-account NAV formula — SUPERSEDED by the 2026-12-03 Kite real-cash
+ * NAV fix (see backend/api/algo/nav.py's module docstring's "Kite
+ * real-cash NAV fix" section). Each account still uses ONE of two
+ * different formulas, keyed on broker identity and surfaced per row via
+ * the grid's own "Formula" column (not built by this factory), but BOTH
+ * formulas now reduce to the SAME shape:
+ *   "v5"          (Kite):           NAV = nav_cash + nav_positions + holdings_mtm
+ *   "v4_fallback" (Dhan/Groww):     NAV = nav_cash + nav_positions + holdings_mtm
+ * `nav_cash`/`nav_positions` are the EXACT two terms that row's own
+ * `nav` was built from — for a Kite row these are `kite_cash` (opening
+ * balance − option premium) and `kite_positions_mtm` (per-leg
+ * classified: option market value, or P&L for everything else); for a
+ * non-Kite row they equal the pre-fix `cash`/`positions_mtm_v4`
+ * (`unrealised[qty!=0] + realised`, ungated). `nav_cash + nav_positions
+ * + holdings_mtm === nav` holds UNIVERSALLY, unlike the OLD informational
+ * `cash`/`pos_m2m` pair (kept elsewhere on this grid for display only —
+ * see PerformancePage.svelte's "Cash" column — which deliberately no
+ * longer sum to `nav` for a Kite row: `pos_m2m` is unrealised-only,
+ * never the option market-value term `nav_positions` actually uses).
  *
  * headerName fix (2026-11-30): was "Holdings MTM" — renamed to
  * "Holdings Value" because this field is `Σ holdings.cur_val` (full
@@ -1103,6 +1113,12 @@ export function mkThetaCol({ RA, numericHdr, aggFmtGrid }) {
  * name `holdings_mtm` is UNCHANGED (shared backend/frontend key used
  * far beyond this one column) — only the display label moved.
  *
+ * headerName/field fix (2026-12-04, Kite real-cash NAV fix follow-up):
+ * the column that used to read `pos_m2m` ("Pos M2M") now reads
+ * `nav_positions` and is labelled "Positions" — "M2M" implied a pure
+ * mark-to-market P&L figure, which is no longer accurate (a Kite row's
+ * `nav_positions` is option MARKET VALUE, qty × LTP, for option legs).
+ *
  * @param {{
  *   RA: string | ((p: any) => string | string[]),
  *   numericHdr: string,
@@ -1112,10 +1128,10 @@ export function mkThetaCol({ RA, numericHdr, aggFmtGrid }) {
  */
 export function mkNavBreakdownCols({ RA, numericHdr, aggFmtGrid }) {
   return [
-    { field: 'pos_m2m',      headerName: 'Pos M2M',      flex: 1,
+    { field: 'nav_positions', headerName: 'Positions',    flex: 1,
       type: 'numericColumn', headerClass: numericHdr,
       cellClass: RA, valueFormatter: aggFmtGrid,
-      headerTooltip: 'Open-positions unrealised P&L only (qty != 0). Realized P&L from closed legs is the separate "Realized P&L" column.' },
+      headerTooltip: 'This account\'s own NAV-driving positions term — always sums with NAV Cash + Holdings Value to NAV. For a Kite row: option legs contribute market value (qty × LTP), everything else contributes P&L. For a non-Kite row: unrealised (qty != 0) + realised, ungated.' },
     { field: 'holdings_mtm', headerName: 'Holdings Value', flex: 1,
       type: 'numericColumn', headerClass: numericHdr,
       cellClass: RA, valueFormatter: aggFmtGrid,

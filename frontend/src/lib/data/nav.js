@@ -332,17 +332,31 @@ export function dayChangePct(dayPnl, prevMv) {
  * or a client-filtered subset of them) into a TOTAL row. Pure summation —
  * not a formula — so it can't drift from the server-computed inputs.
  * Returns null on empty.
- * @param {Array<{account: string, cash: number, pos_m2m: number, holdings_mtm: number, nav: number}>} rows
+ *
+ * `cash`/`pos_m2m` (2026-11-30) stay purely informational aggregates —
+ * see `NavByAccountRow`'s own docstring (backend/api/routes/nav.py) — and
+ * no longer sum to `nav` for a Kite ("v5") row since the 2026-12-03 Kite
+ * real-cash NAV fix. `nav_cash`/`nav_positions` (2026-12-04 addition) are
+ * the two terms each row's own `nav` was ACTUALLY built from, broker-
+ * agnostic by name — `nav_cash + nav_positions + holdings_mtm === nav`
+ * holds for every row, so it holds for this TOTAL too. Missing on an
+ * older-shaped row (pre-2026-12-04 fixture/cache) contributes 0, never
+ * NaN, and is never backfilled from `cash`/`pos_m2m` — a silent fallback
+ * there would re-display the exact wrong-for-Kite decomposition this fix
+ * exists to remove.
+ * @param {Array<{account: string, cash: number, pos_m2m: number, holdings_mtm: number, nav: number, nav_cash?: number, nav_positions?: number}>} rows
  */
 export function navTotalRow(rows) {
   if (!rows || rows.length === 0) return null;
   return rows.reduce((acc, r) => ({
-    account:      'TOTAL',
-    cash:         acc.cash         + r.cash,
-    pos_m2m:      acc.pos_m2m      + r.pos_m2m,
-    holdings_mtm: acc.holdings_mtm + r.holdings_mtm,
-    nav:          acc.nav          + r.nav,
-  }), { account: 'TOTAL', cash: 0, pos_m2m: 0, holdings_mtm: 0, nav: 0 });
+    account:       'TOTAL',
+    cash:          acc.cash          + r.cash,
+    pos_m2m:       acc.pos_m2m       + r.pos_m2m,
+    holdings_mtm:  acc.holdings_mtm  + r.holdings_mtm,
+    nav:           acc.nav           + r.nav,
+    nav_cash:      acc.nav_cash      + (Number(r.nav_cash) || 0),
+    nav_positions: acc.nav_positions + (Number(r.nav_positions) || 0),
+  }), { account: 'TOTAL', cash: 0, pos_m2m: 0, holdings_mtm: 0, nav: 0, nav_cash: 0, nav_positions: 0 });
 }
 
 /**
