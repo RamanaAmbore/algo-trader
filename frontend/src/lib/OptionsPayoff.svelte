@@ -1210,7 +1210,7 @@
                 onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.pnl = !_psHintOpen.pnl)}>Mark P&amp;L
             <InfoHint popup hideButton id="ps-hint-pnl" anchor={_psHintAnchor.pnl} bind:open={_psHintOpen.pnl}
               panel title="Mark P&amp;L" text={realizedPnl !== 0
-              ? `Position lifetime P&amp;L at the current spot (open + closed legs combined). Adjusted to match the dashboard's per-underlying ₹ exactly. Mark Adj row shows the offset folded in.`
+              ? `Position lifetime P&amp;L at the current spot (open + closed legs combined), before adjustment. Model P&amp;L row below shows the adjusted figure that matches the dashboard exactly.`
               : "Position lifetime P&amp;L at the current spot — Black-Scholes value of all open legs minus entry cost. NOT today's intraday move — use the Day P&amp;L row above for that."} />
           </span>
           <span class={'ps-v ' + ((curveAtSpot?.today_value ?? 0) >= 0 ? 'ps-pos' : 'ps-neg')}>
@@ -1218,9 +1218,16 @@
           </span>
         </div>
         {#if realizedPnl !== 0}
-          <!-- ADJ = vertical offset folded into TDAY so the chart's
-               value at the current spot equals the dashboard ₹ for
-               this underlying. Two contributions:
+          <!-- 2026-12-04 (operator): "Mark Adj" (the raw offset) replaced
+               with "Model P&L" — the single combined, adjusted figure
+               (Mark P&L + Mark Adj), so the reader sees the final number
+               that matches the dashboard exactly, not a delta they'd have
+               to add by hand. This is the chart's ONE "Model P&L" label —
+               the legend's former "Model P&L" dart (the raw, unadjusted
+               today-curve value, same figure as the Mark P&L row above)
+               was renamed "Today P&L" in the same change to avoid two
+               different numbers sharing one label in this card.
+               The offset itself has two contributions:
                  - realised P&L from closed positions (qty=0)
                  - theoretical-vs-LTP gap on open legs (BS chart
                    pricing drifts from market LTP for illiquid
@@ -1229,12 +1236,12 @@
             <span class="ps-k" bind:this={_psHintAnchor.adj} role="button" tabindex="0"
                   aria-expanded={_psHintOpen.adj}
                   onclick={() => { _psHintOpen.adj = !_psHintOpen.adj; }}
-                  onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.adj = !_psHintOpen.adj)}>Mark Adj
+                  onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.adj = !_psHintOpen.adj)}>Model P&amp;L
               <InfoHint popup hideButton id="ps-hint-adj" anchor={_psHintAnchor.adj} bind:open={_psHintOpen.adj}
-                panel title="Mark Adj" text="Adjustment folded into TODAY so chart matches dashboard exactly. Includes realised P&amp;L from today's closed positions + theoretical-vs-LTP gap on open legs." />
+                panel title="Model P&amp;L" text="Mark P&amp;L adjusted to match the dashboard exactly — includes realised P&amp;L from today's closed positions plus the theoretical-vs-LTP gap on open legs." />
             </span>
-            <span class={'ps-v ' + (realizedPnl >= 0 ? 'ps-pos' : 'ps-neg')}>
-              {fmtMoney(realizedPnl)}
+            <span class={'ps-v ' + (((curveAtSpot?.today_value ?? 0) + realizedPnl) >= 0 ? 'ps-pos' : 'ps-neg')}>
+              {fmtMoney((curveAtSpot?.today_value ?? 0) + realizedPnl)}
             </span>
           </div>
         {/if}
@@ -2359,6 +2366,19 @@
            figure under two names. "Day P&L" now matches the DAY P&L
            stat row above, which shows this exact `dayPnl` value.
 
+           Relabelled "Model P&L" → "Today P&L" (2026-12-04, operator) —
+           the stat overlay's "Mark Adj" row was replaced with its own
+           "Model P&L" row (the adjusted, dashboard-matching total,
+           Mark P&L + Mark Adj) in the same change. This amber dart's
+           own value (the raw, unadjusted today-curve value — the same
+           figure as the "Mark P&L" stat row) would otherwise share the
+           label "Model P&L" with a DIFFERENT number in the stat
+           overlay — the exact collision shape the Market/Mark rename
+           above already fixed once. "Today P&L" matches the sibling
+           naming pattern ("Exp P&L" for the expiry dart, "Day P&L" for
+           the actual-move dart) and keeps one "Model P&L" label in
+           this whole card.
+
            This violet dart's Y-position is still read off the curves'
            own lifetime-P&L axis (`yOf(dayPnl)`, see `dayPnlY` above) —
            ₹ levels on that axis are correct regardless of basis, but
@@ -2376,7 +2396,7 @@
            as the HOLDINGS toggle's own `title=` a few lines down. -->
       <span class="legend-item">
         <span class="legend-dart legend-dart-today"></span>
-        Model P&L
+        Today P&L
       </span>
       {#if dayPnl != null}
         <span class="legend-item"

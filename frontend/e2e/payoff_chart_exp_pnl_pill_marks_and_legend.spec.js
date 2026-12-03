@@ -894,7 +894,7 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     expect(expPillFgIdx).toBeGreaterThan(lastCircleFgIdx);
   });
 
-  test('top-left overlay renames: "Mark P&L" and "Mark Adj" render; "Day P&L"/"Exp P&L" are present', async ({ page }) => {
+  test('top-left overlay renames: "Mark P&L" renders; "Day P&L"/"Exp P&L" are present', async ({ page }) => {
     const overlay = await gotoNiftyStrategy(page, { expPnl: 500, todayPnl: 1500 });
 
     await expect(overlay.locator('.ps-k', { hasText: 'Mark P&L' })).toBeVisible({ timeout: 10_000 });
@@ -907,13 +907,13 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     await expect(overlay.locator('.ps-k', { hasText: 'Exp P&L' })).toBeVisible();
   });
 
-  test('legend shows three dart-style markers: Model P&L (amber), Market P&L (violet, gated on dayPnl), Exp P&L (sky)', async ({ page }) => {
+  test('legend shows three dart-style markers: Today P&L (amber), Market P&L (violet, gated on dayPnl), Exp P&L (sky)', async ({ page }) => {
     await gotoNiftyStrategy(page, { expPnl: 500, todayPnl: 1500 });
 
     const legend = page.locator('.payoff-legend').first();
     await expect(legend).toBeVisible({ timeout: 15_000 });
 
-    const theoretical = legend.locator('.legend-item', { hasText: 'Model P&L' });
+    const theoretical = legend.locator('.legend-item', { hasText: 'Today P&L' });
     await expect(theoretical).toBeVisible();
     await expect(theoretical.locator('.legend-dart.legend-dart-today')).toBeVisible();
 
