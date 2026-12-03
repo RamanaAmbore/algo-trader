@@ -182,6 +182,7 @@ function _stopStream(/** @type {MediaStream|null|undefined} */ stream) {
  *   onUpdate?: (state: RecorderState) => void,
  *   maxActiveMs?: number,
  *   warnBeforeMs?: number,
+ *   isSafari?: boolean,
  * }} deps
  */
 export function createPageRecorder({
@@ -195,6 +196,18 @@ export function createPageRecorder({
   onUpdate,
   maxActiveMs = RECORDER_MAX_ACTIVE_MS,
   warnBeforeMs = RECORDER_WARN_BEFORE_MS,
+  // 2026-12-04 (operator-reported): Safari rejects getDisplayMedia()
+  // with the permission already granted at the OS level, while Chrome
+  // works — a well-documented WebKit behaviour: getDisplayMedia() must
+  // be the very FIRST async call directly off the user's click, and
+  // this factory's default order (await getUserMedia() for the mic,
+  // THEN getDisplayMedia()) loses that activation window in Safari
+  // specifically (Chrome tolerates the delay). Scoped to Safari ONLY
+  // per operator decision — reordering for every browser would trade
+  // away the existing "never show the screen-share picker if the
+  // recording would be rejected for a muted/missing mic anyway"
+  // guarantee on Chrome, which already works correctly today.
+  isSafari = false,
 } = /** @type {any} */ ({})) {
   /** @type {RecorderState['phase']} */
   let phase = 'idle';
@@ -293,38 +306,25 @@ export function createPageRecorder({
     };
   }
 
-  async function start(/** @type {string} */ pagePath) {
-    if (phase !== 'idle') return;
-    if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function'
-        || typeof mediaDevices.getDisplayMedia !== 'function') {
-      notify.error?.('Recording not supported here.');
-      return;
-    }
-    const mime = pickRecorderMime(isTypeSupported);
-    if (!mime) {
-      notify.error?.('No recordable format found.');
-      return;
-    }
-
+  /** @returns {Promise<{mic: any, audioTrack: any}|null>} null means
+   *  already notified + cleaned up; caller just returns. */
+  async function _acquireMic() {
     phase = 'starting-mic';
     _emit();
-
     let mic;
     try {
       mic = await mediaDevices.getUserMedia({ audio: true });
     } catch (e) {
       notify.error?.(_micErrorMessage(e));
-      phase = 'idle';
-      _emit();
-      return;
+      phase = 'idle'; _emit();
+      return null;
     }
-
     const audioTrack = mic.getAudioTracks?.()[0];
     if (!audioTrack) {
       _stopStream(mic);
       notify.error?.('No microphone found.');
       phase = 'idle'; _emit();
-      return;
+      return null;
     }
     // Refuse to start entirely if the mic is muted at grant time — a
     // video-only recording must never silently happen (operator: every
@@ -333,20 +333,16 @@ export function createPageRecorder({
       _stopStream(mic);
       notify.error?.('Mic muted — unmute first.');
       phase = 'idle'; _emit();
-      return;
+      return null;
     }
+    return { mic, audioTrack };
+  }
 
-    // The display-share picker can sit open for seconds; the mic can be
-    // muted (hardware switch, OS toggle) WHILE it's open. Track that via
-    // the track's own `mute` event and re-check right before we actually
-    // start recording.
-    let micMutedMidPrompt = false;
-    const onMicMute = () => { micMutedMidPrompt = true; };
-    audioTrack.addEventListener?.('mute', onMicMute);
-
+  /** @returns {Promise<{display: any, videoTrack: any}|null>} null means
+   *  already notified + cleaned up; caller just returns. */
+  async function _acquireDisplay() {
     phase = 'starting-display';
     _emit();
-
     let display;
     try {
       try {
@@ -362,31 +358,78 @@ export function createPageRecorder({
         }
       }
     } catch (e) {
-      audioTrack.removeEventListener?.('mute', onMicMute);
-      // Never leave a dangling mic stream granted-but-unused.
-      _stopStream(mic);
       notify.error?.(_displayErrorMessage(e));
       phase = 'idle'; _emit();
-      return;
+      return null;
     }
-    audioTrack.removeEventListener?.('mute', onMicMute);
-
-    if (micMutedMidPrompt || audioTrack.muted
-        || (audioTrack.readyState && audioTrack.readyState !== 'live')) {
-      _stopStream(mic);
-      _stopStream(display);
-      notify.error?.('Mic muted — recording cancelled.');
-      phase = 'idle'; _emit();
-      return;
-    }
-
     const videoTrack = display.getVideoTracks?.()[0];
     if (!videoTrack) {
-      _stopStream(mic); _stopStream(display);
+      _stopStream(display);
       notify.error?.('No screen video captured.');
       phase = 'idle'; _emit();
+      return null;
+    }
+    return { display, videoTrack };
+  }
+
+  async function start(/** @type {string} */ pagePath) {
+    if (phase !== 'idle') return;
+    if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function'
+        || typeof mediaDevices.getDisplayMedia !== 'function') {
+      notify.error?.('Recording not supported here.');
       return;
     }
+    const mime = pickRecorderMime(isTypeSupported);
+    if (!mime) {
+      notify.error?.('No recordable format found.');
+      return;
+    }
+
+    /** @type {any} */ let mic, audioTrack, display, videoTrack;
+
+    if (isSafari) {
+      // Safari path — getDisplayMedia() FIRST (the very first async call
+      // off the click), mic second. No mid-prompt mute-tracking here (no
+      // analogous risk window — the screen-share picker's own "ended"
+      // event is the Stop path's concern, not Start's); the mic's own
+      // muted/no-track checks below still apply identically.
+      const d = await _acquireDisplay();
+      if (!d) return;
+      ({ display, videoTrack } = d);
+      const m = await _acquireMic();
+      if (!m) { _stopStream(display); return; }
+      ({ mic, audioTrack } = m);
+    } else {
+      // Default path (every other browser) — mic FIRST, so a muted/
+      // missing mic is caught before the user ever sees the disruptive
+      // screen-share picker.
+      const m = await _acquireMic();
+      if (!m) return;
+      ({ mic, audioTrack } = m);
+
+      // The display-share picker can sit open for seconds; the mic can
+      // be muted (hardware switch, OS toggle) WHILE it's open. Track
+      // that via the track's own `mute` event and re-check right before
+      // we actually start recording.
+      let micMutedMidPrompt = false;
+      const onMicMute = () => { micMutedMidPrompt = true; };
+      audioTrack.addEventListener?.('mute', onMicMute);
+
+      const d = await _acquireDisplay();
+      audioTrack.removeEventListener?.('mute', onMicMute);
+      if (!d) { _stopStream(mic); return; }
+      ({ display, videoTrack } = d);
+
+      if (micMutedMidPrompt || audioTrack.muted
+          || (audioTrack.readyState && audioTrack.readyState !== 'live')) {
+        _stopStream(mic);
+        _stopStream(display);
+        notify.error?.('Mic muted — recording cancelled.');
+        phase = 'idle'; _emit();
+        return;
+      }
+    }
+
     videoTrack.addEventListener?.('ended', _onDisplayEnded);
 
     let combined;

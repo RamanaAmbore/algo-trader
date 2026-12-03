@@ -371,6 +371,69 @@ describe('createPageRecorder — mic-muted-blocks-start rule', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────
+// Safari-only reorder (2026-12-04, operator-reported) — getDisplayMedia()
+// must be the first async call off the click in Safari specifically;
+// every other browser keeps the default mic-first order untouched (see
+// the "happy path" describe block above, unaffected by isSafari: false).
+// ─────────────────────────────────────────────────────────────────────────
+describe('createPageRecorder — isSafari: true reorders to display-first', () => {
+  it('requests display BEFORE mic, phase goes starting-display -> starting-mic -> recording', async () => {
+    const { controller, updates, getUserMedia, getDisplayMedia } =
+      makeController({ isSafari: true });
+    const p = controller.start('/pulse');
+    expect(controller.phase).toBe('starting-display');
+    await p;
+    expect(controller.phase).toBe('recording');
+    const micCallOrder = getUserMedia.mock.invocationCallOrder[0];
+    const displayCallOrder = getDisplayMedia.mock.invocationCallOrder[0];
+    expect(displayCallOrder).toBeLessThan(micCallOrder);
+    expect(updates.map((u) => u.phase)).toEqual([
+      'starting-display', 'starting-mic', 'recording',
+    ]);
+  });
+
+  it('mic muted (granted AFTER display) -> refused, display stream is stopped too, never left dangling', async () => {
+    const micTrack = new FakeTrack('audio', { muted: true });
+    const videoTrack = new FakeTrack('video');
+    const { controller, notify } = makeController({
+      isSafari: true,
+      mediaDevices: {
+        getUserMedia: vi.fn().mockResolvedValue(new FakeStream([micTrack])),
+        getDisplayMedia: vi.fn().mockResolvedValue(new FakeStream([videoTrack])),
+      },
+    });
+    await controller.start('/pulse');
+    expect(controller.phase).toBe('idle');
+    expect(videoTrack.stopped).toBe(true);
+    expect(micTrack.stopped).toBe(true);
+    expect(notify.error).toHaveBeenCalledWith('Mic muted — unmute first.');
+  });
+
+  it('display-share cancelled -> refused before mic is ever requested (no dangling mic prompt)', async () => {
+    const err = Object.assign(new Error('cancelled'), { name: 'NotAllowedError' });
+    const getUserMedia = vi.fn();
+    const getDisplayMedia = vi.fn().mockRejectedValue(err);
+    const { controller, notify } = makeController({
+      isSafari: true,
+      mediaDevices: { getUserMedia, getDisplayMedia },
+    });
+    await controller.start('/pulse');
+    expect(controller.phase).toBe('idle');
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(notify.error).toHaveBeenCalledWith('Screen share cancelled.');
+  });
+
+  it('full flow still produces a working recording -> stop -> download, identical to the default path', async () => {
+    const { controller, download } = makeController({ isSafari: true });
+    await controller.start('/pulse');
+    expect(controller.phase).toBe('recording');
+    controller.stop();
+    await vi.waitFor(() => expect(download).toHaveBeenCalled());
+    expect(controller.phase).toBe('idle');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
 // Cleanup-on-cancel (display denied after mic already granted)
 // ─────────────────────────────────────────────────────────────────────────
 describe('createPageRecorder — cleanup on display-share cancel/deny', () => {

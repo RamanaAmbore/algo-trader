@@ -48,12 +48,25 @@
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   }
 
+  // 2026-12-04 (operator-reported, confirmed macOS Screen Recording
+  // permission was already granted): Safari rejects getDisplayMedia()
+  // even so, because it must be the very first async call off the
+  // user's click — `createPageRecorder`'s default order (mic first,
+  // display second) loses that activation window in Safari
+  // specifically. Standard "real Safari, not Chrome/Edge/Firefox
+  // pretending to be Safari in their UA" detection — none of those
+  // other engines have this same activation-timing requirement, so this
+  // stays scoped to the one browser that actually needs it.
+  const _isSafari = browser
+    && /^((?!chrome|chromium|crios|edg|fxios|opr).)*safari/i.test(navigator.userAgent);
+
   /** @type {ReturnType<typeof createPageRecorder>|null} */
   let _controller = null;
   function _ensureController() {
     if (_controller) return _controller;
     _controller = createPageRecorder({
       mediaDevices: browser ? navigator.mediaDevices : null,
+      isSafari: _isSafari,
       MediaRecorderCtor: browser ? window.MediaRecorder : undefined,
       MediaStreamCtor: browser ? window.MediaStream : undefined,
       isTypeSupported: browser && typeof window.MediaRecorder?.isTypeSupported === 'function'
