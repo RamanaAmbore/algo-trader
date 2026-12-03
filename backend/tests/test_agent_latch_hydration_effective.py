@@ -169,12 +169,31 @@ class TestHydrationUsesEffectiveNotRawMatches:
             key_x = _latch_key(agent.slug, _m(account="ZD1111"))
             key_y = _latch_key(agent.slug, _m(account="ZD2222"))
 
-            # Timestamps anchored to "now" (not a fixed historical date) so
-            # the IST-date hydration bound in `_v2_hydrate_latch` always
+            # Timestamps anchored to TODAY's calendar date (not a fixed
+            # historical date, and not `datetime.now()` directly) so the
+            # IST-date hydration bound in `_v2_hydrate_latch` always
             # treats both rows as "today", matching the existing pattern in
-            # test_agent_latch.py's test_hydrate_sets_reset_date_so_same_day...
-            ts1 = datetime.now(timezone.utc) - timedelta(minutes=20)
-            ts2 = datetime.now(timezone.utc)
+            # test_agent_latch.py's test_hydrate_sets_reset_date_so_same_day.
+            #
+            # 2026-12-04 fix: `datetime.now(timezone.utc) - timedelta(...)`
+            # is a genuine midnight-IST race, not just a cosmetic comment
+            # mismatch. If the test happens to run within 20 minutes after
+            # midnight IST, `ts1` (20 min earlier) lands on the PRIOR
+            # calendar date while `ts2` ("now") lands on the new one — two
+            # real different IST dates, not a race in when the code reads
+            # the clock. The bound-to-today hydration guard then correctly
+            # (by design) rejects ts1's row as stale, exactly as it's
+            # supposed to for a genuinely prior-day row. Pinning both
+            # timestamps to a safe time of day (noon IST on today's real
+            # calendar date) removes this proximity-to-midnight risk
+            # entirely, regardless of what time the test actually runs.
+            from zoneinfo import ZoneInfo as _ZoneInfo
+            _ist_zone = _ZoneInfo("Asia/Kolkata")
+            _today_ist_noon = datetime.now(_ist_zone).replace(
+                hour=12, minute=0, second=0, microsecond=0,
+            )
+            ts1 = (_today_ist_noon - timedelta(minutes=20)).astimezone(timezone.utc)
+            ts2 = _today_ist_noon.astimezone(timezone.utc)
 
             x_t1 = _m(account="ZD1111", threshold=-30000, value=-30000)
             effective1 = _v2_apply_escalation_gate(
@@ -213,7 +232,18 @@ class TestHydrationUsesEffectiveNotRawMatches:
             ctx.__aenter__ = AsyncMock(return_value=fake_session)
             ctx.__aexit__ = AsyncMock(return_value=False)
 
-            with patch.object(agent_engine, "async_session", side_effect=lambda: ctx):
+            # Belt-and-suspenders: also pin `_v2_hydrate_latch()`'s own
+            # internal "today" resolution (`timestamp_indian()`, called
+            # fresh inside that function) to the same noon-IST moment
+            # `ts2` uses, rather than letting it independently sample real
+            # wall-clock time a moment later. Combined with the noon-IST
+            # anchor above, this makes the test fully deterministic
+            # regardless of what real time it executes at.
+            with patch.object(agent_engine, "async_session", side_effect=lambda: ctx), \
+                 patch(
+                     "backend.shared.helpers.date_time_utils.timestamp_indian",
+                     return_value=ts2.astimezone(_ist_zone),
+                 ):
                 await agent_engine._v2_hydrate_latch()
 
             assert agent_engine._V2_LATCH[key_x] == live_x, (
