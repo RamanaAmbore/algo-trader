@@ -238,6 +238,26 @@ _MSG_TYPES = {
 }
 
 
+def _redact_secret(text: str, secret: "str | None") -> str:
+    """Return `text` with every occurrence of `secret` replaced by a fixed
+    redaction marker (2026-12 security audit fix).
+
+    `requests`' own exception string representations (e.g. a
+    `ConnectionError`) embed the full request URL they were trying to
+    reach — and the Telegram Bot API URL this module builds
+    (`f"https://api.telegram.org/bot{token}/sendMessage"`) carries the
+    bot token directly in the path. Logging `str(exc)` unredacted would
+    leak the live token into file logs AND `log_events` (visible in the
+    operator's LogPanel) AND any downstream agent (e.g. ERROR_AGENT)
+    that re-renders the message into an alert.
+
+    No-op when `secret` is falsy, so it is safe to call unconditionally
+    even from a branch where the token was never resolved."""
+    if not secret:
+        return text
+    return text.replace(secret, "***REDACTED***")
+
+
 def _send_telegram(
     message: str, parse_mode: "str | None" = None, *,
     token: "str | None" = None, chat_id: "str | None" = None,
@@ -293,7 +313,7 @@ def _send_telegram(
         else:
             _log.error(f"Telegram send failed: {resp.status_code} {resp.text}")
     except Exception as e:
-        _log.error(f"Telegram error: {e}")
+        _log.error(f"Telegram error: {_redact_secret(str(e), token)}")
 
 
 def _send_telegram_info(message: str):
@@ -333,7 +353,7 @@ def _send_telegram_info(message: str):
         else:
             _log.error(f"Telegram info send failed: {resp.status_code} {resp.text}")
     except Exception as e:
-        _log.error(f"Telegram info error: {e}")
+        _log.error(f"Telegram info error: {_redact_secret(str(e), token)}")
 
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")

@@ -126,6 +126,124 @@ async def test_dispatch_rows_swallows_load_errors(monkeypatch, capsys):
     assert "dispatch failed" in capsys.readouterr().err
 
 
+# ---------------------------------------------------------------------------
+# 2026-12 robustness fix (P1) — per-record / per-agent fault isolation.
+#
+# Before this fix, a RuntimeError raised while evaluating/rendering ONE
+# agent against ONE record propagated out of `_dispatch_agent`'s loop
+# with no try/except anywhere in the chain, which in turn aborted
+# `dispatch()`'s own loop over every OTHER agent in the batch (up to
+# 500 rows per flush) — including unrelated, potentially
+# action-required alerts — and skipped the unrouted-alert catch-all
+# entirely for that flush.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_one_failing_agent_does_not_block_other_agents_in_the_same_batch(monkeypatch, senders):
+    """A middle agent's render blowing up must not stop the agent before
+    it or the agent after it from still dispatching in the same batch —
+    and the failure must be logged, not silently swallowed."""
+    def boom(_rec):
+        raise RuntimeError("render exploded")
+
+    monkeypatch.setitem(event_agents.RENDERS, "boom_renderer", boom)
+
+    agent1 = _agent(events=_TG_NTFY_EVENTS)
+    agent1.slug = "agent-1-ok"
+    agent2 = _agent(events=_TG_NTFY_EVENTS, actions=[{"type": "render", "render": "boom_renderer"}])
+    agent2.slug = "agent-2-boom"
+    agent3 = _agent(events=_TG_NTFY_EVENTS)
+    agent3.slug = "agent-3-ok"
+
+    logged = []
+    monkeypatch.setattr(
+        event_agents, "_EVENTS_LOGGER",
+        SimpleNamespace(error=lambda msg, **k: logged.append(msg), warning=lambda msg, **k: None),
+    )
+
+    sent = await event_agents.dispatch([_rec()], [agent1, agent2, agent3])
+
+    # agent1 and agent3 each send telegram+ntfy (2 each); agent2 sends 0.
+    assert sent == 4
+    assert len(senders["tg"]) == 2
+    assert len(senders["ntfy"]) == 2
+    assert any("agent-2-boom" in m for m in logged)
+
+
+@pytest.mark.asyncio
+async def test_unrouted_catch_all_still_fires_after_an_earlier_agent_raises(monkeypatch):
+    """The unrouted-alert catch-all must still run for a record matching
+    zero agents, even when a DIFFERENT agent's render blew up on an
+    earlier record in the same batch."""
+    from backend.shared.helpers import utils as u
+    monkeypatch.setattr(u, "config", {"deploy_branch": "main"})
+
+    def boom(_rec):
+        raise RuntimeError("render exploded")
+
+    monkeypatch.setitem(event_agents.RENDERS, "boom_renderer", boom)
+    boom_agent = _agent(events=_TG_NTFY_EVENTS, actions=[{"type": "render", "render": "boom_renderer"}])
+    boom_agent.slug = "agent-boom"
+
+    async def load():
+        return [boom_agent]
+
+    monkeypatch.setattr(event_agents, "load_agents", load)
+
+    captured = []
+    monkeypatch.setattr(event_agents, "_emit_unrouted_self_alert", lambda rec: captured.append(rec))
+
+    boom_rec = _rec()  # matches boom_agent's conditions -> raises on render
+    # Alert-shaped (ERROR + a known alert tag) but does NOT match
+    # boom_agent's `where: {alert_event: "filled", mode: "live"}` leaf.
+    unrouted_rec = _rec(level="ERROR", alert_event="not_filled")
+
+    await event_agents.dispatch_rows([boom_rec, unrouted_rec])
+
+    # `dispatch_rows` rebuilds each row dict (merging in `_bulk`), so the
+    # captured record is a copy, not the same object — compare by content.
+    assert len(captured) == 1
+    assert captured[0]["extra"]["alert_event"] == "not_filled"
+
+
+@pytest.mark.asyncio
+async def test_load_agents_serves_stale_cache_on_db_error(monkeypatch):
+    """A transient DB error past the cache's TTL must not propagate out
+    of `load_agents()` — it falls back to the last-known-good cached
+    agent list (same LKG convention this codebase already uses for
+    per-account broker data) rather than raising, which would otherwise
+    make `dispatch_rows()`'s own top-level try/except drop the entire
+    row batch."""
+    import backend.api.database as db
+
+    stale_agents = [SimpleNamespace(slug="stale-agent")]
+    monkeypatch.setattr(event_agents, "_cache", {"at": float("-inf"), "agents": stale_agents})
+
+    class _BrokenSession:
+        async def execute(self, *_a, **_k):
+            raise RuntimeError("db down")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(db, "async_session", lambda: _BrokenSession())
+
+    logged = []
+    monkeypatch.setattr(
+        event_agents, "_EVENTS_LOGGER",
+        SimpleNamespace(error=lambda msg, **k: logged.append(msg), warning=lambda msg, **k: None),
+    )
+
+    result = await event_agents.load_agents()
+
+    assert result is stale_agents
+    assert event_agents._cache["at"] == float("-inf")  # left untouched -> retries immediately next call
+    assert any("load_agents" in m for m in logged)
+
+
 def test_render_key_reads_the_render_action():
     assert event_agents._render_key(_agent()) == "fill"
     assert event_agents._render_key(_agent(actions=[{"type": "place_order"}])) is None

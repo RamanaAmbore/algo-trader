@@ -1677,19 +1677,38 @@ async def _dispatch_agent(agent, records: list[dict], all_agents: "list | None" 
         # not the sole protection.
         if rec.get("level") == "DEBUG":
             continue
-        if not evaluate(agent.conditions, Context(log_records=[rec])):
+        # 2026-12 robustness fix (P1) — per-record fault isolation. Before
+        # this, an exception anywhere in this block (a bad `conditions`
+        # tree, a renderer bug, a channel-send crash) propagated straight
+        # out of this loop, aborting not only the REST of this agent's
+        # records but — since `dispatch()` has no try/except of its own
+        # around this call — every LATER agent's dispatch for the whole
+        # batch too, including unrelated action-required alerts. Caught
+        # here, logged via `_EVENTS_LOGGER` (NOT this module's own
+        # skip-listed `_logger` — see that logger's module-level comment —
+        # so the failure is itself visible through the normal log/alert
+        # pipeline), and the loop simply continues to the next record.
+        try:
+            if not evaluate(agent.conditions, Context(log_records=[rec])):
+                continue
+            if _error_agent_self_alerted(agent, rec, all_agents):
+                continue
+            log_only = bool(rec.get("_log_only"))
+            if log_only and gated and not static_has_log:
+                continue
+            to_render = _gate_passes(agent, rec, gated)
+            if to_render is None:
+                continue
+            out = render(to_render)
+            channels = out[4] if len(out) > 4 else agent_channels
+            sent += await _dispatch_record_channels(agent, rec, out, channels, log_only)
+        except Exception as e:
+            _EVENTS_LOGGER.error(
+                f"event_agents: agent {getattr(agent, 'slug', None)!r} failed evaluating/"
+                f"rendering a record (alert_event="
+                f"{(rec.get('extra') or {}).get('alert_event')!r}): {e}"
+            )
             continue
-        if _error_agent_self_alerted(agent, rec, all_agents):
-            continue
-        log_only = bool(rec.get("_log_only"))
-        if log_only and gated and not static_has_log:
-            continue
-        to_render = _gate_passes(agent, rec, gated)
-        if to_render is None:
-            continue
-        out = render(to_render)
-        channels = out[4] if len(out) > 4 else agent_channels
-        sent += await _dispatch_record_channels(agent, rec, out, channels, log_only)
     return sent
 
 
@@ -1753,21 +1772,37 @@ async def _dispatch_channel_agent(agent, records: list[dict], channel_key: str) 
     for rec in records:
         if rec.get("level") == "DEBUG":
             continue
-        if not evaluate(agent.conditions, Context(log_records=[rec])):
+        # 2026-12 robustness fix (P1) — same per-record fault isolation
+        # as `_dispatch_agent`'s own loop (see that loop's comment for
+        # the full rationale). Without this, one bad record/renderer here
+        # would abort dispatch for the REST of this channel agent's
+        # records, and — since `dispatch()` has no per-agent guard either
+        # — every other agent in the batch, including the other two
+        # channel agents.
+        try:
+            if not evaluate(agent.conditions, Context(log_records=[rec])):
+                continue
+            log_only = bool(rec.get("_log_only"))
+            if log_only:
+                continue
+            extra = rec.get("extra") or {}
+            entry = ALERT_EVENT_DISPATCH.get(extra.get("alert_event"))
+            if entry is None:
+                continue
+            render = RENDERS.get(entry["render"])
+            if render is None:
+                continue
+            out = render(rec)
+            channels = [dict(c) for c in entry["channels"]]
+            sent += await _dispatch_record_channels(
+                agent, rec, out, channels, log_only, only_channel=channel_key)
+        except Exception as e:
+            _EVENTS_LOGGER.error(
+                f"event_agents: channel agent {getattr(agent, 'slug', None)!r} failed "
+                f"evaluating/rendering a record (alert_event="
+                f"{(rec.get('extra') or {}).get('alert_event')!r}): {e}"
+            )
             continue
-        log_only = bool(rec.get("_log_only"))
-        if log_only:
-            continue
-        extra = rec.get("extra") or {}
-        entry = ALERT_EVENT_DISPATCH.get(extra.get("alert_event"))
-        if entry is None:
-            continue
-        render = RENDERS.get(entry["render"])
-        if render is None:
-            continue
-        out = render(rec)
-        channels = [dict(c) for c in entry["channels"]]
-        sent += await _dispatch_record_channels(agent, rec, out, channels, log_only, only_channel=channel_key)
     return sent
 
 
@@ -1880,7 +1915,20 @@ def _apply_action_required_email_gate(channels: list, action_required: "bool | N
 async def dispatch(records: list[dict], agents: list) -> int:
     sent = 0
     for agent in agents:
-        sent += await _dispatch_agent(agent, records, agents)
+        # 2026-12 robustness fix (P1) — defence in depth alongside the
+        # per-record try/except inside `_dispatch_agent`/
+        # `_dispatch_channel_agent`: this backstop catches anything that
+        # could still raise OUTSIDE that per-record loop for a given
+        # agent (e.g. `alert_routing.resolve_channels()`, `_gate_spec()`,
+        # `_channel_key_for_agent()`), so one bad agent can never abort
+        # dispatch for every LATER agent in the same batch.
+        try:
+            sent += await _dispatch_agent(agent, records, agents)
+        except Exception as e:
+            _EVENTS_LOGGER.error(
+                f"event_agents: agent {getattr(agent, 'slug', None)!r} dispatch failed: {e}"
+            )
+            continue
     return sent
 
 
@@ -2092,10 +2140,25 @@ async def load_agents() -> list:
         return _cache["agents"]
     from backend.api.database import async_session
     from backend.api.models import Agent
-    async with async_session() as s:
-        rows = (await s.execute(
-            select(Agent).where(Agent.kind == "event", Agent.status == "active")
-        )).scalars().all()
+    try:
+        async with async_session() as s:
+            rows = (await s.execute(
+                select(Agent).where(Agent.kind == "event", Agent.status == "active")
+            )).scalars().all()
+    except Exception as e:
+        # 2026-12 robustness fix (P1) — a transient DB error past the
+        # cache's TTL used to propagate straight out of this function,
+        # which `dispatch_rows()`'s own top-level try/except turned into
+        # dropping the ENTIRE row batch (no dispatch, no unrouted
+        # catch-all). Same last-known-good convention already used
+        # elsewhere in this codebase for per-account broker data (see
+        # CLAUDE.md "Per-account failures degrade one account, never the
+        # batch") — serve the stale cached agent list instead.
+        # `_cache["at"]` is deliberately left untouched so the NEXT call
+        # retries the DB immediately rather than waiting out a fresh
+        # `_CACHE_S` window on a list that may now be minutes stale.
+        _EVENTS_LOGGER.error(f"event_agents: load_agents DB query failed, serving stale cache: {e}")
+        return _cache["agents"]
     _cache.update(at=now, agents=list(rows))
     return _cache["agents"]
 
