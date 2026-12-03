@@ -224,6 +224,28 @@ test.describe('NavBreakdown P-slot — Theoretical Day P&L grid column (2026-12-
     expect(pColsBlock).toMatch(/type:\s*'numericColumn'/);
   });
 
+  // 2026-12-04 (operator): "that columns should appear in position slot
+  // order in navstrip" — the popup grid's column order (and the CSV
+  // export's) must match PositionStrip's own P pill left-to-right order:
+  // Day P&L -> Theoretical -> P&L (lifetime) -> Expiry P&L.
+  test('_pCols column order matches the PositionStrip P pill order exactly', () => {
+    const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
+    const pColsStart = source.indexOf('const _pCols');
+    const pColsEnd = source.indexOf('];', pColsStart);
+    const pColsBlock = source.slice(pColsStart, pColsEnd);
+    const fieldOrder = [...pColsBlock.matchAll(/field:\s*'([a-z_]+)'/g)].map((m) => m[1]);
+    expect(fieldOrder).toEqual(['account', 'day_pnl', 'theoretical', 'lifetime', 'expiry']);
+  });
+
+  test('CSV export column order matches the PositionStrip P pill order exactly', () => {
+    const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
+    const csvStart = source.indexOf("if (activeSlot === 'P') {", source.indexOf('_downloadCsv'));
+    const csvEnd = source.indexOf("} else if (activeSlot === 'M')", csvStart);
+    const csvBlock = source.slice(csvStart, csvEnd);
+    const headerOrder = [...csvBlock.matchAll(/header:\s*'([^']+)'/g)].map((m) => m[1]);
+    expect(headerOrder).toEqual(['Account', 'Day P&L', 'Theoretical Day P&L', 'P&L', 'Expiry P&L']);
+  });
+
   test('_pByAcct computes theoreticalDayPnl per account via the shared _sumResolved helper', () => {
     const source = readFileSync(NAV_BREAKDOWN_PATH, 'utf-8');
     expect(source).toMatch(/function _sumResolved\(values\)/);

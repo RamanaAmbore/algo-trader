@@ -428,10 +428,17 @@
   // pulseColumns.js's mkAcctColTrailing/mkPosSummaryCols/mkHoldSummaryCols/
   // mkFundsCols, and admin/history's Tradebook/Ledger Account columns.
   // Width-only — decoration (ag-col-acct stripe/tint) is unchanged.
+  // Column order (2026-12-04, operator): "that columns should appear in
+  // position slot order in navstrip" — matches PositionStrip's own P
+  // pill left-to-right order exactly: Day P&L -> Theoretical -> P&L
+  // (lifetime) -> Expiry P&L.
   const _pCols = [
     { field: 'account',  headerName: 'Account',   width: 90, minWidth: 70, maxWidth: 110,
       cellClass: 'ag-col-fill ag-col-acct', cellStyle: _acctCellStyle },
     { field: 'day_pnl',  headerName: 'Day P&L',   minWidth: 64, flex: 1,
+      type: 'numericColumn', headerClass: NUMERIC_HDR,
+      cellClass: _pnlLossRed, valueFormatter: agAggFmt },
+    { field: 'theoretical', headerName: 'Theoretical', minWidth: 72, flex: 1,
       type: 'numericColumn', headerClass: NUMERIC_HDR,
       cellClass: _pnlLossRed, valueFormatter: agAggFmt },
     { field: 'lifetime', headerName: 'P&L',         minWidth: 64, flex: 1,
@@ -440,9 +447,6 @@
     { field: 'expiry',   headerName: 'Expiry P&L', minWidth: 64, flex: 1,
       type: 'numericColumn', headerClass: NUMERIC_HDR,
       cellClass: agDirCellText, valueFormatter: agAggFmt },
-    { field: 'theoretical', headerName: 'Theoretical', minWidth: 72, flex: 1,
-      type: 'numericColumn', headerClass: NUMERIC_HDR,
-      cellClass: _pnlLossRed, valueFormatter: agAggFmt },
   ];
 
   const _mCols = [
@@ -601,12 +605,14 @@
         { account: 'TOTAL', dayPnl: _pTotal.dayPnl, lifetimePnl: _pTotal.lifetimePnl,
           expiryPnl: _pTotal.expiryPnl, theoreticalDayPnl: _pTotal.theoreticalDayPnl },
       ];
+      // Column order matches PositionStrip's own P pill order (see the
+      // _pCols comment above): Day P&L -> Theoretical -> P&L -> Expiry P&L.
       exportRowsToCsv(rows, [
         { header: 'Account',      key: 'account' },
         { header: 'Day P&L',      key: 'dayPnl',      format: (v) => v == null ? '' : String(v) },
+        { header: 'Theoretical Day P&L', key: 'theoreticalDayPnl', format: (v) => v == null ? '' : String(v) },
         { header: 'P&L',          key: 'lifetimePnl', format: (v) => v == null ? '' : String(v) },
         { header: 'Expiry P&L',   key: 'expiryPnl',   format: (v) => v == null ? '' : String(v) },
-        { header: 'Theoretical Day P&L', key: 'theoreticalDayPnl', format: (v) => v == null ? '' : String(v) },
       ], 'nav-p-breakdown.csv');
     } else if (activeSlot === 'M') {
       const rows = [
