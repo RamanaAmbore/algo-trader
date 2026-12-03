@@ -26,6 +26,7 @@ from litestar.exceptions import HTTPException
 
 from backend.api.auth_guard import jwt_guard
 from backend.api.rbac import CAPS, resolve_role_from_connection, user_scope_for_connection
+from backend.shared.helpers.date_time_utils import timestamp_indian
 from backend.shared.helpers.ramboq_logger import get_logger
 from backend.shared.helpers.utils import mask_account
 
@@ -227,7 +228,13 @@ class DerivativesController(Controller):
                 logger.error(f"[PAYOFF-CLIP] render failed for {masked_account}/{underlying}: {e}")
                 raise HTTPException(status_code=500, detail="Clip rendering failed")
 
-        filename = f"payoff-clip-{underlying.lower()}.mp4"
+        # 2026-12-04 (operator): "ramboq_" + underlying + "_clip_" + timestamp
+        # — mirrors the screen-recording clip's own stamp format
+        # (YYYY-MM-DD-HHMMSS, IST) so both downloads share one naming
+        # convention, distinguished by their own prefixes
+        # (ramboq_vid_clip_ vs ramboq_<underlying>_clip_).
+        _stamp = timestamp_indian().strftime("%Y-%m-%d-%H%M%S")
+        filename = f"ramboq_{underlying.lower()}_clip_{_stamp}.mp4"
         return Response(
             content=video_bytes,
             media_type="video/mp4",

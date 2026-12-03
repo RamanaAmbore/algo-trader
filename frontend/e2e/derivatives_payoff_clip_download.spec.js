@@ -244,7 +244,7 @@ test.describe('Derivatives — Payoff clip download', () => {
       capturedBody = route.request().postDataJSON();
       await route.fulfill({
         status: 200, contentType: 'video/mp4',
-        headers: { 'Content-Disposition': 'attachment; filename="payoff-clip-nifty.mp4"' },
+        headers: { 'Content-Disposition': 'attachment; filename="ramboq_nifty_clip_2026-12-04-120000.mp4"' },
         body: Buffer.from('fake-mp4-bytes'),
       });
     });
@@ -279,7 +279,7 @@ test.describe('Derivatives — Payoff clip download', () => {
       capturedBody = route.request().postDataJSON();
       await route.fulfill({
         status: 200, contentType: 'video/mp4',
-        headers: { 'Content-Disposition': 'attachment; filename="payoff-clip-nifty.mp4"' },
+        headers: { 'Content-Disposition': 'attachment; filename="ramboq_nifty_clip_2026-12-04-120000.mp4"' },
         body: Buffer.from('fake-mp4-bytes'),
       });
     });
@@ -306,7 +306,7 @@ test.describe('Derivatives — Payoff clip download', () => {
       await new Promise((resolve) => { _resolveRoute = resolve; });
       await route.fulfill({
         status: 200, contentType: 'video/mp4',
-        headers: { 'Content-Disposition': 'attachment; filename="payoff-clip-nifty.mp4"' },
+        headers: { 'Content-Disposition': 'attachment; filename="ramboq_nifty_clip_2026-12-04-120000.mp4"' },
         body: Buffer.from('fake-mp4-bytes'),
       });
     });

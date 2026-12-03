@@ -314,8 +314,8 @@ test.describe('PageRecorder — Record -> Pause/Stop -> Resume -> Stop flow', ()
       page.locator('[data-testid="algo-ts-record-stop"]').first().click(),
     ]);
 
-    // 2026-12-04 (operator): fixed "ramboq_clip_" prefix, no page-slug.
-    expect(download.suggestedFilename()).toMatch(/^ramboq_clip_\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
+    // 2026-12-04 (operator): fixed "ramboq_vid_clip_" prefix, no page-slug.
+    expect(download.suggestedFilename()).toMatch(/^ramboq_vid_clip_\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
 
     await expect(page.locator('[data-testid="algo-ts-record-start"]').first()).toBeVisible({ timeout: 10_000 });
     await expect(page.locator('[data-testid="algo-ts-record-elapsed"]')).toHaveCount(0);
@@ -367,13 +367,13 @@ test.describe('PageRecorder — module-level singleton survives a client-side ro
     await expect(page.locator('[data-testid="algo-ts-record-elapsed"]').first()).toContainText(/\d:\d{2}/);
 
     // 2026-12-04 (operator): the filename has no page-slug component at
-    // all anymore (fixed "ramboq_clip_" prefix) — this just confirms
+    // all anymore (fixed "ramboq_vid_clip_" prefix) — this just confirms
     // Stop pressed from /dashboard still finalizes correctly.
     const [download] = await Promise.all([
       page.waitForEvent('download', { timeout: 10_000 }),
       page.locator('[data-testid="algo-ts-record-stop"]').first().click(),
     ]);
-    expect(download.suggestedFilename()).toMatch(/^ramboq_clip_\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
+    expect(download.suggestedFilename()).toMatch(/^ramboq_vid_clip_\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
   });
 });
 

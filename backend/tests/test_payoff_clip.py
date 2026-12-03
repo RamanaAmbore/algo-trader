@@ -22,6 +22,7 @@ as a dict with no special-casing needed).
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1576,14 +1577,18 @@ class TestPayoffClipHandlerEndToEnd:
         assert response.media_type == "video/mp4"
         assert b"ZG0790" not in response.content
         assert "ZG0790" not in response.headers["Content-Disposition"]
-        assert response.headers["Content-Disposition"] == 'attachment; filename="payoff-clip-gold.mp4"'
+        # 2026-12-04 (operator): ramboq_<underlying>_clip_<timestamp>.mp4
+        assert re.match(
+            r'attachment; filename="ramboq_gold_clip_\d{4}-\d{2}-\d{2}-\d{6}\.mp4"',
+            response.headers["Content-Disposition"],
+        )
 
     @pytest.mark.asyncio
     async def test_multi_account_success_passes_a_joined_masked_label_and_account_agnostic_filename(self):
         """Two accounts resolved -- `generate_clip_video()` must receive
         ONE joined masked label (never a raw account anywhere), and the
-        filename stays `payoff-clip-{underlying}.mp4` -- unchanged,
-        already account-agnostic."""
+        filename stays `ramboq_{underlying}_clip_{timestamp}.mp4` --
+        account-agnostic regardless of how many accounts resolved."""
         from backend.api.routes.derivatives import DerivativesController, PayoffClipRequest
         from backend.api.algo.payoff_clip import TimelineFrame
 
@@ -1607,7 +1612,10 @@ class TestPayoffClipHandlerEndToEnd:
                 self=None, request=self._request(), data=data,
             )
         assert response.media_type == "video/mp4"
-        assert response.headers["Content-Disposition"] == 'attachment; filename="payoff-clip-gold.mp4"'
+        assert re.match(
+            r'attachment; filename="ramboq_gold_clip_\d{4}-\d{2}-\d{2}-\d{6}\.mp4"',
+            response.headers["Content-Disposition"],
+        )
         _, call_kwargs = generate_mock.call_args
         assert call_kwargs["masked_account"] == "ZG####, ZJ####"
         assert "ZG0790" not in call_kwargs["masked_account"]
