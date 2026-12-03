@@ -1098,7 +1098,7 @@
   }
   .ps-agg-k {
     font-size: var(--fs-md);
-    font-weight: 700;
+    font-weight: 800;
     text-transform: uppercase;
     letter-spacing: 0.02em;
     margin-right: 0.25rem;
