@@ -1,5 +1,5 @@
-"""Per-row `theoretical_day_pnl` field (2026-12-01 redesign of the HTTP
-display path) — `backend/api/routes/positions.py:_enrich_theoretical_
+"""Per-row `model_day_pnl` field (2026-12-01 redesign of the HTTP
+display path) — `backend/api/routes/positions.py:_enrich_model_
 day_pnl()` and its pure helpers.
 
 Problem this replaces: the old `PositionsResponse.theoretical_daily_loss`
@@ -79,7 +79,7 @@ def _mock_session(rows):
     # patched `async_session()` and calls a plain sync `expunge_all()` on
     # it — give it a non-async no-op so that incidental call doesn't
     # produce an "unawaited coroutine" warning in tests that go through
-    # the full `_enrich_theoretical_day_pnl()` orchestrator.
+    # the full `_enrich_model_day_pnl()` orchestrator.
     mock_session.expunge_all = MagicMock()
     return mock_session
 
@@ -89,7 +89,7 @@ def _row(**kw) -> PositionRow:
         account="TEST001", tradingsymbol="X", exchange="NFO", product="NRML",
         quantity=0, average_price=0.0, pnl=0.0, last_price=0.0, prev_close=0.0,
         # A non-None placeholder — "this leg HAS a genuine prior-session
-        # daily_book baseline" (`_theo_leg_has_resolved_baseline`'s own
+        # daily_book baseline" (`_model_leg_has_resolved_baseline`'s own
         # gate). Tests exercising the "no baseline — position opened
         # today" skip path override this explicitly to `None`.
         prev_settlement_pnl=-50.0,
@@ -99,32 +99,32 @@ def _row(**kw) -> PositionRow:
 
 
 # ---------------------------------------------------------------------------
-# _theo_classify_rows — pure Pass-1 classification
+# _model_classify_rows — pure Pass-1 classification
 # ---------------------------------------------------------------------------
 
 class TestClassifyRows:
     def test_flat_row_excluded(self):
         rows = [_row(tradingsymbol="RELIANCE26DEC2500CE", quantity=0)]
-        fut_idx, opt_candidates, anchors = pos._theo_classify_rows(rows)
+        fut_idx, opt_candidates, anchors = pos._model_classify_rows(rows)
         assert fut_idx == []
         assert opt_candidates == {}
         assert anchors == set()
 
     def test_non_fo_row_excluded(self):
         rows = [_row(tradingsymbol="RELIANCE", exchange="NSE", quantity=10)]
-        fut_idx, opt_candidates, anchors = pos._theo_classify_rows(rows)
+        fut_idx, opt_candidates, anchors = pos._model_classify_rows(rows)
         assert fut_idx == []
         assert opt_candidates == {}
 
     def test_futures_row_classified(self):
         rows = [_row(tradingsymbol="GOLD26DECFUT", exchange="MCX", quantity=5)]
-        fut_idx, opt_candidates, anchors = pos._theo_classify_rows(rows)
+        fut_idx, opt_candidates, anchors = pos._model_classify_rows(rows)
         assert fut_idx == [0]
         assert opt_candidates == {}
 
     def test_nfo_option_resolves_nse_index_anchor(self):
         rows = [_row(tradingsymbol="NIFTY26DEC25000CE", exchange="NFO", quantity=50)]
-        fut_idx, opt_candidates, anchors = pos._theo_classify_rows(rows)
+        fut_idx, opt_candidates, anchors = pos._model_classify_rows(rows)
         assert fut_idx == []
         assert 0 in opt_candidates
         parsed, anchor_exch, anchor_sym = opt_candidates[0]
@@ -134,7 +134,7 @@ class TestClassifyRows:
 
     def test_mcx_option_resolves_mcx_future_anchor(self):
         rows = [_row(tradingsymbol="CRUDEOIL26DEC5500CE", exchange="MCX", quantity=100)]
-        fut_idx, opt_candidates, anchors = pos._theo_classify_rows(rows)
+        fut_idx, opt_candidates, anchors = pos._model_classify_rows(rows)
         assert fut_idx == []
         assert 0 in opt_candidates
         _parsed, anchor_exch, anchor_sym = opt_candidates[0]
@@ -149,26 +149,26 @@ class TestClassifyRows:
             _row(tradingsymbol="RELIANCE", exchange="NSE", quantity=10),
             _row(tradingsymbol="INFY26DEC1800PE", exchange="NFO", quantity=0),
         ]
-        fut_idx, opt_candidates, _anchors = pos._theo_classify_rows(rows)
+        fut_idx, opt_candidates, _anchors = pos._model_classify_rows(rows)
         assert fut_idx == [0]
         assert set(opt_candidates.keys()) == {1}
 
 
 # ---------------------------------------------------------------------------
-# _theo_price_futures_leg — linear basis formula
+# _model_price_futures_leg — linear basis formula
 # ---------------------------------------------------------------------------
 
 class TestFuturesLeg:
     def test_long_future_gain(self):
         r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
                   quantity=10, last_price=65000.0, prev_close=64500.0)
-        delta = pos._theo_price_futures_leg(r)
+        delta = pos._model_price_futures_leg(r)
         assert delta == pytest.approx(10 * (65000.0 - 64500.0))
 
     def test_short_future_loss_on_rally(self):
         r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
                   quantity=-10, last_price=65000.0, prev_close=64500.0)
-        delta = pos._theo_price_futures_leg(r)
+        delta = pos._model_price_futures_leg(r)
         assert delta == pytest.approx(-10 * (65000.0 - 64500.0))
         assert delta < 0
 
@@ -181,19 +181,19 @@ class TestFuturesLeg:
                         quantity=1, last_price=65000.0, prev_close=64500.0)
         r_big = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
                       quantity=300, last_price=65000.0, prev_close=64500.0)
-        d_small = pos._theo_price_futures_leg(r_small)
-        d_big = pos._theo_price_futures_leg(r_big)
+        d_small = pos._model_price_futures_leg(r_small)
+        d_big = pos._model_price_futures_leg(r_big)
         assert d_big == pytest.approx(300 * d_small)
 
     def test_none_when_prev_close_unresolved(self):
         r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
                   quantity=10, last_price=65000.0, prev_close=0.0)
-        assert pos._theo_price_futures_leg(r) is None
+        assert pos._model_price_futures_leg(r) is None
 
     def test_none_when_last_price_zero(self):
         r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
                   quantity=10, last_price=0.0, prev_close=64500.0)
-        assert pos._theo_price_futures_leg(r) is None
+        assert pos._model_price_futures_leg(r) is None
 
     def test_none_when_position_opened_today_no_baseline(self):
         """A position opened THIS session has `prev_settlement_pnl is
@@ -206,7 +206,7 @@ class TestFuturesLeg:
         r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
                   quantity=10, last_price=65000.0, prev_close=64500.0,
                   prev_settlement_pnl=None)
-        assert pos._theo_price_futures_leg(r) is None
+        assert pos._model_price_futures_leg(r) is None
 
     def test_none_when_baseline_stale_flagged(self):
         """A snapshot-writer GAP (`baseline_stale=True`) is NOT a
@@ -216,31 +216,31 @@ class TestFuturesLeg:
         r = _row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
                   quantity=10, last_price=65000.0, prev_close=64500.0,
                   prev_settlement_pnl=-10.0, baseline_stale=True)
-        assert pos._theo_price_futures_leg(r) is None
+        assert pos._model_price_futures_leg(r) is None
 
 
 class TestLegHasResolvedBaseline:
     def test_genuine_baseline_present(self):
         r = _row(prev_settlement_pnl=-50.0, baseline_stale=False)
-        assert pos._theo_leg_has_resolved_baseline(r) is True
+        assert pos._model_leg_has_resolved_baseline(r) is True
 
     def test_no_baseline_at_all(self):
         r = _row(prev_settlement_pnl=None, baseline_stale=False)
-        assert pos._theo_leg_has_resolved_baseline(r) is False
+        assert pos._model_leg_has_resolved_baseline(r) is False
 
     def test_baseline_stale_overrides_a_present_value(self):
         r = _row(prev_settlement_pnl=-50.0, baseline_stale=True)
-        assert pos._theo_leg_has_resolved_baseline(r) is False
+        assert pos._model_leg_has_resolved_baseline(r) is False
 
     def test_zero_prev_settlement_pnl_still_counts_as_present(self):
         """0.0 is a real, confirmed baseline value — missing-vs-zero
         convention: only `None` means "no baseline", never a falsy 0."""
         r = _row(prev_settlement_pnl=0.0, baseline_stale=False)
-        assert pos._theo_leg_has_resolved_baseline(r) is True
+        assert pos._model_leg_has_resolved_baseline(r) is True
 
 
 # ---------------------------------------------------------------------------
-# _theo_sibling_anchor_closes — tier (a), in-batch
+# _model_sibling_anchor_closes — tier (a), in-batch
 # ---------------------------------------------------------------------------
 
 class TestSiblingAnchorClose:
@@ -251,13 +251,13 @@ class TestSiblingAnchorClose:
             _row(tradingsymbol="GOLD26DEC65000CE", exchange="MCX",
                  quantity=10, prev_close=120.0),
         ]
-        out = pos._theo_sibling_anchor_closes(rows, {("MCX", "GOLD26DECFUT")})
+        out = pos._model_sibling_anchor_closes(rows, {("MCX", "GOLD26DECFUT")})
         assert out == {("MCX", "GOLD26DECFUT"): 64500.0}
 
     def test_flat_sibling_not_used(self):
         rows = [_row(tradingsymbol="GOLD26DECFUT", exchange="MCX",
                       quantity=0, prev_close=64500.0)]
-        out = pos._theo_sibling_anchor_closes(rows, {("MCX", "GOLD26DECFUT")})
+        out = pos._model_sibling_anchor_closes(rows, {("MCX", "GOLD26DECFUT")})
         assert out == {}
 
     def test_wrong_exchange_not_matched(self):
@@ -265,18 +265,18 @@ class TestSiblingAnchorClose:
         substituted — matched on (exchange, symbol), never a bare symbol."""
         rows = [_row(tradingsymbol="GOLD26DECFUT", exchange="NFO",
                       quantity=5, prev_close=64500.0)]
-        out = pos._theo_sibling_anchor_closes(rows, {("MCX", "GOLD26DECFUT")})
+        out = pos._model_sibling_anchor_closes(rows, {("MCX", "GOLD26DECFUT")})
         assert out == {}
 
     def test_no_match_returns_empty(self):
         rows = [_row(tradingsymbol="RELIANCE", exchange="NSE",
                       quantity=5, prev_close=2500.0)]
-        out = pos._theo_sibling_anchor_closes(rows, {("NSE", "NIFTY 50")})
+        out = pos._model_sibling_anchor_closes(rows, {("NSE", "NIFTY 50")})
         assert out == {}
 
 
 # ---------------------------------------------------------------------------
-# _theo_fetch_unheld_anchor_baseline — tier (b)/(c), batched DB fallback
+# _model_fetch_unheld_anchor_baseline — tier (b)/(c), batched DB fallback
 # ---------------------------------------------------------------------------
 
 class TestUnheldAnchorBaselineDbFallback:
@@ -285,7 +285,7 @@ class TestUnheldAnchorBaselineDbFallback:
         session = _mock_session([("NSE", "NIFTY 50", 24850.0)])
         with patch("backend.api.database.async_session", return_value=session):
             out = asyncio.run(
-                pos._theo_fetch_unheld_anchor_baseline(
+                pos._model_fetch_unheld_anchor_baseline(
                     pairs, datetime(2026, 11, 27, 8, 0, tzinfo=IST),
                     date(2026, 11, 27),
                 )
@@ -307,7 +307,7 @@ class TestUnheldAnchorBaselineDbFallback:
 
         with patch("backend.api.database.async_session", side_effect=_session_factory):
             out = asyncio.run(
-                pos._theo_fetch_unheld_anchor_baseline(
+                pos._model_fetch_unheld_anchor_baseline(
                     pairs, datetime(2026, 11, 27, 8, 0, tzinfo=IST),
                     date(2026, 11, 27),
                 )
@@ -326,7 +326,7 @@ class TestUnheldAnchorBaselineDbFallback:
 
         with patch("backend.api.database.async_session", side_effect=_session_factory):
             out = asyncio.run(
-                pos._theo_fetch_unheld_anchor_baseline(
+                pos._model_fetch_unheld_anchor_baseline(
                     pairs, datetime(2026, 11, 27, 8, 0, tzinfo=IST),
                     date(2026, 11, 27),
                 )
@@ -334,7 +334,7 @@ class TestUnheldAnchorBaselineDbFallback:
         assert out == {}
 
     def test_empty_pairs_short_circuits_with_no_db_call(self):
-        out = asyncio.run(pos._theo_fetch_unheld_anchor_baseline(set(), None, None))
+        out = asyncio.run(pos._model_fetch_unheld_anchor_baseline(set(), None, None))
         assert out == {}
 
     def test_db_error_degrades_to_empty_not_raise(self):
@@ -345,7 +345,7 @@ class TestUnheldAnchorBaselineDbFallback:
         broken_session.__aexit__ = AsyncMock(return_value=False)
         with patch("backend.api.database.async_session", return_value=broken_session):
             out = asyncio.run(
-                pos._theo_fetch_unheld_anchor_baseline(
+                pos._model_fetch_unheld_anchor_baseline(
                     pairs, datetime(2026, 11, 27, 8, 0, tzinfo=IST),
                     date(2026, 11, 27),
                 )
@@ -354,7 +354,7 @@ class TestUnheldAnchorBaselineDbFallback:
 
 
 # ---------------------------------------------------------------------------
-# _theo_prior_trading_day — floor-walk
+# _model_prior_trading_day — floor-walk
 # ---------------------------------------------------------------------------
 
 class TestPriorTradingDay:
@@ -365,7 +365,7 @@ class TestPriorTradingDay:
         with patch(
             "backend.brokers.broker_apis.fetch_holidays", return_value=set()
         ):
-            out = asyncio.run(pos._theo_prior_trading_day(now))
+            out = asyncio.run(pos._model_prior_trading_day(now))
         assert out == date(2026, 11, 24)
 
     def test_monday_floor_walks_back_over_weekend(self):
@@ -374,7 +374,7 @@ class TestPriorTradingDay:
         with patch(
             "backend.brokers.broker_apis.fetch_holidays", return_value=set()
         ):
-            out = asyncio.run(pos._theo_prior_trading_day(now))
+            out = asyncio.run(pos._model_prior_trading_day(now))
         assert out == date(2026, 11, 20)
 
     def test_today_in_progress_is_never_returned(self):
@@ -385,7 +385,7 @@ class TestPriorTradingDay:
         with patch(
             "backend.brokers.broker_apis.fetch_holidays", return_value=set()
         ):
-            out = asyncio.run(pos._theo_prior_trading_day(now))
+            out = asyncio.run(pos._model_prior_trading_day(now))
         assert out != now.date()
 
     def test_holiday_set_is_floor_walked_past(self):
@@ -395,12 +395,12 @@ class TestPriorTradingDay:
             "backend.brokers.broker_apis.fetch_holidays",
             return_value={date(2026, 11, 24)},
         ):
-            out = asyncio.run(pos._theo_prior_trading_day(now))
+            out = asyncio.run(pos._model_prior_trading_day(now))
         assert out == date(2026, 11, 23)
 
 
 # ---------------------------------------------------------------------------
-# _theo_price_option_leg — hand-computed Black-76 value
+# _model_price_option_leg — hand-computed Black-76 value
 # ---------------------------------------------------------------------------
 
 class TestPriceOptionLegHandComputed:
@@ -420,7 +420,7 @@ class TestPriceOptionLegHandComputed:
         S_now = 5600.0  # spot rallied overnight
 
         p = {"strike": K, "opt_type": "CE", "expiry": expiry, "kind": "opt", "root": "CRUDEOIL"}
-        delta = pos._theo_price_option_leg(
+        delta = pos._model_price_option_leg(
             p, S_base, ltp_base, qty=3000, is_mcx=True,
             baseline_ts=baseline_ts, S_now=S_now, now=now,
         )
@@ -433,7 +433,7 @@ class TestPriceOptionLegHandComputed:
         # sigma used to build the fixture; bounded by the SAME
         # reconciliation tolerance the reused calibration guard enforces.
         assert delta == pytest.approx(expected, rel=0.05)
-        # Spot rallied + CE held -> a theoretical GAIN, not a loss.
+        # Spot rallied + CE held -> a model GAIN, not a loss.
         assert delta > 0
 
     def test_nse_option_matches_hand_computed_black_scholes(self):
@@ -446,7 +446,7 @@ class TestPriceOptionLegHandComputed:
         S_now = 24300.0  # spot fell — PE should gain
 
         p = {"strike": K, "opt_type": "PE", "expiry": expiry, "kind": "opt", "root": "NIFTY"}
-        delta = pos._theo_price_option_leg(
+        delta = pos._model_price_option_leg(
             p, S_base, ltp_base, qty=50, is_mcx=False,
             baseline_ts=baseline_ts, S_now=S_now, now=now,
         )
@@ -465,7 +465,7 @@ class TestPriceOptionLegHandComputed:
         baseline_ts = datetime(2026, 11, 24, 15, 30, tzinfo=IST)  # AFTER expiry
         now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
         p = {"strike": 5500.0, "opt_type": "CE", "expiry": expiry, "kind": "opt", "root": "CRUDEOIL"}
-        delta = pos._theo_price_option_leg(
+        delta = pos._model_price_option_leg(
             p, S_base=5550.0, ltp_base=80.0, qty=100, is_mcx=True,
             baseline_ts=baseline_ts, S_now=5600.0, now=now,
         )
@@ -473,7 +473,7 @@ class TestPriceOptionLegHandComputed:
 
     def test_missing_strike_returns_none(self):
         p = {"strike": None, "opt_type": "CE", "expiry": date(2026, 12, 18), "kind": "opt"}
-        delta = pos._theo_price_option_leg(
+        delta = pos._model_price_option_leg(
             p, S_base=5550.0, ltp_base=80.0, qty=100, is_mcx=True,
             baseline_ts=datetime(2026, 11, 24, 15, 30, tzinfo=IST),
             S_now=5600.0, now=datetime(2026, 11, 25, 10, 0, tzinfo=IST),
@@ -482,13 +482,13 @@ class TestPriceOptionLegHandComputed:
 
 
 # ---------------------------------------------------------------------------
-# _enrich_theoretical_day_pnl — end-to-end orchestrator
+# _enrich_model_day_pnl — end-to-end orchestrator
 # ---------------------------------------------------------------------------
 
 class TestEnrichEndToEndViaSiblingRow:
     """(a) A GOLD-style option with a KNOWN baseline, resolved via a
     sibling held future in the SAME batch (tier a — no DB call needed) —
-    produces the correct hand-computed theoretical delta, and (e) the
+    produces the correct hand-computed model delta, and (e) the
     sibling future row itself gets the correct linear basis delta too."""
 
     def test_option_and_future_both_priced_correctly(self):
@@ -498,7 +498,7 @@ class TestEnrichEndToEndViaSiblingRow:
         baseline_ts_guess = pos  # placeholder, replaced below via monkeypatch-free calc
 
         # Baseline captured "yesterday" at the MCX close convention this
-        # module's own _theo_prior_trading_day + (15, 30) anchor use.
+        # module's own _model_prior_trading_day + (15, 30) anchor use.
         T_base = days_to_expiry(expiry, ref=datetime(2026, 11, 24, 15, 30, tzinfo=IST),
                                  close_time=(23, 30)) / 365.0
         ltp_base = black_76(S_base, K, T_base, 0.07, sigma_real, "CE")
@@ -517,19 +517,19 @@ class TestEnrichEndToEndViaSiblingRow:
         ), patch(
             "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
         ):
-            asyncio.run(pos._enrich_theoretical_day_pnl(rows))
+            asyncio.run(pos._enrich_model_day_pnl(rows))
 
         # Futures leg — exact linear basis formula.
-        assert rows[0].theoretical_day_pnl == pytest.approx(5 * (S_now - S_base))
+        assert rows[0].model_day_pnl == pytest.approx(5 * (S_now - S_base))
 
         # Option leg — close to the hand-computed Black-76 delta at the
         # SAME frozen sigma (bisection-recovered, within the same
         # reconciliation tolerance as the unit-level test above).
-        assert rows[1].theoretical_day_pnl is not None
+        assert rows[1].model_day_pnl is not None
         T_now_real = days_to_expiry(expiry, ref=now, close_time=(23, 30)) / 365.0
         price_now_real_sigma = black_76(S_now, K, T_now_real, 0.07, sigma_real, "CE")
         expected_opt = 10 * (price_now_real_sigma - ltp_base)
-        assert rows[1].theoretical_day_pnl == pytest.approx(expected_opt, rel=0.05)
+        assert rows[1].model_day_pnl == pytest.approx(expected_opt, rel=0.05)
 
 
 class TestEnrichEndToEndViaDbFallback:
@@ -561,12 +561,12 @@ class TestEnrichEndToEndViaDbFallback:
         ), patch(
             "backend.api.database.async_session", return_value=db_session,
         ):
-            asyncio.run(pos._enrich_theoretical_day_pnl(rows))
+            asyncio.run(pos._enrich_model_day_pnl(rows))
 
-        assert rows[0].theoretical_day_pnl is not None
+        assert rows[0].model_day_pnl is not None
         T_now_real = days_to_expiry(expiry, ref=now, close_time=(15, 30)) / 365.0
         expected = 50 * (black_scholes(S_now, K, T_now_real, 0.07, sigma_real, "PE") - ltp_base)
-        assert rows[0].theoretical_day_pnl == pytest.approx(expected, rel=0.05)
+        assert rows[0].model_day_pnl == pytest.approx(expected, rel=0.05)
 
     def test_underlying_with_no_data_anywhere_is_skipped_not_fabricated(self):
         rows = [
@@ -584,9 +584,9 @@ class TestEnrichEndToEndViaDbFallback:
         ), patch(
             "backend.api.database.async_session", return_value=empty_session,
         ):
-            asyncio.run(pos._enrich_theoretical_day_pnl(rows))
+            asyncio.run(pos._enrich_model_day_pnl(rows))
 
-        assert rows[0].theoretical_day_pnl is None, (
+        assert rows[0].model_day_pnl is None, (
             "an underlying with no sibling row and no DB match in either "
             "tier must stay None — never a fabricated 0 or stale value"
         )
@@ -595,7 +595,7 @@ class TestEnrichEndToEndViaDbFallback:
 class TestClosedHoursAnchorTsMismatchFixed:
     """THE closed-hours correctness bug this redesign exists to fix,
     caught by review before shipping: on a weekend, `_enrich_
-    theoretical_day_pnl` must anchor S_base/baseline_ts to the DISPLAYED
+    model_day_pnl` must anchor S_base/baseline_ts to the DISPLAYED
     snapshot's own session (`anchor_ts`), never to wall-clock "today" —
     or the real prior-session spot move gets silently discarded and the
     field reads as pure weekend theta decay instead.
@@ -639,9 +639,9 @@ class TestClosedHoursAnchorTsMismatchFixed:
             "backend.shared.helpers.date_time_utils.timestamp_indian",
             return_value=wall_clock_now,
         ), patch.object(
-            pos, "_theo_fetch_unheld_anchor_baseline", side_effect=_spy_fetch,
+            pos, "_model_fetch_unheld_anchor_baseline", side_effect=_spy_fetch,
         ):
-            asyncio.run(pos._enrich_theoretical_day_pnl(rows, anchor_ts=anchor_ts))
+            asyncio.run(pos._enrich_model_day_pnl(rows, anchor_ts=anchor_ts))
 
         # The resolver was asked for FRIDAY's session boundary (cutoff/
         # session_date derived from anchor_ts), never Saturday's.
@@ -657,10 +657,10 @@ class TestClosedHoursAnchorTsMismatchFixed:
             f"hour==8 in SOME timezone), got {cutoff}"
         )
 
-        assert rows[0].theoretical_day_pnl is not None
+        assert rows[0].model_day_pnl is not None
         T_now_wall = days_to_expiry(expiry, ref=wall_clock_now, close_time=(15, 30)) / 365.0
         expected = 50 * (black_scholes(S_fri, K, T_now_wall, 0.07, sigma_real, "PE") - ltp_base)
-        assert rows[0].theoretical_day_pnl == pytest.approx(expected, rel=0.05)
+        assert rows[0].model_day_pnl == pytest.approx(expected, rel=0.05)
 
         # Prove it is NOT theta-only (the bug's own symptom): a pure-theta
         # computation (same spot both sides, S_thu == S_thu, only T moves)
@@ -669,7 +669,7 @@ class TestClosedHoursAnchorTsMismatchFixed:
         theta_only = 50 * (
             black_scholes(S_thu, K, T_now_wall, 0.07, sigma_real, "PE") - ltp_base
         )
-        assert abs(rows[0].theoretical_day_pnl - theta_only) > abs(theta_only) * 3, (
+        assert abs(rows[0].model_day_pnl - theta_only) > abs(theta_only) * 3, (
             "the real Thursday->Friday spot move must dominate the result "
             "— a mis-anchored S_base would collapse this to ~theta_only"
         )
@@ -679,7 +679,7 @@ class TestClosedHoursAnchorTsMismatchFixed:
         timestamp (`schemas.py`), and `datetime.fromisoformat()` on that
         string yields a UTC-aware value — NOT IST. Friday 15:30 IST is
         Friday 10:00 UTC. If `ref` were used as-is without normalising to
-        IST first, `_theo_session_boundary_cutoff`/`session_date_of`
+        IST first, `_model_session_boundary_cutoff`/`session_date_of`
         would derive the WRONG hour/day (08:00 UTC == 13:30 IST),
         silently reopening the exact mis-anchoring bug the test above
         already covers for the (more common, already-IST) case."""
@@ -703,9 +703,9 @@ class TestClosedHoursAnchorTsMismatchFixed:
             "backend.shared.helpers.date_time_utils.timestamp_indian",
             return_value=wall_clock_now,
         ), patch.object(
-            pos, "_theo_fetch_unheld_anchor_baseline", side_effect=_spy_fetch,
+            pos, "_model_fetch_unheld_anchor_baseline", side_effect=_spy_fetch,
         ):
-            asyncio.run(pos._enrich_theoretical_day_pnl(rows, anchor_ts=anchor_ts_utc))
+            asyncio.run(pos._enrich_model_day_pnl(rows, anchor_ts=anchor_ts_utc))
 
         assert len(received_calls) == 1
         cutoff, session_date = received_calls[0]
@@ -757,7 +757,7 @@ class TestZeroLiveTickEverRan:
         ), patch(
             "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
         ):
-            asyncio.run(pos._enrich_theoretical_day_pnl(rows))
+            asyncio.run(pos._enrich_model_day_pnl(rows))
 
         # The OLD cache is STILL cold — the new pipeline never read or
         # wrote it.
@@ -767,13 +767,13 @@ class TestZeroLiveTickEverRan:
             "any live background tick ever having run"
         )
         # ...yet both rows priced correctly anyway.
-        assert rows[0].theoretical_day_pnl == pytest.approx(5 * (S_now - S_base))
-        assert rows[1].theoretical_day_pnl is not None and rows[1].theoretical_day_pnl > 0
+        assert rows[0].model_day_pnl == pytest.approx(5 * (S_now - S_base))
+        assert rows[1].model_day_pnl is not None and rows[1].model_day_pnl > 0
 
 
 class TestEnrichmentNeverRaises:
     def test_empty_rows_is_a_noop(self):
-        asyncio.run(pos._enrich_theoretical_day_pnl([]))  # must not raise
+        asyncio.run(pos._enrich_model_day_pnl([]))  # must not raise
 
     def test_classification_exception_is_swallowed(self, monkeypatch):
         rows = [_row(tradingsymbol="GOLD26DEC64500CE", exchange="MCX",
@@ -782,9 +782,9 @@ class TestEnrichmentNeverRaises:
         def _boom(_rows):
             raise RuntimeError("simulated classify failure")
 
-        monkeypatch.setattr(pos, "_theo_classify_rows", _boom)
-        asyncio.run(pos._enrich_theoretical_day_pnl(rows))  # must not raise
-        assert rows[0].theoretical_day_pnl is None
+        monkeypatch.setattr(pos, "_model_classify_rows", _boom)
+        asyncio.run(pos._enrich_model_day_pnl(rows))  # must not raise
+        assert rows[0].model_day_pnl is None
 
 
 # ---------------------------------------------------------------------------
@@ -876,14 +876,14 @@ class TestOldDisplayWrapperRemoved:
 
 
 class TestWireRoundTrip:
-    """`PositionRow.theoretical_day_pnl` locks the exact wire name the
+    """`PositionRow.model_day_pnl` locks the exact wire name the
     frontend is coding against (operator instruction: the field name is
-    `theoretical_day_pnl`, exactly, no variant) — this is a structural
+    `model_day_pnl`, exactly, no variant) — this is a structural
     pin on the msgspec JSON encoding, independent of any enrichment
     logic. `msgspec.structs.replace()` (used throughout `apply_scope_
     and_mask`/`merge_paper_into_live` in `positions_helpers.py`) preserves
     every field it isn't explicitly replacing, so the field set here by
-    in-place mutation in `_enrich_theoretical_day_pnl` survives scope/
+    in-place mutation in `_enrich_model_day_pnl` survives scope/
     mask/merge intact — confirmed by inspection of every `PositionRow(`
     construction site (`positions_helpers.py:build_snapshot_position_row`,
     `positions.py:_dict_to_position_row`, and the paper-positions builder)
@@ -892,26 +892,26 @@ class TestWireRoundTrip:
     def test_none_round_trips_as_json_null_not_zero(self):
         import msgspec
         r = _row(tradingsymbol="X", prev_settlement_pnl=None)
-        assert r.theoretical_day_pnl is None
+        assert r.model_day_pnl is None
         raw = msgspec.json.encode(r)
-        assert b'"theoretical_day_pnl":null' in raw
+        assert b'"model_day_pnl":null' in raw
         decoded = msgspec.json.decode(raw, type=PositionRow)
-        assert decoded.theoretical_day_pnl is None
+        assert decoded.model_day_pnl is None
 
     def test_real_value_round_trips_exactly(self):
         import msgspec
         r = _row(tradingsymbol="X")
-        r.theoretical_day_pnl = -4321.5
+        r.model_day_pnl = -4321.5
         raw = msgspec.json.encode(r)
-        assert b'"theoretical_day_pnl":-4321.5' in raw
+        assert b'"model_day_pnl":-4321.5' in raw
         decoded = msgspec.json.decode(raw, type=PositionRow)
-        assert decoded.theoretical_day_pnl == pytest.approx(-4321.5)
+        assert decoded.model_day_pnl == pytest.approx(-4321.5)
 
     def test_structs_replace_preserves_the_field_through_scope_and_mask(self):
         """Direct proof of the survival-through-`structs.replace()` claim
         above, using the REAL helper the route pipeline calls."""
         import msgspec
         r = _row(tradingsymbol="X", account="TEST001")
-        r.theoretical_day_pnl = 777.0
+        r.model_day_pnl = 777.0
         masked = msgspec.structs.replace(r, account="T#####1")
-        assert masked.theoretical_day_pnl == 777.0
+        assert masked.model_day_pnl == 777.0

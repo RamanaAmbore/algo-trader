@@ -284,7 +284,7 @@ class PositionRow(msgspec.Struct):
     # treating base_pnl=0 as confirmed, which would silently show this
     # position's full LIFETIME P&L as if it were TODAY's P&L.
     baseline_stale: bool = False
-    # Per-leg THEORETICAL Day P&L move — a frozen-vol Black-Scholes/
+    # Per-leg MODEL Day P&L move — a frozen-vol Black-Scholes/
     # Black-76 reprice (options) or a raw basis move (futures) since
     # this leg's own prior-session settlement close (`prev_close` above),
     # isolating the pure spot+time-decay component from implied-vol-change
@@ -294,7 +294,7 @@ class PositionRow(msgspec.Struct):
     # populated only by a live background tick and was therefore `None`
     # across a restart and for the entire closed overnight/weekend
     # window. This field is computed FRESH on every request, by
-    # `routes/positions.py:_enrich_theoretical_day_pnl()`, from durable
+    # `routes/positions.py:_enrich_model_day_pnl()`, from durable
     # `daily_book`/`ohlcv_daily` data only — never a live-tick-only cache
     # — the same restart-proof, closed-hours-correct pattern the
     # derivatives Payoff chart's own theoretical reprice already uses.
@@ -312,10 +312,10 @@ class PositionRow(msgspec.Struct):
     #     reconcile (`agent_engine._theo_baseline_reconciles` — the same
     #     guard the SEPARATE, untouched `loss-positions-total` guard
     #     feature already uses for its own baseline capture).
-    # Never a silently-fabricated 0 — a leg that can't be theoretically
+    # Never a silently-fabricated 0 — a leg that can't be model-
     # repriced is reported unavailable, same convention as
     # `prev_settlement_pnl` and `underlying_ltp` above.
-    theoretical_day_pnl: Optional[float] = None
+    model_day_pnl: Optional[float] = None
 
 
 class PositionsSummaryRow(msgspec.Struct):
@@ -370,7 +370,7 @@ class PositionsResponse(msgspec.Struct):
     # entire closed overnight/weekend window (every OTHER NavStrip value
     # is computed fresh per request from durable data; this field was the
     # one restart-fragile exception). Replaced by the per-row
-    # `PositionRow.theoretical_day_pnl` field (see its own docstring) —
+    # `PositionRow.model_day_pnl` field (see its own docstring) —
     # the frontend now sums that across rows instead of reading a
     # pre-aggregated value here.
     #

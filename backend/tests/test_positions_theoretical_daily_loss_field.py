@@ -53,9 +53,9 @@ below split into two groups accordingly:
     theoretical_daily_loss()`, the HTTP-display wrapper around the above
     cache — that wrapper is REMOVED (the route no longer reads the
     process-memory cache at all; see `positions.py`'s own module comment
-    above `_enrich_theoretical_day_pnl`). Removed below accordingly. The
-    new per-row `PositionRow.theoretical_day_pnl` field's own tests live
-    in `test_positions_theoretical_day_pnl_per_row.py`.
+    above `_enrich_model_day_pnl`). Removed below accordingly. The
+    new per-row `PositionRow.model_day_pnl` field's own tests live
+    in `test_positions_model_day_pnl_per_row.py`.
   - `TestSchemaNullSafety` tests the KEPT `PositionsResponse.
     theoretical_daily_loss` schema field directly (still present —
     `positions_helpers.py:_apply_trader_scope()` still references it —
@@ -298,12 +298,12 @@ class TestStaleCacheFromPriorSessionReadsNone:
 # `routes/positions.py:_live_theoretical_daily_loss()`, the HTTP-display
 # wrapper around `agent_engine.get_live_theoretical_daily_loss()`. That
 # wrapper no longer exists: the route was redesigned to compute a
-# per-row `theoretical_day_pnl` fresh from durable data instead of
+# per-row `model_day_pnl` fresh from durable data instead of
 # reading this process-memory cache (see `positions.py`'s own module
-# comment above `_enrich_theoretical_day_pnl`, and `schemas.py`'s
+# comment above `_enrich_model_day_pnl`, and `schemas.py`'s
 # `PositionsResponse.theoretical_daily_loss` field docstring). The new
 # field's never-raise contract is covered by
-# `test_positions_theoretical_day_pnl_per_row.py`'s own
+# `test_positions_model_day_pnl_per_row.py`'s own
 # `TestEnrichmentNeverRaises`.
 
 

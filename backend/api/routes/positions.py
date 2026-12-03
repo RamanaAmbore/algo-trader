@@ -53,9 +53,9 @@ logger = get_logger(__name__)
 # data and has no such restart-fragility; this field was the one
 # exception.
 #
-# Replaced by a NEW per-ROW field, `PositionRow.theoretical_day_pnl` (see
+# Replaced by a NEW per-ROW field, `PositionRow.model_day_pnl` (see
 # schemas.py for its full semantics), computed fresh on EVERY request by
-# `_enrich_theoretical_day_pnl()` below from durable `daily_book`/
+# `_enrich_model_day_pnl()` below from durable `daily_book`/
 # `ohlcv_daily` data only — the same restart-proof, closed-hours-correct
 # pattern the derivatives Payoff chart's own theoretical reprice already
 # uses. The frontend sums the per-row values itself.
@@ -1745,14 +1745,14 @@ async def _fetch(force_refresh: bool = False) -> PositionsResponse:
     # /performance + /dashboard grids can surface them as columns without
     # round-tripping through /api/options/analytics per symbol.
     await _asyncio.to_thread(_enrich_position_greeks, rows)
-    # Per-row theoretical Day P&L (2026-12-01 redesign) — fresh every
+    # Per-row model Day P&L (2026-12-01 redesign) — fresh every
     # request from durable data, replacing the old process-memory-cache
     # `theoretical_daily_loss` aggregate. Must run AFTER
     # `_enrich_position_greeks` so option rows already carry
     # `underlying_ltp`; reuses it as S_now rather than a second broker
     # quote call. Awaited directly (not `to_thread`) since it does its
     # own async DB reads — see the function's own docstring.
-    await _enrich_theoretical_day_pnl(rows)
+    await _enrich_model_day_pnl(rows)
     # Request-path ticker backstop (2026-12-01) — live path only, never
     # the closed-hours snapshot path below. See
     # `_subscribe_mcx_anchor_contracts_nowait`'s own docstring.
@@ -2883,7 +2883,7 @@ def _subscribe_mcx_anchor_contracts_nowait(rows: list) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Per-row theoretical Day P&L (2026-12-01 redesign)
+# Per-row model Day P&L (2026-12-01 redesign)
 # ---------------------------------------------------------------------------
 #
 # Replaces the old portfolio-wide `PositionsResponse.theoretical_daily_loss`
@@ -2912,13 +2912,13 @@ def _subscribe_mcx_anchor_contracts_nowait(rows: list) -> None:
 # process-memory `alert_state`.
 
 
-async def _theo_prior_trading_day(ref_ist) -> "object":
+async def _model_prior_trading_day(ref_ist) -> "object":
     """Floor-walk to the most recent REAL trading day strictly BEFORE
     `ref_ist`'s own trading session — i.e. "the close before ref", never
     `ref_ist`'s own session even when that session is itself a trading
     day still in progress.
 
-    `ref_ist` is NOT always wall-clock "now" — see `_enrich_theoretical_
+    `ref_ist` is NOT always wall-clock "now" — see `_enrich_model_
     day_pnl`'s own `anchor_ts` parameter. On the closed-hours snapshot
     path, `ref_ist` is the DISPLAYED batch's own `captured_at` (e.g.
     Friday ~15:30 when a Saturday request is serving Friday's frozen
@@ -2944,7 +2944,7 @@ async def _theo_prior_trading_day(ref_ist) -> "object":
     `agent_engine._theo_baseline_reconciles` (the SAME reconciliation
     guard the separate loss-guard feature already relies on) is the real
     safety net against a calibration that drifts too far — see this
-    module's own `_theo_price_option_leg` docstring.
+    module's own `_model_price_option_leg` docstring.
 
     `is_trading_day()` is called WITHOUT `exchange=`/`now=`, so this never
     triggers a live broker probe — same convention `_last_completed_
@@ -2967,10 +2967,10 @@ async def _theo_prior_trading_day(ref_ist) -> "object":
     return floor_date
 
 
-def _theo_classify_rows(rows: list) -> tuple[list[int], dict, set]:
-    """Pure Pass-1 classification over *rows* for the theoretical-Day-P&L
+def _model_classify_rows(rows: list) -> tuple[list[int], dict, set]:
+    """Pure Pass-1 classification over *rows* for the model-Day-P&L
     enrichment below — extracted to its own function to keep
-    `_enrich_theoretical_day_pnl` under the radon complexity gate, and so
+    `_enrich_model_day_pnl` under the radon complexity gate, and so
     it's independently testable with no DB/IO.
 
     Returns `(fut_idx, opt_candidates, anchor_pairs_needed)`:
@@ -3018,9 +3018,9 @@ def _theo_classify_rows(rows: list) -> tuple[list[int], dict, set]:
     return fut_idx, opt_candidates, anchor_pairs_needed
 
 
-def _theo_price_futures_leg(r) -> "float | None":
-    """One futures leg's theoretical Day P&L. A future has no implied-vol
-    component — its "theoretical" move under this feature's own framing
+def _model_price_futures_leg(r) -> "float | None":
+    """One futures leg's model Day P&L. A future has no implied-vol
+    component — its "model" move under this feature's own framing
     (isolate pure spot+time-decay from vol noise) IS its own raw price
     move, since a future's basis to spot is assumed constant. Computed
     directly from the row's OWN already-correctly-anchored `prev_close`
@@ -3036,16 +3036,16 @@ def _theo_price_futures_leg(r) -> "float | None":
     own LTP/prev_close here is MORE precise for a single leg (no
     cross-contamination from a different-month future sharing the same
     root) and is algebraically identical to the standard futures Day P&L
-    formula `(ltp − prev_close) × qty` — there is no separate "theoretical
+    formula `(ltp − prev_close) × qty` — there is no separate "model
     vs actual" distinction for a linear instrument.
 
     Returns `None` (never 0) when `prev_close` or `last_price` isn't yet
-    resolved to a real positive price, or when `_theo_leg_has_resolved_
+    resolved to a real positive price, or when `_model_leg_has_resolved_
     baseline(r)` says this row has no genuine prior-session baseline
     (see that function's own docstring — a position opened today must
     never be priced against yesterday's close)."""
     from backend.api.algo.grammar import _theo_reprice_fut_leg
-    if not _theo_leg_has_resolved_baseline(r):
+    if not _model_leg_has_resolved_baseline(r):
         return None
     try:
         prev_close = float(r.prev_close or 0.0)
@@ -3057,7 +3057,7 @@ def _theo_price_futures_leg(r) -> "float | None":
     return _theo_reprice_fut_leg({"qty": r.quantity, "S_base": prev_close}, last_price)
 
 
-def _theo_leg_has_resolved_baseline(r) -> bool:
+def _model_leg_has_resolved_baseline(r) -> bool:
     """True when *r* has a GENUINE prior-session `daily_book` baseline —
     `prev_settlement_pnl is not None` (the same "has a real baseline"
     signal `_fetch_snapshot_close_map`/`_fetch_baseline_pnl_map` already
@@ -3080,7 +3080,7 @@ def _theo_leg_has_resolved_baseline(r) -> bool:
     return r.prev_settlement_pnl is not None and not r.baseline_stale
 
 
-def _theo_sibling_anchor_closes(rows: list, anchor_pairs_needed: set) -> dict:
+def _model_sibling_anchor_closes(rows: list, anchor_pairs_needed: set) -> dict:
     """Tier (a) of S_base resolution: the underlying's own anchor contract
     IS held as a sibling row in THIS SAME batch (e.g. a GOLD future held
     alongside GOLD options, or an equity holding alongside its own NFO
@@ -3088,7 +3088,7 @@ def _theo_sibling_anchor_closes(rows: list, anchor_pairs_needed: set) -> dict:
     directly. Zero DB cost; checked before the DB-fallback tier below.
 
     Matched on `(exchange, tradingsymbol)` — the identical pair shape
-    `_theo_classify_rows` resolves for `anchor_pairs_needed` — never a
+    `_model_classify_rows` resolves for `anchor_pairs_needed` — never a
     bare symbol, so a cross-exchange symbol collision can't substitute
     the wrong instrument's close."""
     from backend.api.algo.grammar import _theo_leg_is_non_flat
@@ -3110,7 +3110,7 @@ def _theo_sibling_anchor_closes(rows: list, anchor_pairs_needed: set) -> dict:
     return out
 
 
-async def _theo_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) -> dict:
+async def _model_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) -> dict:
     """Tier (b)+(c) of S_base resolution, for anchor pairs with NO sibling
     row in the current batch (the underlying isn't itself held right now).
     Batched (one or two round trips total, never per-row) — same pattern
@@ -3121,7 +3121,7 @@ async def _theo_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) -
     value" lookup with no session-boundary gate, so for an underlying that
     IS actively traded today (just not by this same account/batch) it
     could return TODAY's in-progress price as the "baseline", corrupting
-    a theoretical BASELINE which must be strictly the PRIOR session's
+    a model BASELINE which must be strictly the PRIOR session's
     close. Its tier 2 also filters to `exchange IN ('NSE', 'BSE')` only,
     so an MCX futures anchor could never resolve at all. Both tiers here
     are SESSION-BOUNDARY gated instead:
@@ -3137,7 +3137,7 @@ async def _theo_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) -
           (GOLD/SILVER-cycle) at build time.
 
     Keyed by `(exchange, symbol)` throughout — never a bare symbol — same
-    collision-avoidance reasoning as `_theo_sibling_anchor_closes`.
+    collision-avoidance reasoning as `_model_sibling_anchor_closes`.
     Returns {} (never raises) on any DB error so a baseline-resolution
     problem degrades to "skip these underlyings", never a 500 for the
     whole positions response."""
@@ -3166,7 +3166,7 @@ async def _theo_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) -
                 if ltp is not None and float(ltp) > 0:
                     out[(str(exch).upper(), str(sym))] = float(ltp)
     except Exception as exc:
-        logger.warning(f"[THEO-DAY-PNL] daily_book baseline-close query failed: {exc}")
+        logger.warning(f"[MODEL-DAY-PNL] daily_book baseline-close query failed: {exc}")
 
     missing = pairs - out.keys()
     if not missing:
@@ -3188,13 +3188,13 @@ async def _theo_fetch_unheld_anchor_baseline(pairs: set, cutoff, session_date) -
                 if close is not None and float(close) > 0:
                     out[(str(exch).upper(), str(sym))] = float(close)
     except Exception as exc:
-        logger.warning(f"[THEO-DAY-PNL] ohlcv_daily baseline-close query failed: {exc}")
+        logger.warning(f"[MODEL-DAY-PNL] ohlcv_daily baseline-close query failed: {exc}")
     return out
 
 
-def _theo_price_option_leg(p: dict, S_base: float, ltp_base: float, qty: int,
+def _model_price_option_leg(p: dict, S_base: float, ltp_base: float, qty: int,
                            is_mcx: bool, baseline_ts, S_now: float, now) -> "float | None":
-    """One option leg's theoretical Day P&L — calibrate σ at baseline,
+    """One option leg's model Day P&L — calibrate σ at baseline,
     reprice "now", diff. REUSES the SEPARATE loss-guard feature's own
     pure calibration function VERBATIM, `agent_engine._capture_opt_leg_
     baseline(p, S_base, ltp_base, qty, is_mcx, baseline_ts)`: same
@@ -3208,7 +3208,7 @@ def _theo_price_option_leg(p: dict, S_base: float, ltp_base: float, qty: int,
     This function differs from that feature ONLY in what it feeds that
     calibration: durable `ltp_base`/`S_base` (this leg's own prior-session
     settlement close + its underlying's own prior-session close) and an
-    approximate `baseline_ts` (see `_theo_prior_trading_day`), instead of
+    approximate `baseline_ts` (see `_model_prior_trading_day`), instead of
     a live-tick-captured value frozen once in process memory. Reading
     `agent_engine._capture_opt_leg_baseline` does NOT read or mutate that
     module's `alert_state`/`_LIVE_THEO_DAILY_LOSS_CACHE` — it's a pure
@@ -3226,7 +3226,7 @@ def _theo_price_option_leg(p: dict, S_base: float, ltp_base: float, qty: int,
     return _theo_reprice_opt_leg(b, S_now, now)
 
 
-def _theo_session_boundary_cutoff(ref):
+def _model_session_boundary_cutoff(ref):
     """The 08:00 IST start of *ref*'s own trading SESSION — i.e. the
     exact boundary `_override_stale_close_from_snapshot`'s baseline
     queries anchor to, but parameterised by an arbitrary reference point
@@ -3247,34 +3247,34 @@ def _theo_session_boundary_cutoff(ref):
     return _dt.combine(session_date_of(ref), _time(8, 0), tzinfo=ref.tzinfo)
 
 
-async def _theo_resolve_option_s_base_map(rows: list, anchor_pairs_needed: set, ref) -> dict:
+async def _model_resolve_option_s_base_map(rows: list, anchor_pairs_needed: set, ref) -> dict:
     """Resolve S_base for every needed anchor pair — tier (a) sibling row
     first (no DB), tier (b)/(c) DB fallback for whatever's left — both
     anchored to *ref*'s own trading session (never wall-clock now when
-    *ref* is a closed-hours `anchor_ts`; see `_enrich_theoretical_day_
+    *ref* is a closed-hours `anchor_ts`; see `_enrich_model_day_
     pnl`'s own `anchor_ts` docstring). Extracted to keep that function
     under the radon complexity gate."""
-    sibling_close = _theo_sibling_anchor_closes(rows, anchor_pairs_needed)
+    sibling_close = _model_sibling_anchor_closes(rows, anchor_pairs_needed)
     missing = anchor_pairs_needed - sibling_close.keys()
     db_close: dict = {}
     if missing:
         from backend.api.algo.expiry_freeze import session_date_of
-        cutoff = _theo_session_boundary_cutoff(ref)
-        db_close = await _theo_fetch_unheld_anchor_baseline(
+        cutoff = _model_session_boundary_cutoff(ref)
+        db_close = await _model_fetch_unheld_anchor_baseline(
             missing, cutoff, session_date_of(ref),
         )
     return {**db_close, **sibling_close}
 
 
-def _theo_price_one_option_candidate(r, p: dict, anchor_exch: str, anchor_sym: str,
+def _model_price_one_option_candidate(r, p: dict, anchor_exch: str, anchor_sym: str,
                                      S_base_map: dict, baseline_ts, now) -> "float | None":
     """One option candidate's gating + pricing — extracted from
-    `_enrich_theoretical_day_pnl`'s per-leg loop to keep that function
+    `_enrich_model_day_pnl`'s per-leg loop to keep that function
     under the radon complexity gate. Returns `None` on any gate,
     calibration, or reprice failure — same "skip, never fabricate"
     convention every other helper in this family uses."""
     from backend.api.algo.derivatives import is_mcx_underlying
-    if not _theo_leg_has_resolved_baseline(r):
+    if not _model_leg_has_resolved_baseline(r):
         return None
     S_base = S_base_map.get((anchor_exch, anchor_sym))
     if S_base is None or S_base <= 0:
@@ -3290,16 +3290,16 @@ def _theo_price_one_option_candidate(r, p: dict, anchor_exch: str, anchor_sym: s
         return None
     is_mcx = is_mcx_underlying(p.get("root") or "")
     try:
-        return _theo_price_option_leg(
+        return _model_price_option_leg(
             p, S_base, ltp_base, r.quantity, is_mcx, baseline_ts, float(S_now), now,
         )
     except Exception as exc:
-        logger.debug(f"[THEO-DAY-PNL] option reprice failed for {r.tradingsymbol}: {exc}")
+        logger.debug(f"[MODEL-DAY-PNL] option reprice failed for {r.tradingsymbol}: {exc}")
         return None
 
 
-async def _enrich_theoretical_day_pnl(rows: list, *, anchor_ts=None) -> None:
-    """In-place: stamp `theoretical_day_pnl` on every non-flat F&O
+async def _enrich_model_day_pnl(rows: list, *, anchor_ts=None) -> None:
+    """In-place: stamp `model_day_pnl` on every non-flat F&O
     position row, computed FRESH on every call from durable data only —
     no process-memory cache, no dependency on any live background tick
     having ever run this session. See the module-comment block above this
@@ -3341,25 +3341,25 @@ async def _enrich_theoretical_day_pnl(rows: list, *, anchor_ts=None) -> None:
     an explicit operator decision if that divergence is undesired.
 
     Pipeline:
-      1. `_theo_classify_rows` — pure Pass-1 classification (futures vs.
+      1. `_model_classify_rows` — pure Pass-1 classification (futures vs.
          option candidates, which underlying-anchor closes are needed).
-      2. Futures legs priced directly (`_theo_price_futures_leg`) — no
-         further DB work. Gated on `_theo_leg_has_resolved_baseline` —
+      2. Futures legs priced directly (`_model_price_futures_leg`) — no
+         further DB work. Gated on `_model_leg_has_resolved_baseline` —
          a position opened THIS session has no genuine baseline and must
          never be priced against a stale broker `close_price`.
       3. Option-candidate underlyings' baseline close (S_base) resolved,
          anchored to `ref = anchor_ts or now`: tier (a) sibling row in
-         this batch (`_theo_sibling_anchor_closes`, no DB — a sibling
+         this batch (`_model_sibling_anchor_closes`, no DB — a sibling
          row's own `prev_close` is ALREADY anchored to the same session
-         by construction), else tier (b)/(c) DB fallback (`_theo_fetch_
+         by construction), else tier (b)/(c) DB fallback (`_model_fetch_
          unheld_anchor_baseline`, ONE batched round trip per tier, never
-         per-row), bounded by `_theo_session_boundary_cutoff(ref)` /
+         per-row), bounded by `_model_session_boundary_cutoff(ref)` /
          `session_date_of(ref)`.
       4. One shared approximate `baseline_ts` resolved
-         (`_theo_prior_trading_day(ref)`) — reused for every option leg's
+         (`_model_prior_trading_day(ref)`) — reused for every option leg's
          σ calibration this call.
-      5. Each option leg priced (`_theo_price_option_leg`), gated on
-         `_theo_leg_has_resolved_baseline` (same new-position guard as
+      5. Each option leg priced (`_model_price_option_leg`), gated on
+         `_model_leg_has_resolved_baseline` (same new-position guard as
          futures), reusing `row.underlying_ltp` (already stamped by
          `_enrich_position_greeks` moments earlier) as S_now — no second
          broker quote call — and real wall-clock `now` for T_now.
@@ -3380,38 +3380,38 @@ async def _enrich_theoretical_day_pnl(rows: list, *, anchor_ts=None) -> None:
         # documented as an ISO-8601 UTC timestamp — `.astimezone(IST)`
         # normalises it (and `now`, a harmless no-op since it's already
         # IST) BEFORE any session-date/cutoff derivation below. Without
-        # this, `session_date_of()`/`_theo_session_boundary_cutoff()`
+        # this, `session_date_of()`/`_model_session_boundary_cutoff()`
         # would compute against the WRONG calendar day/hour for a UTC
         # timestamp (e.g. Friday 15:30 IST arrives as 10:00 UTC — a bare
         # `.replace(hour=8)` on that UTC value would land on 08:00 UTC =
         # 13:30 IST, not 08:00 IST), reopening the exact mis-anchoring bug
         # `anchor_ts` exists to fix.
         ref = (anchor_ts or now).astimezone(INDIAN_TIMEZONE)
-        fut_idx, opt_candidates, anchor_pairs_needed = _theo_classify_rows(rows)
+        fut_idx, opt_candidates, anchor_pairs_needed = _model_classify_rows(rows)
 
         for i in fut_idx:
-            delta = _theo_price_futures_leg(rows[i])
+            delta = _model_price_futures_leg(rows[i])
             if delta is not None:
-                rows[i].theoretical_day_pnl = delta
+                rows[i].model_day_pnl = delta
 
         if not opt_candidates:
             return
 
-        S_base_map = await _theo_resolve_option_s_base_map(rows, anchor_pairs_needed, ref)
+        S_base_map = await _model_resolve_option_s_base_map(rows, anchor_pairs_needed, ref)
         if not S_base_map:
             return
 
-        prior_day = await _theo_prior_trading_day(ref)
+        prior_day = await _model_prior_trading_day(ref)
         baseline_ts = _dt.combine(prior_day, _time(15, 30), tzinfo=ref.tzinfo)
 
         for i, (p, anchor_exch, anchor_sym) in opt_candidates.items():
-            delta = _theo_price_one_option_candidate(
+            delta = _model_price_one_option_candidate(
                 rows[i], p, anchor_exch, anchor_sym, S_base_map, baseline_ts, now,
             )
             if delta is not None:
-                rows[i].theoretical_day_pnl = delta
+                rows[i].model_day_pnl = delta
     except Exception as exc:
-        logger.warning(f"[THEO-DAY-PNL] per-row enrichment failed: {exc}")
+        logger.warning(f"[MODEL-DAY-PNL] per-row enrichment failed: {exc}")
 
 
 async def _resolve_positions_source(
@@ -3526,21 +3526,21 @@ async def _resolve_positions_source(
             f"positions: market closed ({source}) — serving daily_book snapshot"
         )
         await _asyncio.to_thread(_enrich_position_greeks, resp.rows)   # stamp underlying_ltp on snapshot rows
-        # Per-row theoretical Day P&L — closed-hours path too. `anchor_ts`
+        # Per-row model Day P&L — closed-hours path too. `anchor_ts`
         # MUST be the displayed batch's own session (`resp.as_of`), never
-        # wall-clock now — see `_enrich_theoretical_day_pnl`'s own
+        # wall-clock now — see `_enrich_model_day_pnl`'s own
         # `anchor_ts` docstring for the Saturday-serving-Friday's-snapshot
         # mismatch this avoids.
-        _theo_anchor_ts = None
+        _model_anchor_ts = None
         if resp.as_of:
             try:
-                from datetime import datetime as _theo_dt
-                _theo_anchor_ts = _theo_dt.fromisoformat(resp.as_of)
-            except (TypeError, ValueError) as _theo_exc:
+                from datetime import datetime as _model_dt
+                _model_anchor_ts = _model_dt.fromisoformat(resp.as_of)
+            except (TypeError, ValueError) as _model_exc:
                 logger.warning(
-                    f"[THEO-DAY-PNL] couldn't parse snapshot as_of={resp.as_of!r}: {_theo_exc}"
+                    f"[MODEL-DAY-PNL] couldn't parse snapshot as_of={resp.as_of!r}: {_model_exc}"
                 )
-        await _enrich_theoretical_day_pnl(resp.rows, anchor_ts=_theo_anchor_ts)
+        await _enrich_model_day_pnl(resp.rows, anchor_ts=_model_anchor_ts)
         return resp
     # Market is open or stale-live — resp is already the broker response.
     if source in ("live", "stale-live"):
