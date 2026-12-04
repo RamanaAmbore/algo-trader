@@ -146,7 +146,16 @@ async def _seed(session_factory, rows):
 async def _tradebook_row(session_factory, *, account_masked, symbol, trade_date,
                           exec_time, price, trade_id, qty=50, buy=True, exchange="MCX",
                           instrument_type="future", symbol_root="GOLD"):
+    """Confirmed against a live prod `broker_pnl_history` row
+    (2026-12-03): `raw_row['order_execution_time']` is a NAIVE
+    ISO-8601 string with no offset (e.g. `"2026-11-27T23:07:07"`),
+    never a timezone-aware one -- `exec_time`'s tzinfo (if any) is
+    stripped here so every caller's wall-clock digits land in the raw
+    row exactly as Kite's own export shapes them, matching
+    `_tradebook_event_timestamp()`'s/`_coerce_aware_ist()`'s own
+    "naive == IST wall-clock" convention."""
     from sqlalchemy import insert
+    naive_exec = exec_time.replace(tzinfo=None) if exec_time.tzinfo else exec_time
     async with session_factory() as session:
         table = Base.metadata.tables["broker_pnl_history"]
         await session.execute(insert(table).values(
@@ -157,7 +166,7 @@ async def _tradebook_row(session_factory, *, account_masked, symbol, trade_date,
             trade_id=trade_id, order_id=f"ord-{trade_id}",
             buy_qty=qty if buy else 0, sell_qty=0 if buy else qty,
             buy_value=qty * price if buy else 0, sell_value=0 if buy else qty * price,
-            raw_row={"price": str(price), "order_execution_time": exec_time.isoformat()},
+            raw_row={"price": str(price), "order_execution_time": naive_exec.isoformat()},
         ))
         await session.commit()
 
@@ -404,6 +413,65 @@ class TestProcessLegTransition:
         assert stats["degraded_no_spot"] == 1
         assert stats["inserted"] == 1
 
+    async def test_option_leg_broker_error_defers_rather_than_inserting_degraded_row(self, rc_session_factory):
+        """A RAISED exception from `get_or_fetch_intraday()` (the
+        transient-outage / Kite-token-rollover shape) must NOT be
+        treated the same as a definitive empty-bars miss -- no row is
+        inserted at all this run, so a later healthy run gets a real
+        chance to resolve the spot instead of it being permanently
+        baked in as null."""
+        exec_ts = datetime(2026, 12, 1, 9, 45, tzinfo=timezone.utc)
+        await _tradebook_row(
+            rc_session_factory, account_masked="Z1####", symbol="GOLD26DEC126000CE",
+            trade_date=date(2026, 12, 1), exec_time=exec_ts, price=234.5,
+            trade_id="T2", symbol_root="GOLD", instrument_type="option",
+        )
+        stats = _fresh_stats()
+        with _patch_async_session(rc_session_factory), _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.api.persistence.intraday_store.get_or_fetch_intraday",
+                   new=AsyncMock(side_effect=RuntimeError("kite connection down"))), \
+             patch("backend.api.algo.derivatives.option_underlying_quote_key",
+                   return_value="MCX:GOLD26DECFUT"):
+            async with rc_session_factory() as session:
+                had_error = await tr._tr_process_leg_transition(
+                    session,
+                    {"account": "ZG0790", "symbol": "GOLD26DEC126000CE", "exchange": "MCX", "qty": 1},
+                    date(2026, 12, 1), {("ZG0790", "GOLD26DEC126000CE"): 0}, stats,
+                )
+        assert had_error is True
+        assert await _rows(rc_session_factory) == []
+        assert stats["inserted"] == 0
+        assert stats["degraded_no_spot"] == 0
+        assert stats["deferred_broker_error"] == 1
+
+    async def test_late_mcx_evening_trade_session_matches_trade_date(self, rc_session_factory):
+        """Confirmed against a real prod `broker_pnl_history` row
+        (2026-12-03): a 23:07 IST MCX trade's own `trade_date` is the
+        SAME calendar day -- the session-mismatch guard must not reject
+        a genuine same-day late-evening fill."""
+        exec_ts = datetime(2026, 11, 27, 23, 7, 7)  # naive == IST wall-clock
+        await _tradebook_row(
+            rc_session_factory, account_masked="Z1####", symbol="GOLDM26NOV124000CE",
+            trade_date=date(2026, 11, 27), exec_time=exec_ts, price=45.5,
+            trade_id="T-LATE", symbol_root="GOLDM", instrument_type="option",
+        )
+        stats = _fresh_stats()
+        with _patch_async_session(rc_session_factory), _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.api.persistence.intraday_store.get_or_fetch_intraday",
+                   new=AsyncMock(return_value=[])), \
+             patch("backend.api.algo.derivatives.option_underlying_quote_key",
+                   return_value="MCX:GOLDM26NOVFUT"):
+            async with rc_session_factory() as session:
+                await tr._tr_process_leg_transition(
+                    session,
+                    {"account": "ZG0790", "symbol": "GOLDM26NOV124000CE", "exchange": "MCX", "qty": 1},
+                    date(2026, 11, 27), {("ZG0790", "GOLDM26NOV124000CE"): 0}, stats,
+                )
+        assert stats["skipped_session_mismatch"] == 0
+        rows = await _rows(rc_session_factory)
+        assert len(rows) == 1
+        assert rows[0].session_date == date(2026, 11, 27)
+
     async def test_sell_delta_resolves_side_sell_and_magnitude(self, rc_session_factory):
         """Reducing a long position: delta<0 -> SELL, quantity=|delta|,
         never the resultant position quantity."""
@@ -432,7 +500,7 @@ def _fresh_stats() -> dict:
         "transitions_considered": 0, "inserted": 0, "skipped_existing": 0,
         "skipped_no_trade": 0, "skipped_session_mismatch": 0,
         "skipped_zero_delta": 0, "skipped_unregistered_account": 0,
-        "degraded_no_spot": 0,
+        "degraded_no_spot": 0, "deferred_broker_error": 0,
     }
 
 
@@ -499,20 +567,16 @@ class TestCursorAndPacing:
 
     async def test_batch_budget_caps_transitions_considered_per_run(self, rc_session_factory):
         """Three real daily_book transition days for one root, budget=1
-        -- only ONE is considered this run, and the window is NOT marked
-        caught-up (cursor must not advance past a budget-exhausted
-        window)."""
+        -- only ONE is considered this run. The cursor DOES advance past
+        that one genuinely completed frame (the stall fix below) -- it
+        is the WINDOW's own end that is never blindly advanced to."""
         await _seed(rc_session_factory, [
             _dbook("ZG0790", date(2026, 11, 2), "GOLD26DECFUT", 50),
             _dbook("ZG0790", date(2026, 11, 4), "GOLD26DECFUT", 80),
             _dbook("ZG0790", date(2026, 11, 6), "GOLD26DECFUT", 0),
         ])
-        stats = {
-            "transitions_considered": 0, "inserted": 0, "skipped_existing": 0,
-            "skipped_no_trade": 0, "skipped_session_mismatch": 0,
-            "skipped_zero_delta": 0, "skipped_unregistered_account": 0,
-            "degraded_no_spot": 0, "windows_processed": 0,
-        }
+        stats = _fresh_stats()
+        stats["windows_processed"] = 0
         with _patch_async_session(rc_session_factory), \
              patch("backend.shared.helpers.settings.get_string", return_value=""), \
              patch("backend.shared.helpers.settings.set_string", new=AsyncMock()) as set_mock:
@@ -522,19 +586,46 @@ class TestCursorAndPacing:
                     session, ["ZG0790"], "GOLD", date(2026, 11, 10), budget, stats,
                 )
         assert stats["transitions_considered"] == 1
-        set_mock.assert_not_awaited()  # budget ran out mid-window -> cursor unmoved
+        set_mock.assert_awaited_once()
+        args, _ = set_mock.call_args
+        assert args[1] == "2026-11-02"  # the ONE completed frame -- never the full window end (11-10)
+
+    async def test_batch_budget_exhaustion_mid_window_still_advances_past_completed_frames(self, rc_session_factory):
+        """The stall/starvation fix: budget is charged per LEG, but the
+        cursor advances past every FULLY-completed frame even when the
+        window as a whole can't finish -- so a root with more changed
+        days than one run's budget still makes guaranteed forward
+        progress every run, rather than being stuck re-processing frame
+        0 forever while starving every root that sorts after it."""
+        await _seed(rc_session_factory, [
+            _dbook("ZG0790", date(2026, 11, 2), "GOLD26DECFUT", 50),
+            _dbook("ZG0790", date(2026, 11, 4), "GOLD26DECFUT", 80),
+            _dbook("ZG0790", date(2026, 11, 6), "GOLD26DECFUT", 0),
+        ])
+        stats = _fresh_stats()
+        stats["windows_processed"] = 0
+        with _patch_async_session(rc_session_factory), \
+             patch("backend.shared.helpers.settings.get_string", return_value=""), \
+             patch("backend.shared.helpers.settings.set_string", new=AsyncMock()) as set_mock:
+            async with rc_session_factory() as session:
+                # Budget=2 lets the first TWO real transition days (Nov 2
+                # and Nov 4) complete, but not the third (Nov 6).
+                budget = [2]
+                await tr._tr_process_root(
+                    session, ["ZG0790"], "GOLD", date(2026, 11, 10), budget, stats,
+                )
+        assert stats["transitions_considered"] == 2
+        set_mock.assert_awaited_once()
+        args, _ = set_mock.call_args
+        assert args[1] == "2026-11-04"  # advanced past the 2 completed frames, not the whole window
 
     async def test_full_window_under_budget_advances_cursor(self, rc_session_factory):
         await _seed(rc_session_factory, [
             _dbook("ZG0790", date(2026, 11, 2), "GOLD26DECFUT", 50),
             _dbook("ZG0790", date(2026, 11, 4), "GOLD26DECFUT", 0),
         ])
-        stats = {
-            "transitions_considered": 0, "inserted": 0, "skipped_existing": 0,
-            "skipped_no_trade": 0, "skipped_session_mismatch": 0,
-            "skipped_zero_delta": 0, "skipped_unregistered_account": 0,
-            "degraded_no_spot": 0, "windows_processed": 0,
-        }
+        stats = _fresh_stats()
+        stats["windows_processed"] = 0
         with _patch_async_session(rc_session_factory), \
              patch("backend.shared.helpers.settings.get_string", return_value=""), \
              patch("backend.shared.helpers.settings.set_string", new=AsyncMock()) as set_mock:
@@ -545,6 +636,58 @@ class TestCursorAndPacing:
                 )
         assert stats["transitions_considered"] == 2  # both real change-days visited
         assert set_mock.await_count >= 1
+
+    async def test_second_run_after_budget_exhaustion_finishes_the_remaining_root(self, rc_session_factory):
+        """End-to-end confirmation of the stall fix across two runs with
+        a tiny shared budget: root A (3 transition days) and root B
+        (1 transition day), B sorting after A. The first run must not
+        starve B forever -- it should make progress on A and leave B for
+        a later run, and a second run must finish both."""
+        await _seed(rc_session_factory, [
+            _broker_account("ZG0790", "zerodha_kite"),
+            _dbook("ZG0790", date(2026, 11, 2), "AAA26DECFUT", 50, exchange="MCX"),
+            _dbook("ZG0790", date(2026, 11, 4), "AAA26DECFUT", 80, exchange="MCX"),
+            _dbook("ZG0790", date(2026, 11, 6), "AAA26DECFUT", 0, exchange="MCX"),
+            _dbook("ZG0790", date(2026, 11, 3), "BBB26DECFUT", 10, exchange="MCX"),
+        ])
+        for sym, d, price in [
+            ("AAA26DECFUT", date(2026, 11, 2), 100.0), ("AAA26DECFUT", date(2026, 11, 4), 110.0),
+            ("AAA26DECFUT", date(2026, 11, 6), 120.0), ("BBB26DECFUT", date(2026, 11, 3), 50.0),
+        ]:
+            await _tradebook_row(
+                rc_session_factory, account_masked="Z1####", symbol=sym,
+                trade_date=d, exec_time=datetime(d.year, d.month, d.day, 9, 30, tzinfo=timezone.utc),
+                price=price, trade_id=f"T-{sym}-{d}", symbol_root=sym[:3],
+                instrument_type="future",
+            )
+        cursor_store: dict = {}
+
+        async def fake_set_string(key, value, **kw):
+            cursor_store[key] = value
+
+        def fake_get_string(key, default=""):
+            return cursor_store.get(key, default)
+
+        with _patch_async_session(rc_session_factory), \
+             _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.shared.helpers.date_time_utils.timestamp_indian",
+                   return_value=datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)), \
+             patch("backend.shared.helpers.settings.get_string", side_effect=fake_get_string), \
+             patch("backend.shared.helpers.settings.set_string", side_effect=fake_set_string), \
+             patch("backend.api.algo.entry_baseline_reconcile.DEFAULT_BATCH_SIZE", 1):
+            stats1 = await tr.run_entry_baseline_reconciliation(batch_size=1)
+            stats2 = await tr.run_entry_baseline_reconciliation(batch_size=1)
+            stats3 = await tr.run_entry_baseline_reconciliation(batch_size=1)
+            stats4 = await tr.run_entry_baseline_reconciliation(batch_size=1)
+
+        rows = await _rows(rc_session_factory)
+        symbols_captured = {(r.symbol, r.session_date) for r in rows}
+        # All 4 real transitions across BOTH roots eventually reconciled --
+        # root B ("BBB") is never starved by root A's longer backlog.
+        assert ("BBB26DECFUT", date(2026, 11, 3)) in symbols_captured
+        assert len(rows) == 4
+        total_inserted = stats1["inserted"] + stats2["inserted"] + stats3["inserted"] + stats4["inserted"]
+        assert total_inserted == 4
 
 
 # ---------------------------------------------------------------------------
@@ -560,11 +703,12 @@ class TestFrameCapExceededHandling:
             new=AsyncMock(side_effect=pc.FrameCapExceeded(99)),
         ):
             async with rc_session_factory() as session:
-                ok = await tr._tr_process_window(
+                ok, safe_through = await tr._tr_process_window(
                     session, ["ZG0790"], "GOLD", date(2026, 11, 1), date(2026, 11, 25),
                     budget, stats,
                 )
         assert ok is False
+        assert safe_through is None
 
 
 # ---------------------------------------------------------------------------

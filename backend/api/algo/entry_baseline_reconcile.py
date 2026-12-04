@@ -298,20 +298,33 @@ async def _tr_fetch_symbol_trades(
 
 async def _tr_resolve_option_underlying(
     symbol: str, trigger_ts: datetime, session_date: date,
-) -> tuple[Optional[str], Optional[str], Optional[float]]:
+) -> tuple[Optional[str], Optional[str], Optional[float], bool]:
     """An option leg's HISTORICAL underlying anchor + spot AT the
-    triggering trade's own timestamp. All-or-nothing on any failure --
-    see module docstring's "Historical underlying-spot resolution
-    degrade" section for why no coarser EOD-close fallback is added."""
+    triggering trade's own timestamp. Returns `(u_exch, u_sym, u_price,
+    had_broker_error)`. All-or-nothing on a DEFINITIVE miss (no anchor,
+    or a genuinely empty bar result) -- see module docstring's
+    "Historical underlying-spot resolution degrade" section for why no
+    coarser EOD-close fallback is added.
+
+    `had_broker_error=True` ONLY when `get_or_fetch_intraday()` itself
+    RAISES (a real connection/auth/rate-limit failure -- e.g. the Kite
+    access-token rollover window around 06:00 IST this job can run
+    into) -- NEVER when it returns a genuinely empty `[]` (a definitive
+    "no data for this cold/too-old contract" answer). The caller uses
+    this distinction to avoid turning a TRANSIENT broker outage into a
+    PERMANENT null-spot row: on `had_broker_error`, the whole containing
+    day is left un-advanced so it is retried on a later, healthy run,
+    rather than inserted now with a spot that was simply never
+    attempted."""
     from backend.api.algo.derivatives import option_underlying_quote_key
 
     try:
         u_key = option_underlying_quote_key(symbol)
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"[ENTRY-BASELINE-RECONCILE] anchor resolve failed for {symbol}: {exc}")
-        return None, None, None
+        return None, None, None, False
     if not u_key or ":" not in u_key:
-        return None, None, None
+        return None, None, None, False
     u_exch, u_sym = u_key.split(":", 1)
 
     try:
@@ -319,13 +332,20 @@ async def _tr_resolve_option_underlying(
         # "30minute" -- the same interval EVERY existing caller of this
         # function in this codebase uses (routes/quote.py); no call site
         # anywhere uses a finer interval, so this stays consistent rather
-        # than introducing an unprecedented value.
+        # than introducing an unprecedented value. Kite's own adapter
+        # already rate-limits `historical_data()` via `_KITE_RATE_LIMITER`
+        # (`backend/brokers/adapters/kite.py`), so no extra throttling is
+        # added here.
         bars = await get_or_fetch_intraday(u_sym, u_exch, session_date, interval="30minute")
     except Exception as exc:  # noqa: BLE001
-        logger.debug(f"[ENTRY-BASELINE-RECONCILE] historical intraday fetch failed for {u_key}: {exc}")
-        return None, None, None
+        logger.warning(
+            f"[ENTRY-BASELINE-RECONCILE] historical intraday fetch RAISED for "
+            f"{u_key} -- treating as a transient broker/connection problem, "
+            f"not a definitive miss: {exc}"
+        )
+        return None, None, None, True
     if not bars:
-        return None, None, None
+        return None, None, None, False
 
     target_utc = trigger_ts.astimezone(timezone.utc) if trigger_ts.tzinfo else trigger_ts.replace(tzinfo=timezone.utc)
     try:
@@ -333,10 +353,10 @@ async def _tr_resolve_option_underlying(
         price = float(best.get("close") or 0.0)
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"[ENTRY-BASELINE-RECONCILE] bar selection failed for {u_key}: {exc}")
-        return None, None, None
+        return None, None, None, False
     if price <= 0:
-        return None, None, None
-    return u_exch.upper(), u_sym, price
+        return None, None, None, False
+    return u_exch.upper(), u_sym, price, False
 
 
 async def _tr_insert_row(**fields) -> None:
@@ -436,9 +456,10 @@ async def _tr_resolve_last_trade(
 async def _tr_resolve_underlying_for_kind(
     symbol: str, exchange: str, fill_price: float, last_ts_aware: datetime,
     as_of: date, stats: dict,
-) -> tuple[Optional[str], Optional[str], Optional[float]]:
+) -> tuple[Optional[str], Optional[str], Optional[float], bool]:
     """Routes to the futures-own-price convention or the historical
-    option-spot resolver, by the symbol's own parsed kind."""
+    option-spot resolver, by the symbol's own parsed kind. Returns
+    `(u_exch, u_sym, u_price, had_broker_error)`."""
     from backend.api.algo.derivatives import parse_tradingsymbol
     try:
         parsed = parse_tradingsymbol(symbol)
@@ -449,29 +470,36 @@ async def _tr_resolve_underlying_for_kind(
     if kind == "fut":
         # Same convention as entry_baseline.py's live path -- a future's
         # own traded price IS the underlying reference, no second fetch.
-        return exchange.upper() or None, symbol, fill_price
+        return exchange.upper() or None, symbol, fill_price, False
     if kind == "opt":
-        u_exch, u_sym, u_price = await _tr_resolve_option_underlying(symbol, last_ts_aware, as_of)
-        if u_price is None:
+        u_exch, u_sym, u_price, had_error = await _tr_resolve_option_underlying(symbol, last_ts_aware, as_of)
+        if u_price is None and not had_error:
             stats["degraded_no_spot"] += 1
-        return u_exch, u_sym, u_price
-    return None, None, None
+        return u_exch, u_sym, u_price, had_error
+    return None, None, None, False
 
 
 async def _tr_process_leg_transition(
     session, leg: dict, as_of: date, prev_state: dict, stats: dict,
-) -> None:
+) -> bool:
     """One `TimelineFrame.changed_legs` entry -> at most one inserted
     `fo_entry_baselines` row. Never raises -- every failure degrades to
     a `stats[...] += 1` bump and a log line, exactly like every other
     best-effort function in this module/its live-path sibling. Kept as
     a flat sequence of guard checks -- the real branching lives in
-    `_tr_resolve_last_trade()` / `_tr_resolve_underlying_for_kind()`."""
+    `_tr_resolve_last_trade()` / `_tr_resolve_underlying_for_kind()`.
+
+    Returns `had_broker_error` -- True ONLY when the historical spot
+    fetch itself raised (a transient broker/connection problem, e.g. the
+    Kite token-rollover window). The caller uses this to avoid advancing
+    past this leg's own day, so a transient outage never gets baked in
+    as a permanent null-spot row -- see `_tr_resolve_option_underlying()`'s
+    own docstring."""
     account = str(leg.get("account") or "")
     symbol = str(leg.get("symbol") or "").upper()
     exchange = str(leg.get("exchange") or "")
     if not account or not symbol:
-        return
+        return False
 
     curr_qty = int(leg.get("qty") or 0)
     prev_qty = int(prev_state.get((account, symbol)) or 0)
@@ -481,22 +509,28 @@ async def _tr_process_leg_transition(
         # devolvement-driven cost-basis rebase) -- nothing to anchor a
         # fill price to.
         stats["skipped_zero_delta"] += 1
-        return
+        return False
 
     if await _tr_row_already_exists(session, account, symbol, as_of):
         stats["skipped_existing"] += 1
-        return
+        return False
 
     resolved = await _tr_resolve_last_trade(session, account, symbol, as_of, stats)
     if resolved is None:
-        return
+        return False
     last_ts_aware, fill_price, last_trade_id = resolved
 
     side = "BUY" if delta > 0 else "SELL"
     quantity = abs(delta)
-    u_exch, u_sym, u_price = await _tr_resolve_underlying_for_kind(
+    u_exch, u_sym, u_price, had_error = await _tr_resolve_underlying_for_kind(
         symbol, exchange, fill_price, last_ts_aware, as_of, stats,
     )
+    if had_error:
+        # Do NOT insert a degraded row for a transient broker failure --
+        # leave this transition entirely unreconciled this run so a
+        # later, healthy run gets a real chance to resolve its spot.
+        stats["deferred_broker_error"] += 1
+        return True
 
     try:
         await _tr_insert_row(
@@ -519,21 +553,35 @@ async def _tr_process_leg_transition(
         stats["inserted"] += 1
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[ENTRY-BASELINE-RECONCILE] insert failed for {account}/{symbol}/{as_of}: {exc}")
+    return False
 
 
 async def _tr_process_window(
     session, kite_accounts: list[str], root: str, start: date, end: date,
     budget: list[int], stats: dict,
-) -> bool:
+) -> "tuple[bool, Optional[date]]":
     """One `reconstruct_position_timeline()` call's worth of transitions.
-    Returns True iff the window was fully considered (so the caller may
-    advance the resume cursor past `end`) -- False on a hard failure
-    (never expected given the window-size bound, but defended anyway) or
-    once `budget` runs out mid-window (so the SAME window is retried
-    next run; every already-inserted/already-skipped candidate in it is
-    naturally a cheap no-op on retry via the existing-row check and the
-    `ON CONFLICT (reconcile_key)` guard, so re-visiting it is safe, just
-    not free)."""
+
+    Returns `(ok, safe_through)`. `safe_through` is the `as_of` of the
+    LAST frame that was FULLY processed with no budget exhaustion and no
+    broker error mid-frame -- the caller advances the resume cursor only
+    that far, never blindly to `end`. This is deliberately NOT
+    "all-or-nothing per window": a 25-day window can hold several real
+    transition days, and advancing the cursor only past the genuinely
+    safe prefix means
+      (a) a budget-exhausted run still makes guaranteed forward progress
+          (fixes a real stall: charging budget per-LEG but only ever
+          advancing per-WINDOW meant a root with more changed legs than
+          one run's budget could never complete, and -- since roots
+          share one budget in sorted order -- would starve every root
+          after it, every run, forever); and
+      (b) a transient broker outage on one day's option-spot fetch
+          doesn't retroactively block re-trying that SAME day later,
+          while still keeping whatever came before it genuinely done.
+
+    `ok=False` only on a hard failure (`FrameCapExceeded`, never expected
+    given the window-size bound but defended anyway, or an unexpected
+    exception) -- `safe_through` is then always `None` too."""
     from backend.api.algo.payoff_clip import (
         reconstruct_position_timeline, FrameCapExceeded,
     )
@@ -545,26 +593,35 @@ async def _tr_process_window(
             f"[ENTRY-BASELINE-RECONCILE] root={root} {start}..{end}: "
             f"{exc} -- leaving cursor unmoved, will retry"
         )
-        return False
+        return False, None
     except ValueError as exc:
         logger.warning(f"[ENTRY-BASELINE-RECONCILE] root={root} {start}..{end}: bad range ({exc}) -- skipping")
-        return True
+        return True, end
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[ENTRY-BASELINE-RECONCILE] root={root} {start}..{end} failed: {exc}")
-        return False
+        return False, None
 
     history = _tr_build_qty_history(frames)
+    safe_through: Optional[date] = None
     for idx, fr in enumerate(frames):
         if fr.event_type == "seed" or not fr.changed_legs:
+            safe_through = fr.as_of
             continue
         prev_state = history[idx]
+        frame_had_error = False
+        budget_exhausted = False
         for leg in fr.changed_legs:
             if budget[0] <= 0:
-                return False
+                budget_exhausted = True
+                break
             budget[0] -= 1
             stats["transitions_considered"] += 1
-            await _tr_process_leg_transition(session, leg, fr.as_of, prev_state, stats)
-    return True
+            if await _tr_process_leg_transition(session, leg, fr.as_of, prev_state, stats):
+                frame_had_error = True
+        if budget_exhausted or frame_had_error:
+            return True, safe_through
+        safe_through = fr.as_of
+    return True, safe_through
 
 
 async def _tr_process_root(
@@ -589,11 +646,22 @@ async def _tr_process_root(
 
     while budget[0] > 0 and window_start is not None and window_start <= yesterday:
         window_end = min(window_start + timedelta(days=_WINDOW_DAYS - 1), yesterday)
-        ok = await _tr_process_window(session, kite_accounts, root, window_start, window_end, budget, stats)
+        ok, safe_through = await _tr_process_window(session, kite_accounts, root, window_start, window_end, budget, stats)
         if not ok:
             break
-        await _tr_write_cursor(root, window_end)
         stats["windows_processed"] += 1
+        if safe_through is None:
+            # Nothing in this window was safely completed (budget
+            # exhausted or a broker error on the very first real frame) --
+            # leave the cursor unmoved, retry the SAME window next run.
+            break
+        await _tr_write_cursor(root, safe_through)
+        if safe_through < window_end:
+            # Made partial progress (budget ran out or a broker error hit
+            # mid-window) -- stop here for THIS root this run rather than
+            # opening a second, later window while this one is still
+            # incomplete.
+            break
         window_start = window_end + timedelta(days=1)
 
 
@@ -611,6 +679,7 @@ async def run_entry_baseline_reconciliation(batch_size: int = DEFAULT_BATCH_SIZE
         "skipped_zero_delta": 0,
         "skipped_unregistered_account": 0,
         "degraded_no_spot": 0,
+        "deferred_broker_error": 0,
         "non_kite_accounts_skipped": 0,
         "roots_fully_caught_up": 0,
     }
