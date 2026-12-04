@@ -373,44 +373,83 @@ async def _tr_fetch_symbol_trades(
     return out
 
 
+async def _tr_probe_broker_health(probe_cache: dict, root: str, exchange: str) -> bool:
+    """Lazily probes, ONCE PER EXCHANGE per run (memoized in
+    `probe_cache`), whether the historical-data broker path is
+    genuinely healthy right now -- using THIS root's own CURRENT
+    front-month future (`symbol_resolver.list_active_futures()`,
+    always listed, always has real recent data when its own exchange
+    was open), so a date when a DIFFERENT exchange happened to be
+    closed can never produce a false positive for THIS one.
+
+    Verified (not assumed) before building this: `_get_today_token_map()`
+    (`routes/quote.py`) is lazily self-populating on a cold cache --
+    Tier 3 makes a real, synchronous `broker.instruments()` walk when
+    nothing is warm yet, it does NOT depend on the separate 08:30 IST
+    pre-warm task having already run. An EMPTY probe result at this
+    job's early run time is therefore real evidence of a genuine broker/
+    token problem, not a cache-timing artifact -- the opposite of what
+    an earlier draft of this function assumed before this was checked.
+
+    Returns True ("healthy", i.e. trust the real leg's own empty result
+    as a definitive miss) when the instruments cache itself is simply
+    cold for this root (`list_active_futures` returns `[]`) -- a
+    SEPARATE, already-handled degrade (a definitive miss), never
+    evidence of a broker outage, so this probe stays silent rather than
+    wrongly blaming the broker for it."""
+    if exchange in probe_cache:
+        return probe_cache[exchange]
+
+    healthy = True
+    try:
+        from backend.api.algo.symbol_resolver import list_active_futures
+        from backend.shared.helpers.date_time_utils import timestamp_indian
+
+        futs = await list_active_futures(root, exchange, limit=1)
+        if futs:
+            from backend.api.persistence.intraday_store import get_or_fetch_intraday
+            probe_date = timestamp_indian().date() - timedelta(days=1)
+            bars = await get_or_fetch_intraday(
+                futs[0], exchange, probe_date, interval="30minute", bypass_cache=True,
+            )
+            healthy = bool(bars)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[ENTRY-BASELINE-RECONCILE] broker health probe failed for exchange={exchange}: {exc}")
+        healthy = False
+
+    probe_cache[exchange] = healthy
+    if not healthy:
+        logger.warning(
+            f"[ENTRY-BASELINE-RECONCILE] broker health probe FAILED for "
+            f"exchange={exchange} -- deferring every empty historical-data "
+            "result on this exchange for the rest of this run rather than "
+            "treating it as a definitive miss"
+        )
+    return healthy
+
+
 async def _tr_resolve_option_underlying(
     symbol: str, trigger_ts: datetime, session_date: date,
+    probe_cache: dict, root: str,
 ) -> tuple[Optional[str], Optional[str], Optional[float], bool]:
     """An option leg's HISTORICAL underlying anchor + spot AT the
     triggering trade's own timestamp. Returns `(u_exch, u_sym, u_price,
     had_broker_error)`. All-or-nothing on a DEFINITIVE miss (no anchor,
-    or a genuinely empty bar result) -- see module docstring's
-    "Historical underlying-spot resolution degrade" section for why no
-    coarser EOD-close fallback is added.
+    or a genuinely empty bar result CONFIRMED by `_tr_probe_broker_
+    health()`) -- see module docstring's "Historical underlying-spot
+    resolution degrade" section for why no coarser EOD-close fallback
+    is added.
 
-    `had_broker_error=True` ONLY when `get_or_fetch_intraday()` itself
-    RAISES, so a transient outage never bakes in as a permanent
-    null-spot row (the caller leaves the whole containing day
-    un-advanced on this signal, retried on a later, healthy run).
-
-    **CONFIRMED LIMITATION (post-review, not fixed):** verified against
-    `intraday_store.py`'s real implementation -- `IntradayStore._broker_
-    fetch()` and `_fetch_raw_intraday()` both wrap `broker.historical_
-    data()` in their OWN `try/except Exception: return []`/`None`, so
-    `get_or_fetch_intraday()` NEVER actually raises for a broker-side
-    failure (a Kite token-rollover/auth failure, a network error, a
-    rate-limit) in its current implementation -- `had_broker_error` is
-    therefore DEAD CODE for exactly the real-world risk it was built to
-    catch, and that risk instead degrades through the SAME definitive-
-    miss path as a genuinely cold/expired contract (null spot, inserted,
-    never retried). A run-level "is the broker/token actually healthy
-    right now" PROBE was considered as the real fix, and rejected for
-    this change: this job runs minutes after the 05:30 IST wake-up,
-    before the 08:30 IST instrument-cache warm this probe would need to
-    resolve a token via `_get_today_token_map()` -- an unverified-
-    reliable probe could make things WORSE by spuriously skipping the
-    ENTIRE run every single morning on a false positive, which is a
-    worse failure mode than the one being guarded against. This
-    try/except is kept as cheap defense-in-depth for a FUTURE change to
-    `get_or_fetch_intraday()`'s own error contract, but is NOT, today, a
-    real mitigation for the token-rollover risk -- mitigated today only
-    by `_task_holiday_refresh()`'s own best-effort proactive token
-    refresh at the SAME 05:30 IST wake-up (`background.py`)."""
+    `had_broker_error=True` when `get_or_fetch_intraday()` itself
+    RAISES (kept as cheap defense-in-depth; verified in practice this
+    never actually happens against the real `intraday_store.py`
+    implementation -- see that module's own docstrings), OR when the
+    leg's own empty-bars result is corroborated by a failing broker-
+    health probe (the REAL fix for the token-rollover/outage risk this
+    whole `had_broker_error` signal exists for). Either way, a
+    transient outage never bakes in as a permanent null-spot row -- the
+    caller leaves the whole containing day un-advanced, retried on a
+    later, healthy run."""
     from backend.api.algo.derivatives import option_underlying_quote_key
 
     try:
@@ -440,6 +479,9 @@ async def _tr_resolve_option_underlying(
         )
         return None, None, None, True
     if not bars:
+        healthy = await _tr_probe_broker_health(probe_cache, root, u_exch.upper())
+        if not healthy:
+            return None, None, None, True
         return None, None, None, False
 
     target_utc = trigger_ts.astimezone(timezone.utc) if trigger_ts.tzinfo else trigger_ts.replace(tzinfo=timezone.utc)
@@ -470,11 +512,17 @@ async def _tr_insert_row(**fields) -> None:
         await session.commit()
 
 
-async def _tr_row_already_exists(session, account: str, symbol: str, as_of: date) -> bool:
+async def _tr_row_already_exists(session, account: str, symbol: str, as_of: date) -> Optional[bool]:
     """Any source -- a row (live or reconcile) for this exact transition
     already exists; never double up the overlay for the same frame.
-    Fails toward "treat as existing" (skip) on a query error, never
-    toward a possible duplicate insert."""
+
+    Returns `True` (exists), `False` (doesn't), or `None` on a QUERY
+    ERROR -- `None` is a DEFER signal, distinct from both: a DB blip
+    here must never be silently treated as "safe to proceed" (risking a
+    duplicate -- though `ON CONFLICT (reconcile_key)` already prevents
+    one) NOR as a permanent "skip, nothing to do" (losing a genuinely
+    reconcilable transition forever). The caller advances past this
+    leg's day only once a real answer, not an error, is in hand."""
     try:
         from sqlalchemy import select
         from backend.api.models import FoEntryBaseline
@@ -488,42 +536,54 @@ async def _tr_row_already_exists(session, account: str, symbol: str, as_of: date
         )).first()
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[ENTRY-BASELINE-RECONCILE] existing-row check failed for {account}/{symbol}/{as_of}: {exc}")
-        return True
+        return None
     return existing is not None
 
 
 async def _tr_resolve_last_trade(
     session, account: str, symbol: str, as_of: date, stats: dict,
-) -> "tuple[datetime, float, Optional[str]] | None":
+) -> "tuple[Optional[tuple[datetime, float, Optional[str]]], bool]":
     """Finds the LAST contributing Kite tradebook trade for one
     (account, symbol, transition day), verifies its own session agrees
-    with `as_of`, and returns `(timestamp_aware_ist, price, trade_id)`
-    or `None` on any skip -- bumping the matching `stats[...]` counter
-    itself so `_tr_process_leg_transition` stays a flat sequence of
-    guard checks."""
+    with `as_of`, and returns `(resolved_or_None, had_error)` --
+    bumping the matching `stats[...]` counter itself so
+    `_tr_process_leg_transition` stays a flat sequence of guard checks.
+
+    `had_error=True` (a DEFER signal, never a permanent skip) covers
+    TWO genuinely environmental conditions, both fixed in this review
+    round: the account's own mask registration being momentarily
+    unavailable (belt-and-suspenders -- confirmed via a live
+    `ramboq_api` log grep that registration already agrees with the
+    Kite sync script's own masks for both tracked accounts today, so
+    this is defensive, not a known-live gap), and a tradebook query
+    itself raising (a DB blip, not a genuine "no trade exists" answer).
+    `had_error=False` with `resolved=None` means a real, permanent skip
+    (zero-fill-price, session mismatch, or a genuine absence of any
+    tradebook trade -- settlement/devolvement with nothing to attribute
+    to a real trade)."""
     from backend.shared.helpers.utils import mask_account, is_account_registered
 
     if not is_account_registered(account):
         logger.warning(
             f"[ENTRY-BASELINE-RECONCILE] {account} not in the live mask "
             f"registry -- its mask cannot be proven unique, so tradebook "
-            f"attribution is skipped for {symbol} on {as_of}."
+            f"attribution is deferred for {symbol} on {as_of}."
         )
         stats["skipped_unregistered_account"] += 1
-        return None
+        return None, True
     masked = mask_account(account)
 
     try:
         trades = await _tr_fetch_symbol_trades(session, masked, symbol, as_of)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[ENTRY-BASELINE-RECONCILE] tradebook lookup failed for {account}/{symbol}/{as_of}: {exc}")
-        return None
+        return None, True
     if not trades:
         # Settlement/devolvement/expiry-forced change with no real
         # tradebook trade -- not a tradebook-backed transition at all.
         # Correctly, permanently un-reconcilable from this source.
         stats["skipped_no_trade"] += 1
-        return None
+        return None, False
 
     from backend.api.algo.payoff_clip import _coerce_aware_ist
     last_ts, last_price, last_trade_id = max(trades, key=lambda t: _coerce_aware_ist(t[0]))
@@ -539,18 +599,18 @@ async def _tr_resolve_last_trade(
             "self-inconsistent row."
         )
         stats["skipped_session_mismatch"] += 1
-        return None
+        return None, False
 
     fill_price = float(last_price or 0.0)
     if fill_price <= 0:
         stats["skipped_no_trade"] += 1
-        return None
-    return last_ts_aware, fill_price, last_trade_id
+        return None, False
+    return (last_ts_aware, fill_price, last_trade_id), False
 
 
 async def _tr_resolve_underlying_for_kind(
     symbol: str, exchange: str, fill_price: float, last_ts_aware: datetime,
-    as_of: date, stats: dict,
+    as_of: date, stats: dict, probe_cache: dict, root: str,
 ) -> tuple[Optional[str], Optional[str], Optional[float], bool]:
     """Routes to the futures-own-price convention or the historical
     option-spot resolver, by the symbol's own parsed kind. Returns
@@ -567,7 +627,9 @@ async def _tr_resolve_underlying_for_kind(
         # own traded price IS the underlying reference, no second fetch.
         return exchange.upper() or None, symbol, fill_price, False
     if kind == "opt":
-        u_exch, u_sym, u_price, had_error = await _tr_resolve_option_underlying(symbol, last_ts_aware, as_of)
+        u_exch, u_sym, u_price, had_error = await _tr_resolve_option_underlying(
+            symbol, last_ts_aware, as_of, probe_cache, root,
+        )
         if u_price is None and not had_error:
             stats["degraded_no_spot"] += 1
         return u_exch, u_sym, u_price, had_error
@@ -576,6 +638,7 @@ async def _tr_resolve_underlying_for_kind(
 
 async def _tr_process_leg_transition(
     session, leg: dict, as_of: date, prev_state: dict, stats: dict,
+    probe_cache: dict, root: str,
 ) -> bool:
     """One `TimelineFrame.changed_legs` entry -> at most one inserted
     `fo_entry_baselines` row. Never raises -- every failure degrades to
@@ -584,12 +647,15 @@ async def _tr_process_leg_transition(
     a flat sequence of guard checks -- the real branching lives in
     `_tr_resolve_last_trade()` / `_tr_resolve_underlying_for_kind()`.
 
-    Returns `had_broker_error` -- True ONLY when the historical spot
-    fetch itself raised (a transient broker/connection problem, e.g. the
-    Kite token-rollover window). The caller uses this to avoid advancing
-    past this leg's own day, so a transient outage never gets baked in
-    as a permanent null-spot row -- see `_tr_resolve_option_underlying()`'s
-    own docstring."""
+    Returns `had_broker_error` -- True on a genuinely ENVIRONMENTAL
+    condition (an "existing row?" or tradebook-lookup DB query raising,
+    an account's registration being momentarily unavailable, the
+    historical spot fetch raising, or a failing broker-health probe).
+    The caller uses this to avoid advancing past this leg's own day, so
+    a transient condition never gets baked in as a permanent skip or a
+    permanent null-spot row -- see `_tr_row_already_exists()` /
+    `_tr_resolve_last_trade()` / `_tr_resolve_option_underlying()`'s own
+    docstrings."""
     account = str(leg.get("account") or "")
     symbol = str(leg.get("symbol") or "").upper()
     exchange = str(leg.get("exchange") or "")
@@ -606,11 +672,18 @@ async def _tr_process_leg_transition(
         stats["skipped_zero_delta"] += 1
         return False
 
-    if await _tr_row_already_exists(session, account, symbol, as_of):
+    existing = await _tr_row_already_exists(session, account, symbol, as_of)
+    if existing is None:
+        stats["deferred_broker_error"] += 1
+        return True
+    if existing:
         stats["skipped_existing"] += 1
         return False
 
-    resolved = await _tr_resolve_last_trade(session, account, symbol, as_of, stats)
+    resolved, had_lookup_error = await _tr_resolve_last_trade(session, account, symbol, as_of, stats)
+    if had_lookup_error:
+        stats["deferred_broker_error"] += 1
+        return True
     if resolved is None:
         return False
     last_ts_aware, fill_price, last_trade_id = resolved
@@ -618,7 +691,7 @@ async def _tr_process_leg_transition(
     side = "BUY" if delta > 0 else "SELL"
     quantity = abs(delta)
     u_exch, u_sym, u_price, had_error = await _tr_resolve_underlying_for_kind(
-        symbol, exchange, fill_price, last_ts_aware, as_of, stats,
+        symbol, exchange, fill_price, last_ts_aware, as_of, stats, probe_cache, root,
     )
     if had_error:
         # Do NOT insert a degraded row for a transient broker failure --
@@ -653,7 +726,7 @@ async def _tr_process_leg_transition(
 
 async def _tr_process_window(
     session, kite_accounts: list[str], root: str, start: date, end: date,
-    budget: list[int], stats: dict,
+    budget: list[int], stats: dict, probe_cache: dict,
 ) -> "tuple[bool, Optional[date]]":
     """One `reconstruct_position_timeline()` call's worth of transitions.
 
@@ -731,7 +804,7 @@ async def _tr_process_window(
         for leg in fr.changed_legs:
             budget[0] -= 1
             stats["transitions_considered"] += 1
-            if await _tr_process_leg_transition(session, leg, fr.as_of, prev_state, stats):
+            if await _tr_process_leg_transition(session, leg, fr.as_of, prev_state, stats, probe_cache, root):
                 frame_had_error = True
         if frame_had_error:
             return True, last_done
@@ -744,7 +817,7 @@ async def _tr_process_window(
 
 async def _tr_process_root(
     session, kite_accounts: list[str], root: str, yesterday: date,
-    budget: list[int], stats: dict,
+    budget: list[int], stats: dict, probe_cache: dict,
 ) -> None:
     cursor = _tr_read_cursor(root)
     if cursor is not None and cursor >= yesterday:
@@ -764,7 +837,9 @@ async def _tr_process_root(
 
     while budget[0] > 0 and window_start is not None and window_start <= yesterday:
         window_end = min(window_start + timedelta(days=_WINDOW_DAYS - 1), yesterday)
-        ok, safe_through = await _tr_process_window(session, kite_accounts, root, window_start, window_end, budget, stats)
+        ok, safe_through = await _tr_process_window(
+            session, kite_accounts, root, window_start, window_end, budget, stats, probe_cache,
+        )
         if not ok:
             break
         stats["windows_processed"] += 1
@@ -856,11 +931,14 @@ async def run_entry_baseline_reconciliation(batch_size: int = DEFAULT_BATCH_SIZE
                 return stats
             yesterday = min(yesterday, synced_through)
 
+            # Memoized once per RUN, keyed by exchange -- see
+            # `_tr_probe_broker_health()`'s own docstring.
+            probe_cache: dict = {}
             budget = [int(batch_size)]
             for root in roots:
                 if budget[0] <= 0:
                     break
-                await _tr_process_root(session, kite_accounts, root, yesterday, budget, stats)
+                await _tr_process_root(session, kite_accounts, root, yesterday, budget, stats, probe_cache)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[ENTRY-BASELINE-RECONCILE] run failed: {exc}")
 

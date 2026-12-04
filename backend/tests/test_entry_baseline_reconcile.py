@@ -303,7 +303,7 @@ class TestProcessLegTransition:
             async with rc_session_factory() as session:
                 await tr._tr_process_leg_transition(
                     session, {"account": "ZG0790", "symbol": "X26DECFUT", "exchange": "MCX", "qty": 50},
-                    date(2026, 12, 1), {("ZG0790", "X26DECFUT"): 50}, stats,
+                    date(2026, 12, 1), {("ZG0790", "X26DECFUT"): 50}, stats, {}, "X",
                 )
         assert stats["skipped_zero_delta"] == 1
         assert await _rows(rc_session_factory) == []
@@ -322,7 +322,7 @@ class TestProcessLegTransition:
             async with rc_session_factory() as session:
                 await tr._tr_process_leg_transition(
                     session, {"account": "ZG0790", "symbol": "X26DECFUT", "exchange": "MCX", "qty": 50},
-                    date(2026, 12, 1), {}, stats,
+                    date(2026, 12, 1), {}, stats, {}, "X",
                 )
         assert stats["skipped_existing"] == 1
         assert len(await _rows(rc_session_factory)) == 1
@@ -333,7 +333,7 @@ class TestProcessLegTransition:
             async with rc_session_factory() as session:
                 await tr._tr_process_leg_transition(
                     session, {"account": "ZG0790", "symbol": "X26DECFUT", "exchange": "MCX", "qty": 0},
-                    date(2026, 12, 1), {("ZG0790", "X26DECFUT"): 50}, stats,
+                    date(2026, 12, 1), {("ZG0790", "X26DECFUT"): 50}, stats, {}, "X",
                 )
         assert stats["skipped_no_trade"] == 1
         assert await _rows(rc_session_factory) == []
@@ -347,7 +347,7 @@ class TestProcessLegTransition:
             async with rc_session_factory() as session:
                 await tr._tr_process_leg_transition(
                     session, {"account": "ZG0790", "symbol": "X26DECFUT", "exchange": "MCX", "qty": 50},
-                    date(2026, 12, 1), {}, stats,
+                    date(2026, 12, 1), {}, stats, {}, "X",
                 )
         assert stats["skipped_unregistered_account"] == 1
         assert await _rows(rc_session_factory) == []
@@ -366,7 +366,7 @@ class TestProcessLegTransition:
                 await tr._tr_process_leg_transition(
                     session,
                     {"account": "ZG0790", "symbol": "GOLD26DECFUT", "exchange": "MCX", "qty": 50},
-                    date(2026, 12, 1), {("ZG0790", "GOLD26DECFUT"): 0}, stats,
+                    date(2026, 12, 1), {("ZG0790", "GOLD26DECFUT"): 0}, stats, {}, "GOLD",
                 )
         fetch.assert_not_called()
         rows = await _rows(rc_session_factory)
@@ -406,7 +406,7 @@ class TestProcessLegTransition:
                 await tr._tr_process_leg_transition(
                     session,
                     {"account": "ZG0790", "symbol": "GOLD26DEC126000CE", "exchange": "MCX", "qty": 1},
-                    date(2026, 12, 1), {("ZG0790", "GOLD26DEC126000CE"): 0}, stats,
+                    date(2026, 12, 1), {("ZG0790", "GOLD26DEC126000CE"): 0}, stats, {}, "GOLD",
                 )
         rows = await _rows(rc_session_factory)
         assert len(rows) == 1
@@ -433,12 +433,17 @@ class TestProcessLegTransition:
              patch("backend.api.persistence.intraday_store.get_or_fetch_intraday",
                    new=AsyncMock(return_value=[])), \
              patch("backend.api.algo.derivatives.option_underlying_quote_key",
-                   return_value="MCX:GOLD26DECFUT"):
+                   return_value="MCX:GOLD26DECFUT"), \
+             patch("backend.api.algo.symbol_resolver.list_active_futures",
+                   new=AsyncMock(return_value=[])):
+            # list_active_futures=[] -- the broker-health probe stays
+            # silent (an instruments-cache-cold condition, never evidence
+            # of a broker outage), so this stays a genuine, definitive miss.
             async with rc_session_factory() as session:
                 await tr._tr_process_leg_transition(
                     session,
                     {"account": "ZG0790", "symbol": "GOLD26DEC126000CE", "exchange": "MCX", "qty": 1},
-                    date(2026, 12, 1), {("ZG0790", "GOLD26DEC126000CE"): 0}, stats,
+                    date(2026, 12, 1), {("ZG0790", "GOLD26DEC126000CE"): 0}, stats, {}, "GOLD",
                 )
         rows = await _rows(rc_session_factory)
         assert len(rows) == 1
@@ -473,7 +478,7 @@ class TestProcessLegTransition:
                 had_error = await tr._tr_process_leg_transition(
                     session,
                     {"account": "ZG0790", "symbol": "GOLD26DEC126000CE", "exchange": "MCX", "qty": 1},
-                    date(2026, 12, 1), {("ZG0790", "GOLD26DEC126000CE"): 0}, stats,
+                    date(2026, 12, 1), {("ZG0790", "GOLD26DEC126000CE"): 0}, stats, {}, "GOLD",
                 )
         assert had_error is True
         assert await _rows(rc_session_factory) == []
@@ -497,12 +502,14 @@ class TestProcessLegTransition:
              patch("backend.api.persistence.intraday_store.get_or_fetch_intraday",
                    new=AsyncMock(return_value=[])), \
              patch("backend.api.algo.derivatives.option_underlying_quote_key",
-                   return_value="MCX:GOLDM26NOVFUT"):
+                   return_value="MCX:GOLDM26NOVFUT"), \
+             patch("backend.api.algo.symbol_resolver.list_active_futures",
+                   new=AsyncMock(return_value=[])):
             async with rc_session_factory() as session:
                 await tr._tr_process_leg_transition(
                     session,
                     {"account": "ZG0790", "symbol": "GOLDM26NOV124000CE", "exchange": "MCX", "qty": 1},
-                    date(2026, 11, 27), {("ZG0790", "GOLDM26NOV124000CE"): 0}, stats,
+                    date(2026, 11, 27), {("ZG0790", "GOLDM26NOV124000CE"): 0}, stats, {}, "GOLDM",
                 )
         assert stats["skipped_session_mismatch"] == 0
         rows = await _rows(rc_session_factory)
@@ -524,7 +531,7 @@ class TestProcessLegTransition:
                 await tr._tr_process_leg_transition(
                     session,
                     {"account": "ZG0790", "symbol": "GOLD26DECFUT", "exchange": "MCX", "qty": 20},
-                    date(2026, 12, 1), {("ZG0790", "GOLD26DECFUT"): 50}, stats,
+                    date(2026, 12, 1), {("ZG0790", "GOLD26DECFUT"): 50}, stats, {}, "GOLD",
                 )
         rows = await _rows(rc_session_factory)
         assert len(rows) == 1
@@ -539,6 +546,159 @@ def _fresh_stats() -> dict:
         "skipped_zero_delta": 0, "skipped_unregistered_account": 0,
         "degraded_no_spot": 0, "deferred_broker_error": 0,
     }
+
+
+# ---------------------------------------------------------------------------
+# Environmental conditions defer (never permanently skip) -- post-review fix
+# ---------------------------------------------------------------------------
+
+class TestEnvironmentalConditionsDefer:
+    async def test_existing_row_check_raising_defers_rather_than_skips(self, rc_session_factory):
+        """A DB blip on the existing-row check must never be treated as
+        either 'safe to proceed' or 'permanently done' -- it defers."""
+        stats = _fresh_stats()
+        with _patch_async_session(rc_session_factory), _registry_patch({"ZG0790": "Z1####"}):
+            async with rc_session_factory() as session:
+                with patch.object(session, "execute", side_effect=RuntimeError("db blip")):
+                    had_error = await tr._tr_process_leg_transition(
+                        session,
+                        {"account": "ZG0790", "symbol": "GOLD26DECFUT", "exchange": "MCX", "qty": 50},
+                        date(2026, 12, 1), {("ZG0790", "GOLD26DECFUT"): 0}, stats, {}, "GOLD",
+                    )
+        assert had_error is True
+        assert stats["deferred_broker_error"] == 1
+        assert stats["skipped_existing"] == 0
+        assert await _rows(rc_session_factory) == []
+
+    async def test_tradebook_lookup_raising_defers_rather_than_skips(self, rc_session_factory):
+        """A DB blip on the tradebook lookup itself must defer, never be
+        recorded as a genuine 'no trade exists' (settlement-only) answer."""
+        stats = _fresh_stats()
+        with _patch_async_session(rc_session_factory), _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.api.algo.entry_baseline_reconcile._tr_fetch_symbol_trades",
+                   new=AsyncMock(side_effect=RuntimeError("db blip"))):
+            async with rc_session_factory() as session:
+                had_error = await tr._tr_process_leg_transition(
+                    session,
+                    {"account": "ZG0790", "symbol": "GOLD26DECFUT", "exchange": "MCX", "qty": 50},
+                    date(2026, 12, 1), {("ZG0790", "GOLD26DECFUT"): 0}, stats, {}, "GOLD",
+                )
+        assert had_error is True
+        assert stats["deferred_broker_error"] == 1
+        assert stats["skipped_no_trade"] == 0
+        assert await _rows(rc_session_factory) == []
+
+    async def test_unregistered_account_also_defers_belt_and_suspenders(self, rc_session_factory):
+        """Registration absence is treated as a defer too (confirmed via
+        live log evidence that registration already agrees with the Kite
+        sync script's own masks for both tracked accounts today -- this
+        is defense-in-depth, not a known-live gap)."""
+        stats = _fresh_stats()
+        with _patch_async_session(rc_session_factory):
+            async with rc_session_factory() as session:
+                had_error = await tr._tr_process_leg_transition(
+                    session,
+                    {"account": "ZG0790", "symbol": "GOLD26DECFUT", "exchange": "MCX", "qty": 50},
+                    date(2026, 12, 1), {}, stats, {}, "GOLD",
+                )
+        assert had_error is True
+        assert stats["skipped_unregistered_account"] == 1
+        assert stats["deferred_broker_error"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Broker-health probe -- the real fix for the token-rollover risk
+# ---------------------------------------------------------------------------
+
+class TestBrokerHealthProbe:
+    async def test_probe_confirms_unhealthy_defers_rather_than_null_spot_insert(self, rc_session_factory):
+        """Empty bars for the real leg AND an empty probe result (the
+        front-month future ALSO has no data) -- genuine evidence of a
+        broker outage, not a definitive miss. Must defer, never insert."""
+        exec_ts = datetime(2026, 12, 1, 9, 45, tzinfo=timezone.utc)
+        await _tradebook_row(
+            rc_session_factory, account_masked="Z1####", symbol="GOLD26DEC126000CE",
+            trade_date=date(2026, 12, 1), exec_time=exec_ts, price=234.5,
+            trade_id="T2", symbol_root="GOLD", instrument_type="option",
+        )
+        stats = _fresh_stats()
+        with _patch_async_session(rc_session_factory), _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.api.persistence.intraday_store.get_or_fetch_intraday",
+                   new=AsyncMock(return_value=[])), \
+             patch("backend.api.algo.derivatives.option_underlying_quote_key",
+                   return_value="MCX:GOLD26DECFUT"), \
+             patch("backend.api.algo.symbol_resolver.list_active_futures",
+                   new=AsyncMock(return_value=["GOLD26DECFUT"])):
+            async with rc_session_factory() as session:
+                had_error = await tr._tr_process_leg_transition(
+                    session,
+                    {"account": "ZG0790", "symbol": "GOLD26DEC126000CE", "exchange": "MCX", "qty": 1},
+                    date(2026, 12, 1), {("ZG0790", "GOLD26DEC126000CE"): 0}, stats, {}, "GOLD",
+                )
+        assert had_error is True
+        assert stats["inserted"] == 0
+        assert stats["degraded_no_spot"] == 0
+        assert stats["deferred_broker_error"] == 1
+        assert await _rows(rc_session_factory) == []
+
+    async def test_probe_confirms_healthy_proceeds_with_null_spot_insert(self, rc_session_factory):
+        """Empty bars for the real leg, but the probe's OWN front-month
+        future genuinely has data -- the broker is healthy, so the
+        leg's own empty result is a real, definitive miss (e.g. an
+        expired/rolled contract) and the null-spot row is inserted."""
+        exec_ts = datetime(2026, 12, 1, 9, 45, tzinfo=timezone.utc)
+        await _tradebook_row(
+            rc_session_factory, account_masked="Z1####", symbol="GOLD26DEC126000CE",
+            trade_date=date(2026, 12, 1), exec_time=exec_ts, price=234.5,
+            trade_id="T2", symbol_root="GOLD", instrument_type="option",
+        )
+        probe_bars = [{"bar_ts": "2026-12-02T09:30:00+00:00", "open": 1, "high": 1, "low": 1, "close": 127000.0, "volume": 1}]
+        call_log: list = []
+
+        async def fake_fetch(sym, exch, on_date, **kw):
+            call_log.append((sym, exch, on_date))
+            if sym == "GOLD26DEC126000CE" or on_date == date(2026, 12, 1):
+                return []
+            return probe_bars
+
+        stats = _fresh_stats()
+        with _patch_async_session(rc_session_factory), _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.api.persistence.intraday_store.get_or_fetch_intraday", new=fake_fetch), \
+             patch("backend.api.algo.derivatives.option_underlying_quote_key",
+                   return_value="MCX:GOLD26DECFUT"), \
+             patch("backend.api.algo.symbol_resolver.list_active_futures",
+                   new=AsyncMock(return_value=["GOLD26DECFUT"])):
+            async with rc_session_factory() as session:
+                had_error = await tr._tr_process_leg_transition(
+                    session,
+                    {"account": "ZG0790", "symbol": "GOLD26DEC126000CE", "exchange": "MCX", "qty": 1},
+                    date(2026, 12, 1), {("ZG0790", "GOLD26DEC126000CE"): 0}, stats, {}, "GOLD",
+                )
+        assert had_error is False
+        assert stats["inserted"] == 1
+        assert stats["degraded_no_spot"] == 1
+        rows = await _rows(rc_session_factory)
+        assert rows[0].underlying_price is None
+        # The probe really ran a SECOND fetch (the front-month future).
+        assert len(call_log) == 2
+
+    async def test_probe_is_memoized_once_per_exchange_per_run(self, rc_session_factory):
+        """Two legs needing a probe on the SAME exchange must only
+        trigger ONE real probe call -- the second reuses the cached
+        verdict."""
+        probe_calls: list = []
+
+        async def fake_list_active_futures(root, exchange, limit=1):
+            probe_calls.append((root, exchange))
+            return []  # instruments cache cold -- probe stays silent (healthy=True)
+
+        probe_cache: dict = {}
+        with patch("backend.api.algo.symbol_resolver.list_active_futures", new=fake_list_active_futures):
+            healthy1 = await tr._tr_probe_broker_health(probe_cache, "GOLD", "MCX")
+            healthy2 = await tr._tr_probe_broker_health(probe_cache, "SILVER", "MCX")
+        assert healthy1 is True
+        assert healthy2 is True
+        assert len(probe_calls) == 1  # memoized by exchange, not re-run for a second root
 
 
 # ---------------------------------------------------------------------------
@@ -599,7 +759,7 @@ class TestCursorAndPacing:
         stats = {"roots_fully_caught_up": 0}
         with patch("backend.shared.helpers.settings.get_string", return_value=yesterday.isoformat()):
             async with rc_session_factory() as session:
-                await tr._tr_process_root(session, ["ZG0790"], "GOLD", yesterday, [80], stats)
+                await tr._tr_process_root(session, ["ZG0790"], "GOLD", yesterday, [80], stats, {})
         assert stats["roots_fully_caught_up"] == 1
 
     async def test_batch_budget_caps_transitions_considered_per_run(self, rc_session_factory):
@@ -614,13 +774,13 @@ class TestCursorAndPacing:
         ])
         stats = _fresh_stats()
         stats["windows_processed"] = 0
-        with _patch_async_session(rc_session_factory), \
+        with _patch_async_session(rc_session_factory), _registry_patch({"ZG0790": "Z1####"}), \
              patch("backend.shared.helpers.settings.get_string", return_value=""), \
              patch("backend.shared.helpers.settings.set_string", new=AsyncMock()) as set_mock:
             async with rc_session_factory() as session:
                 budget = [1]
                 await tr._tr_process_root(
-                    session, ["ZG0790"], "GOLD", date(2026, 11, 10), budget, stats,
+                    session, ["ZG0790"], "GOLD", date(2026, 11, 10), budget, stats, {},
                 )
         assert stats["transitions_considered"] == 1
         set_mock.assert_awaited_once()
@@ -641,7 +801,7 @@ class TestCursorAndPacing:
         ])
         stats = _fresh_stats()
         stats["windows_processed"] = 0
-        with _patch_async_session(rc_session_factory), \
+        with _patch_async_session(rc_session_factory), _registry_patch({"ZG0790": "Z1####"}), \
              patch("backend.shared.helpers.settings.get_string", return_value=""), \
              patch("backend.shared.helpers.settings.set_string", new=AsyncMock()) as set_mock:
             async with rc_session_factory() as session:
@@ -649,7 +809,7 @@ class TestCursorAndPacing:
                 # and Nov 4) complete, but not the third (Nov 6).
                 budget = [2]
                 await tr._tr_process_root(
-                    session, ["ZG0790"], "GOLD", date(2026, 11, 10), budget, stats,
+                    session, ["ZG0790"], "GOLD", date(2026, 11, 10), budget, stats, {},
                 )
         assert stats["transitions_considered"] == 2
         set_mock.assert_awaited_once()
@@ -663,13 +823,13 @@ class TestCursorAndPacing:
         ])
         stats = _fresh_stats()
         stats["windows_processed"] = 0
-        with _patch_async_session(rc_session_factory), \
+        with _patch_async_session(rc_session_factory), _registry_patch({"ZG0790": "Z1####"}), \
              patch("backend.shared.helpers.settings.get_string", return_value=""), \
              patch("backend.shared.helpers.settings.set_string", new=AsyncMock()) as set_mock:
             async with rc_session_factory() as session:
                 budget = [80]
                 await tr._tr_process_root(
-                    session, ["ZG0790"], "GOLD", date(2026, 11, 10), budget, stats,
+                    session, ["ZG0790"], "GOLD", date(2026, 11, 10), budget, stats, {},
                 )
         assert stats["transitions_considered"] == 2  # both real change-days visited
         assert set_mock.await_count >= 1
@@ -792,7 +952,7 @@ class TestFrameCapExceededHandling:
             async with rc_session_factory() as session:
                 ok, safe_through = await tr._tr_process_window(
                     session, ["ZG0790"], "GOLD", date(2026, 11, 1), date(2026, 11, 25),
-                    budget, stats,
+                    budget, stats, {},
                 )
         assert ok is False
         assert safe_through is None
