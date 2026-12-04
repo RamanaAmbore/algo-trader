@@ -1414,8 +1414,15 @@ def _build_frame_figure(payload: dict, *, masked_account: str, underlying: str):
     _draw_spot_marker(ax, payload)
     _style_axes(ax, payload, underlying=underlying, masked_account=masked_account)
 
+    # `rect` reserves the SAME bottom band unconditionally, whether or
+    # not this particular frame has a transition leg to show there
+    # (e.g. the 'seed' frame, which always has `changed_legs == []`) --
+    # a conditional rect here would make the plot area a different
+    # height on the seed frame vs every frame after it, a visible jump
+    # at the first cut that would directly contradict `_OVERLAY_BAND`'s
+    # own "FIXED regardless of how many rows" docstring above.
     rows = payload.get("transition_legs") or []
-    fig.tight_layout(rect=(0, _OVERLAY_BAND if rows else 0.02, 1, 1))
+    fig.tight_layout(rect=(0, _OVERLAY_BAND, 1, 1))
     _draw_transition_overlay(fig, rows)
     return fig
 

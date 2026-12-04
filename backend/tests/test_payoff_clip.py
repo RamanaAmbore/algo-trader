@@ -1424,18 +1424,26 @@ class TestTransitionOverlayRendering:
         import matplotlib.text
 
         raw_account = "ZG0790"
+        leg_mask = mask_account(raw_account)
         legs = [{"account": raw_account, "symbol": "GOLD26DECFUT", "qty": 10,
                   "avg_cost": 125000.0, "ltp": 126000.0}]
         payload = pc.render_frame_curve(legs, changed_legs=[dict(legs[0])])
         payload["as_of"] = "2026-11-27"
         payload["event_type"] = "trade"
 
-        fig = pc._build_frame_figure(payload, masked_account=mask_account(raw_account), underlying="GOLD")
+        # Deliberately a DIFFERENT masked label for the title/legend
+        # (`masked_account` is a SEPARATE, caller-supplied display
+        # value for the whole clip -- see `routes/derivatives.py`'s
+        # joined multi-account label), so this test's presence check
+        # below cannot be satisfied by the title alone -- the leg's own
+        # mask can only come from the overlay row itself.
+        fig = pc._build_frame_figure(payload, masked_account="TITLE-DUMMY-ACCT", underlying="GOLD")
         texts = [t.get_text() for t in fig.findobj(matplotlib.text.Text)]
         joined = "\n".join(texts)
+        overlay_line = next(t for t in texts if "GOLD26DECFUT" in t)
 
         assert raw_account not in joined
-        assert mask_account(raw_account) in joined
+        assert leg_mask in overlay_line
         assert "GOLD26DECFUT" in joined
         assert "BUY" in joined
         # qty is in CONTRACTS, never mislabelled as "lot" (see
@@ -1990,10 +1998,20 @@ class TestPayoffClipHandlerEndToEnd:
         from backend.api.algo.payoff_clip import TimelineFrame
 
         data = PayoffClipRequest(underlying="GOLD", accounts=["ZG0790", "ZJ6294"])
+        leg = {"account": "ZG0790", "symbol": "GOLD26DECFUT", "qty": -40,
+               "avg_cost": 125001.0, "exchange": "MCX", "ltp": 125000.0}
         frame = TimelineFrame(
             as_of=date(2026, 11, 27), event_type="settlement",
-            legs=[{"account": "ZG0790", "symbol": "GOLD26DECFUT", "qty": -40,
-                   "avg_cost": 125001.0, "exchange": "MCX", "ltp": 125000.0}],
+            legs=[leg],
+            # The only path that ever carries `changed_legs` from the
+            # reconstruction layer into `render_frame_curve()` is THIS
+            # route's own wiring (`curve = render_frame_curve(fr.legs,
+            # changed_legs=fr.changed_legs)`) -- a revert of that one
+            # keyword argument would silently drop the whole position
+            # overlay feature while every OTHER test in this file (which
+            # all call `render_frame_curve()` directly) kept passing.
+            # This test is the end-to-end proof that the wiring is real.
+            changed_legs=[dict(leg)],
         )
         with patch(
             "backend.api.routes.derivatives._resolve_accounts_scope",
@@ -2013,7 +2031,20 @@ class TestPayoffClipHandlerEndToEnd:
             r'attachment; filename="ramboq_gold_clip_\d{4}-\d{2}-\d{2}-\d{6}\.mp4"',
             response.headers["Content-Disposition"],
         )
-        _, call_kwargs = generate_mock.call_args
+        call_args, call_kwargs = generate_mock.call_args
         assert call_kwargs["masked_account"] == "ZG####, ZJ####"
         assert "ZG0790" not in call_kwargs["masked_account"]
         assert "ZJ6294" not in call_kwargs["masked_account"]
+
+        # The payloads actually handed to `generate_clip_video()` --
+        # i.e. the exact dicts `_build_frame_figure()` would render --
+        # must carry the masked transition overlay, and must never
+        # leak either raw account anywhere in that whole structure.
+        payloads = call_args[0]
+        assert len(payloads) == 1
+        assert payloads[0]["transition_legs"] == [{
+            "symbol": "GOLD26DECFUT", "qty": -40, "avg_cost": 125001.0,
+            "side": "SELL", "account": "ZG####",
+        }]
+        assert "ZG0790" not in repr(payloads)
+        assert "ZJ6294" not in repr(payloads)
