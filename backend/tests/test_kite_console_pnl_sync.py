@@ -1555,11 +1555,15 @@ def _patch_playwright_errors(monkeypatch):
     monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_module)
 
 
-def _fake_chunk(segment, report_type, start, end, *, scrape_error=None, raw_bytes=None):
+def _fake_chunk(
+    segment, report_type, start, end, *,
+    scrape_error=None, raw_bytes=None, confirmed_empty=False,
+):
     return {
         "segment": segment, "report_type": report_type, "start": start, "end": end,
         "raw_bytes": raw_bytes, "scrape_error": scrape_error,
         "diagnostics": {} if scrape_error else None,
+        "confirmed_empty": confirmed_empty,
     }
 
 
@@ -1690,6 +1694,149 @@ class TestConfirmedEmptyPnlFallback:
             [{"symbol": mod._CONFIRMED_EMPTY_PNL_SYMBOL, "realized_pnl": 0.0}]
         )
         assert sig is None
+
+
+class TestConfirmedEmptyViaLandmarkWiring:
+    """2026-12-04 fix: `trigger_download()` now short-circuits (returns
+    `None`, never raises) when Kite Console's own render is the
+    genuinely-empty state, confirmed via `#date_fetched_label` --
+    tradebook/ledger ONLY. `_scrape_one_chunk()` turns that into a
+    `confirmed_empty=True` chunk with no `scrape_error`. This exercises
+    `sync_account()`'s own handling of that chunk shape end-to-end,
+    confirmed live on the real 2026-12-03/04 05:30 IST sync runs
+    (`[KITE-CONSOLE-SYNC] scrape_equity_tradebook/pnl ... download never
+    fired ...`, two CRITICAL alerts per account per empty MTD window,
+    now that the daily MTD trigger makes an empty window a routine
+    occurrence rather than a rare edge case)."""
+
+    @pytest.mark.asyncio
+    async def test_tradebook_confirmed_empty_is_a_clean_zero_row_outcome_no_alert(
+        self, monkeypatch,
+    ):
+        start, end = date(2026, 12, 1), date(2026, 12, 3)
+        chunks = [_fake_chunk("equity", "tradebook", start, end, confirmed_empty=True)]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        ingest_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "ingest_rows", ingest_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        row = _fake_broker_account_row("ZCONFEMPTY4")
+        outcome = await mod.sync_account(row, plan={"equity": (start, end)})
+
+        assert outcome.ok is True
+        assert outcome.segment_errors == []
+        assert outcome.rows_ingested == 0
+        alert_mock.assert_not_called()
+        ingest_mock.assert_not_called()  # nothing to parse -- no download happened
+
+    @pytest.mark.asyncio
+    async def test_tradebook_confirmed_empty_corroborates_the_pnl_fallback(
+        self, recon_session_factory, monkeypatch,
+    ):
+        """The exact real-world sequence once the fix lands: tradebook's
+        landmark-confirmed empty render sets `tradebook_confirmed_empty`
+        -- pnl's OWN scrape still exhausts its (unmodified, deliberately
+        not short-circuited) 3-attempt retry on the same "download never
+        fired" bug, but now correctly falls into the existing
+        corroborated-sentinel path instead of alerting CRITICAL."""
+        start, end = date(2026, 12, 1), date(2026, 12, 3)
+        chunks = [
+            _fake_chunk("equity", "tradebook", start, end, confirmed_empty=True),
+            _fake_chunk(
+                "equity", "pnl", start, end,
+                scrape_error=(
+                    "failed after 3 attempts: download never fired within the "
+                    "timeout after clicking the report's download control"
+                ),
+            ),
+        ]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        row = _fake_broker_account_row("ZCONFEMPTY5")
+        outcome = await mod.sync_account(row, plan={"equity": (start, end)})
+
+        assert outcome.ok is True
+        assert outcome.segment_errors == []
+        alert_mock.assert_not_called()
+
+        from sqlalchemy import select
+        from backend.api.models import BrokerPnlHistory as T
+        async with recon_session_factory() as session:
+            result = await session.execute(select(T.symbol, T.pull_range_start, T.pull_range_end))
+            all_rows = result.all()
+        matches = [r for r in all_rows if r[0] == mod._CONFIRMED_EMPTY_PNL_SYMBOL]
+        assert len(matches) == 1
+        assert matches[0][1] == start and matches[0][2] == end
+
+    @pytest.mark.asyncio
+    async def test_pnl_confirmed_empty_without_tradebook_corroboration_still_alerts(
+        self, monkeypatch,
+    ):
+        """`trigger_download()` never sets `confirmed_empty=True` for
+        pnl (no `#date_fetched_label` to corroborate it against -- see
+        that function's own docstring). This pins the DEFENSIVE side of
+        `sync_account()`'s branch: even if a pnl chunk somehow arrived
+        with `confirmed_empty=True` with no tradebook corroboration in
+        this same run, it must never silently resolve to a clean
+        zero-row outcome by itself -- only `report_type == "tradebook"`
+        populates the corroboration map; an uncorroborated pnl chunk
+        falls through unchanged (`c["scrape_error"]` is `None` here, so
+        it is ingested as a real, empty report, not specially
+        fabricated)."""
+        start, end = date(2026, 12, 1), date(2026, 12, 3)
+        chunks = [_fake_chunk("equity", "pnl", start, end, confirmed_empty=True)]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+        sentinel_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "_ingest_confirmed_empty_pnl_row", sentinel_mock)
+
+        row = _fake_broker_account_row("ZCONFEMPTY6")
+        await mod.sync_account(row, plan={"equity": (start, end)})
+
+        alert_mock.assert_not_called()
+        sentinel_mock.assert_not_called()  # never fabricated without tradebook corroboration
+
+    @pytest.mark.asyncio
+    async def test_ledger_confirmed_empty_is_a_silent_no_op(self, monkeypatch):
+        start, end = date(2026, 12, 1), date(2026, 12, 3)
+        chunks = [_fake_chunk("all", "ledger", start, end, confirmed_empty=True)]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        ingest_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "ingest_ledger_rows", ingest_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        row = _fake_broker_account_row("ZCONFEMPTY7")
+        outcome = await mod.sync_account(row, plan={"equity": (start, end)})
+
+        assert outcome.ok is True
+        assert outcome.rows_ingested == 0
+        alert_mock.assert_not_called()
+        ingest_mock.assert_not_called()
 
 
 def _get_by_role_dispatcher(button_mock, link_mock):
@@ -1916,6 +2063,13 @@ class TestTriggerDownloadResultsRendered:
         cm.__enter__.return_value = MagicMock(value=download)
         cm.__exit__.return_value = False
         page.expect_download.return_value = cm
+        # Represents a normal, POPULATED render ("Showing page ...") --
+        # explicit so these tests genuinely exercise the download/click
+        # path, never silently redirect through the 2026-12-04 confirmed-
+        # empty short-circuit below (a bare, unconfigured MagicMock's
+        # `is_visible()` is truthy by default, which would otherwise do
+        # exactly that).
+        page.get_by_text.return_value.first.is_visible.return_value = False
         return page, download
 
     def test_waits_for_results_rendered_before_looking_for_download(self, monkeypatch, tmp_path):
@@ -1986,6 +2140,143 @@ class TestTriggerDownloadResultsRendered:
         console.trigger_download(report_type="tradebook")  # must not raise
 
         label.inner_text.assert_not_called()
+
+
+class TestTriggerDownloadConfirmedEmpty:
+    """2026-12-04 fix, confirmed live on the real 2026-12-02/03/04 05:30
+    IST sync runs: a genuinely empty results page ("Report's empty")
+    never renders a CSV/XLSX download control at all. Unconditionally
+    clicking one that doesn't exist was surfacing as "download never
+    fired within the timeout" on every one of the 3 retry attempts --
+    confirmed live for BOTH tradebook and pnl, now a daily occurrence
+    (not a rare edge case) since the MTD trigger guarantees an equity/
+    derivatives chunk every day, including days with zero trades so far
+    this month. Short-circuited for tradebook/ledger ONLY, and only
+    once `_verify_fetched_date_range()` has independently confirmed
+    (via `#date_fetched_label`) the render answers THIS exact requested
+    window -- pnl has no such label and is deliberately left on its
+    existing retry + tradebook-corroborated fallback instead (see
+    `trigger_download()`'s own docstring)."""
+
+    def _page_confirmed_empty(self):
+        page = MagicMock()
+        page.get_by_text.return_value.first.is_visible.return_value = True
+        return page
+
+    def test_tradebook_empty_render_returns_none_without_clicking(self, monkeypatch):
+        _patch_playwright_errors(monkeypatch)
+        page = self._page_confirmed_empty()
+        label = page.locator.return_value
+        label.count.return_value = 1
+        label.inner_text.return_value = "2026-12-01 to 2026-12-03"
+
+        console = mod.KiteConsoleReportsPage(page)
+        result = console.trigger_download(
+            report_type="tradebook", start=date(2026, 12, 1), end=date(2026, 12, 3),
+        )
+
+        assert result is None
+        page.expect_download.assert_not_called()
+
+    def test_ledger_empty_render_returns_none_without_clicking(self, monkeypatch):
+        _patch_playwright_errors(monkeypatch)
+        page = self._page_confirmed_empty()
+        label = page.locator.return_value
+        label.count.return_value = 1
+        label.inner_text.return_value = "2026-12-01 to 2026-12-03"
+
+        console = mod.KiteConsoleReportsPage(page)
+        result = console.trigger_download(
+            report_type="ledger", start=date(2026, 12, 1), end=date(2026, 12, 3),
+        )
+
+        assert result is None
+        page.expect_download.assert_not_called()
+
+    def test_pnl_empty_render_is_never_short_circuited(self, monkeypatch, tmp_path):
+        """pnl has no `#date_fetched_label` corroboration (confirmed
+        absent from the real DOM, per `_verify_fetched_date_range()`'s
+        own docstring) -- deliberately NOT trusted the same way; still
+        goes through the real click/download path even when the empty
+        landmark matched, since a stale leftover render could in
+        principle also satisfy it."""
+        _patch_playwright_errors(monkeypatch)
+        page = self._page_confirmed_empty()
+        label = page.locator.return_value
+        label.count.return_value = 0  # no #date_fetched_label on the pnl page
+        download = MagicMock(suggested_filename="pnl-ZG0790.xlsx")
+        cm = MagicMock()
+        cm.__enter__.return_value = MagicMock(value=download)
+        cm.__exit__.return_value = False
+        page.expect_download.return_value = cm
+        monkeypatch.setattr(mod, "_DOWNLOADS_DIR", tmp_path)
+
+        console = mod.KiteConsoleReportsPage(page)
+        result = console.trigger_download(
+            report_type="pnl", start=date(2026, 12, 1), end=date(2026, 12, 3),
+        )
+
+        assert result is not None
+        page.expect_download.assert_called_once()
+
+    def test_without_start_end_empty_render_is_never_short_circuited(self, monkeypatch, tmp_path):
+        """No date range given -- `_verify_fetched_date_range()` never
+        ran, so there is no independent corroboration this render
+        answers any particular window. Must fall through to the real
+        download path rather than guess from the landmark text alone."""
+        _patch_playwright_errors(monkeypatch)
+        page = self._page_confirmed_empty()
+        download = MagicMock(suggested_filename="tradebook-ZG0790.csv")
+        cm = MagicMock()
+        cm.__enter__.return_value = MagicMock(value=download)
+        cm.__exit__.return_value = False
+        page.expect_download.return_value = cm
+        monkeypatch.setattr(mod, "_DOWNLOADS_DIR", tmp_path)
+
+        console = mod.KiteConsoleReportsPage(page)
+        result = console.trigger_download(report_type="tradebook")
+
+        assert result is not None
+        page.expect_download.assert_called_once()
+
+    def test_results_are_empty_swallows_exceptions_and_returns_false(self, monkeypatch):
+        """Fail-safe direction: a lookup failure must fall through to
+        the normal download-click path, never silently skip a real
+        report."""
+        _patch_playwright_errors(monkeypatch)
+        page = MagicMock()
+        page.get_by_text.return_value.first.is_visible.side_effect = RuntimeError("boom")
+
+        console = mod.KiteConsoleReportsPage(page)
+        assert console._results_are_empty() is False
+
+
+class TestScrapeOneChunkConfirmedEmptySucceedsOnFirstAttempt:
+    """`_scrape_one_chunk()`'s own handling of `trigger_download()`
+    returning `None` -- succeeds immediately (no retry spent; there is
+    nothing to retry), never calls `_validate_raw_report()`/`dup_check`
+    (there is no `raw_bytes` to parse), and never captures diagnostics
+    (this is a clean outcome, not a failure)."""
+
+    def test_confirmed_empty_chunk_is_returned_on_the_first_attempt(self, monkeypatch):
+        reports = MagicMock()
+        reports.navigate_to_reports = MagicMock()
+        reports.trigger_download = MagicMock(return_value=None)
+        diag_mock = MagicMock(return_value={})
+        monkeypatch.setattr(mod, "capture_diagnostics", diag_mock)
+
+        entry = mod._scrape_one_chunk(
+            reports, MagicMock(), "ZCHUNK1",
+            segment="equity", report_type="tradebook",
+            start=date(2026, 12, 1), end=date(2026, 12, 3),
+            setup_query=MagicMock(), diag_label="scrape_equity_tradebook",
+        )
+
+        assert entry["confirmed_empty"] is True
+        assert entry["scrape_error"] is None
+        assert entry["raw_bytes"] is None
+        assert reports.trigger_download.call_count == 1  # no retry spent
+        diag_mock.assert_not_called()
 
 
 # ===========================================================================

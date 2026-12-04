@@ -783,8 +783,29 @@ class KiteConsoleReportsPage:
     # landmark's text has not yet updated to the newly requested range).
     _DATE_FETCHED_LABEL_SELECTOR = "#date_fetched_label"
 
+    # Literal text of the empty-state landmark (a strict subset of
+    # `_RESULTS_RENDERED_TEXT` above) -- used by `_results_are_empty()`
+    # to tell the two landmarks apart AFTER `_wait_for_results_rendered()`
+    # has already confirmed one of them is present.
+    _EMPTY_RESULTS_TEXT = "Report's empty"
+
     def _wait_for_results_rendered(self, timeout_ms: int) -> None:
         self.page.get_by_text(self._RESULTS_RENDERED_TEXT).first.wait_for(timeout=timeout_ms)
+
+    def _results_are_empty(self) -> bool:
+        """True when the just-rendered results landmark is the
+        genuinely-empty state ("Report's empty"), not a populated table
+        ("Showing page ..."). Cheap visibility check only -- callers must
+        already have waited via `_wait_for_results_rendered()`. Never
+        raises; a transient lookup failure (e.g. the DOM shifted under
+        us between the wait and this check) is treated as "not
+        confirmed empty", which is the safe direction -- it falls
+        through to the normal download-click path rather than silently
+        skipping a real report."""
+        try:
+            return self.page.get_by_text(self._EMPTY_RESULTS_TEXT).first.is_visible()
+        except Exception:
+            return False
 
     def _verify_fetched_date_range(self, start: date, end: date, timeout_ms: int) -> None:
         """Poll `#date_fetched_label` until its text contains BOTH
@@ -817,12 +838,48 @@ class KiteConsoleReportsPage:
 
     def trigger_download(self, *, report_type: str, start: date | None = None,
                           end: date | None = None, masked_account: str = "",
-                          timeout_ms: int = 45000) -> Path:
+                          timeout_ms: int = 45000) -> "Path | None":
         """Submits the report-builder form (segment + date range must
         already be set), waits for the results to render, then triggers
         the real file download and waits for Playwright's own `download`
         event (`expect_download()` is built on `page.on('download', ...)`)
-        — never polls a filesystem Downloads folder.
+        — never polls a filesystem Downloads folder. Returns `None`,
+        never a `Path`, when the render is a CONFIRMED genuinely-empty
+        result (see the "confirmed empty" paragraph below) — callers
+        must check for `None` before calling `.read_bytes()`.
+
+        Confirmed live, 2026-12-04: a genuinely empty results page
+        ("Report's empty") never renders a CSV/XLSX download control at
+        all. Unconditionally clicking one that doesn't exist was
+        surfacing as "download never fired within the timeout" on EVERY
+        attempt (observed live for both tradebook and pnl, repeatedly,
+        on 2026-12-02/03/04's real 05:30 IST sync runs) — burning a full
+        `timeout_ms` wait per attempt, all 3 attempts, before the
+        caller gave up and alerted CRITICAL on what was actually a
+        clean, correct zero-row result.
+
+        Short-circuited here, tradebook/ledger ONLY, and only when
+        `start`/`end` are both given: `_verify_fetched_date_range()`
+        just above already confirmed, via `#date_fetched_label`, that
+        this exact render answers THIS chunk's own requested window —
+        never a stale leftover from the previous chunk's request.
+        Without `start`/`end` (optional, kept only so existing direct
+        callers/tests that omit them keep working), `_verify_fetched_
+        date_range()` never ran, so there is no such corroboration —
+        this falls through to the real download-click path rather than
+        trust the landmark text alone. pnl has no such label (see
+        `_verify_fetched_
+        date_range()`'s own docstring) — a "Report's empty" render there
+        could, in principle, be a stale leftover the new query hasn't
+        replaced yet, since there is no independent signal to rule that
+        out. Deliberately NOT short-circuited the same way for pnl;
+        its existing 3-attempt retry, plus `sync_account()`'s tradebook-
+        corroborated confirmed-empty sentinel fallback (see
+        `_ingest_confirmed_empty_pnl_row()`), is left as the sole safety
+        net for that report type — and is now reachable in practice,
+        since a fixed tradebook correctly populates `tradebook_confirmed_
+        empty` for a genuinely empty window instead of itself failing on
+        this exact bug.
 
         The three report types use DIFFERENT download controls, confirmed
         live, 2026-11-26: Tradebook and the ledger/Funds Statement report
@@ -864,6 +921,13 @@ class KiteConsoleReportsPage:
         self._wait_for_results_rendered(timeout_ms=timeout_ms)
         if start is not None and end is not None:
             self._verify_fetched_date_range(start, end, timeout_ms=timeout_ms)
+
+        if (
+            report_type in ("tradebook", "ledger")
+            and start is not None and end is not None
+            and self._results_are_empty()
+        ):
+            return None
 
         try:
             if report_type in ("tradebook", "ledger"):
@@ -2509,6 +2573,7 @@ def _scrape_one_chunk(
         "segment": segment, "report_type": report_type,
         "start": start, "end": end,
         "raw_bytes": None, "scrape_error": None, "diagnostics": None,
+        "confirmed_empty": False,
     }
     last_exc: Exception | None = None
     for attempt in range(1, _CHUNK_SCRAPE_MAX_ATTEMPTS + 1):
@@ -2518,6 +2583,13 @@ def _scrape_one_chunk(
             download_path = reports.trigger_download(
                 report_type=report_type, start=start, end=end, masked_account=masked,
             )
+            if download_path is None:
+                # Confirmed, date-range-verified empty render (tradebook/
+                # ledger only -- see `trigger_download()`'s own docstring).
+                # Succeeds on the FIRST attempt, never retried -- there is
+                # nothing to retry; the empty state was reached cleanly.
+                entry["confirmed_empty"] = True
+                return entry
             raw_bytes = download_path.read_bytes()
             parsed_rows = _validate_raw_report(report_type, segment, start, end, raw_bytes)
             if dup_check is not None:
@@ -3144,6 +3216,17 @@ async def sync_account(
         label = {"tradebook": "tradebook", "pnl": "pnl", "ledger": "ledger"}.get(
             report_type, report_type,
         )
+        if c.get("confirmed_empty"):
+            # `trigger_download()` confirmed, via `#date_fetched_label`,
+            # that this chunk's own render is the genuinely-empty state
+            # (tradebook/ledger only -- see that function's own
+            # docstring) -- the SAME clean zero-row outcome a real empty
+            # CSV download would have produced. No report to parse, no
+            # alert, no retry spent (`_scrape_one_chunk()` already
+            # returned on the first attempt).
+            if report_type == "tradebook":
+                tradebook_confirmed_empty[(segment, c["start"], c["end"])] = True
+            continue
         if c["scrape_error"] is not None:
             # Kite Console UI quirk fallback (see
             # `_ingest_confirmed_empty_pnl_row()`'s own docstring) — only
