@@ -595,6 +595,53 @@ must split plain and HTML slots. It must never hand a tagged body to an escape-f
 - Invariant: a channel agent never sends a channel absent from its matched event's own verbatim
 list, and `ALERT_EVENT_DISPATCH` is read, never hand-retyped, from the retired specs' own data.
 
+**Amended 2026-12-03 (operator: "market open and close alerts should not reach email. exp day
+and close alerts only should reach email.") — a `kind='cycle'` agent's own `events` field has
+never controlled real delivery; this fix adds the opt-in mechanism that lets ONE cycle agent
+narrow its channels without touching any other.** Confirmed live-incident finding, via a prod
+`log_events` `channel-send-trace` read: EVERY cycle agent (BUILTIN_AGENTS threshold/notify-only
+agent — every loss agent, every expiry agent, `market-open-nse`, `market-preclose-mcx-v2`,
+`market-preclose-nonmcx`, all of them) renders through the ONE generic multiplexer,
+`RICH_ALERT_AGENT`/`agent-alert-rich` ([event_agents.py:2521](backend/api/algo/event_agents.py#L2521)),
+whose own fixed `_PER_SLUG_OVERRIDES["agent-alert-rich"]` row (telegram+ntfy+email, `gate: False`,
+always-on) is what every cycle agent actually sent through — never that triggering agent's own
+`events`. `market-open-nse`, whose stored `events` carries no email entry at all, still emailed on
+its 2026-12-03 09:15 IST fire. The module's own docstring frames this table as "the ONE place a
+`kind='event'` agent's rendered output resolves to a channel set" — a cycle agent was genuinely
+out of its original scope.
+- **Fix: an opt-in per-triggering-agent override, consulted only by the rich-alert renderer.**
+  `alert_routing.override_for_slug(slug)` ([alert_routing.py](backend/api/algo/alert_routing.py))
+  returns a deep copy of a `_PER_SLUG_OVERRIDES` row, or `None`. `event_agents.py:_render_rich_alert()`
+  looks up `rec["extra"]["agent_slug"]` (already set unconditionally by `agent_engine.py`'s "Agent
+  [...] alert recorded" log call) and, when a row exists, returns a 5-tuple with that row as `out[4]`
+  — `_dispatch_agent()`'s own per-record channel path (`len(out) > 4`) — instead of the plain 4-tuple
+  that falls back to `agent-alert-rich`'s blanket set. `None` (no row — the overwhelming majority of
+  cycle agents) is a complete no-op: every agent without an explicit row (every loss/expiry agent
+  included) keeps its exact pre-fix behavior.
+- **Three new opt-out rows**, mirroring `agent-alert-rich`'s own shape minus `email` (telegram + ntfy,
+  both `gate: False`, no hardcoded ntfy priority so tracked-tier resolution is unaffected):
+  `market-open-nse`, `market-preclose-mcx-v2`, `market-preclose-nonmcx`.
+- **The two directly-dispatched `kind='event'` agents lost email the ordinary way** (no cycle-agent
+  mechanism needed — their own channel resolution already worked correctly): `market-status-alert`
+  (`MARKET_STATUS_ALERT_AGENT["events"]`, `SEED_VERSION` 14→15) and `market-summary`
+  (`_PER_SLUG_OVERRIDES["market-summary"]`, no DB migration needed — this table is read live).
+- **Expiry alerts are unaffected, by design** — no opt-out row was added for any of the eight expiry
+  agents (`expiry-day-{mcx,nse}-preclose-alert`, `expiry-day-{mcx,nse}-itm-auto-close`,
+  `expiry-day-{mcx,nse}-morning-preview`, `expiry-{nfo,mcx}-risk-alert`); they keep reaching email
+  through `agent-alert-rich`'s unchanged default.
+- **Known-stale cosmetic field, left alone on purpose.** `market-preclose-mcx-v2`'s own `events` list
+  in `agent_engine.py` still lists `email` — it is display-only for a cycle agent and was never the
+  real control; editing it would be a no-op either way. Its `long_name` (which DOES force-sync to an
+  already-seeded row) was corrected to drop "+email". No comparable display-string existed for
+  `market-open-nse`/`market-preclose-nonmcx` (neither ever listed email in their shared defaults).
+- Invariant: a cycle agent's real delivery channels are `agent-alert-rich`'s fixed set UNLESS that
+  agent has an explicit row in the new opt-in sub-table, consulted only by `_render_rich_alert()` via
+  `override_for_slug()` — adding a row there can only ever narrow ONE named agent, never any other.
+  Tests: `backend/tests/test_market_open_close_email_routing_2026_12_03.py`,
+  `backend/tests/test_alert_golden.py::test_summary_matches_the_pre_migration_dispatch`,
+  `backend/tests/test_alert_routing.py`, `backend/tests/test_alert_routing_tree_activation.py`,
+  `backend/tests/test_market_status_alert.py`.
+
 **Alert message format — plain text everywhere, origin line first, dedicated deploy channel, forced email for action-required (2026-10-25)** —
 - **Plain text, no HTML in Telegram or ntfy.** `_send_telegram()` ([alert_utils.py:218](backend/shared/helpers/alert_utils.py#L218)) sends no `parse_mode`; `dispatch_payload()` builds `telegram_msg` without markup ([alert_utils.py:682-685](backend/shared/helpers/alert_utils.py#L682)). Email keeps its HTML body (`_email_message`).
 - `webhook/notify_deploy.py` is Telegram-only ([notify_deploy.py:106-110](webhook/notify_deploy.py#L106)).

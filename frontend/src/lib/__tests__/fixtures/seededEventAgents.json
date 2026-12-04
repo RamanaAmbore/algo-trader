@@ -169,10 +169,6 @@
       {
         "channel": "telegram",
         "enabled": true
-      },
-      {
-        "channel": "email",
-        "enabled": true
       }
     ],
     "actions": [

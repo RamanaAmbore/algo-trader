@@ -583,15 +583,41 @@ def _render_rich_alert(rec: dict) -> tuple:
     extras and passed through, so a replay-fired rich alert gets the
     [REPLAY] tag + warning banner dispatch_payload now derives, not
     just the mode_tag this call site already pre-computed.
+
+    2026-12-03 per-triggering-agent channel override (operator: "market
+    open and close alerts should not reach email") — `_dispatch_agent()`
+    resolves THIS renderer's channels from `agent-alert-rich`'s own
+    fixed `_PER_SLUG_OVERRIDES` row (telegram+ntfy+email, always), not
+    from whichever OTHER cycle agent actually triggered this record —
+    this generic multiplexer renders every cycle agent's alert through
+    the SAME 4-tuple, so there was previously no way for one cycle
+    agent (e.g. `market-preclose-mcx-v2`) to opt out of a channel
+    without changing it for every other one sharing this renderer
+    (every loss/expiry/market agent in the system). Returning a 5-tuple
+    with `out[4]` set lets `_dispatch_agent()` use THAT instead (its
+    per-record channel path, `len(out) > 4`) — see that function's own
+    comment. Looked up via `alert_routing.override_for_slug()`, keyed on
+    the real triggering agent's own `agent_slug` (set unconditionally
+    in `agent_engine.py`'s "Agent [...] alert recorded" log call, the
+    exact same record this renderer receives). `None` (no row for this
+    slug — the overwhelming majority of cycle agents, by design) falls
+    straight through to the plain 4-tuple, so every agent WITHOUT an
+    explicit opt-out row (every loss/expiry agent included) keeps
+    today's exact behavior unchanged.
     """
     from backend.shared.helpers.alert_utils import dispatch_payload
+    from backend.api.algo import alert_routing
     x = rec.get("extra") or {}
     p = dispatch_payload("alert", x["ist_display"], x["tg_table"], x["email_table_html"],
                          x["subject_detail"], sim_mode=bool(x.get("sim_mode")),
                          mode_tag=x.get("mode_tag") or "",
                          agent_name=x.get("agent_name"), agent_id=x.get("agent_id"),
                          replay_mode=bool(x.get("replay_mode")))
-    return p["title"], p["telegram_msg"], p["telegram_msg"], (p["email_subject"], p["email_html"])
+    base = (p["title"], p["telegram_msg"], p["telegram_msg"], (p["email_subject"], p["email_html"]))
+    trig_channels = alert_routing.override_for_slug(x.get("agent_slug"))
+    if trig_channels is not None:
+        return base + (trig_channels,)
+    return base
 
 
 def _render_summary(rec: dict) -> tuple:
@@ -2810,10 +2836,14 @@ MARKET_STATUS_ALERT_AGENT = {
     # alertable record" self-alert (see `_send_channel`'s own fix above):
     # the per-record dynamic path never baked `log_agent_slug` the way
     # the static path's `_dispatch_agent()` resolution does.
+    #
+    # 2026-12-03 (operator: "market open and close alerts should not
+    # reach email") — lost its `email` entry (SEED_VERSION 14 -> 15, so
+    # this reaches an already-seeded, operator-unmodified prod/dev row —
+    # see `SEED_VERSION`'s own comment and `seed_action()`'s docstring).
     "events": [
         {"channel": "log",      "enabled": True},
         {"channel": "telegram", "enabled": True},
-        {"channel": "email",    "enabled": True},
     ],
     "actions": [{"type": "render", "render": "market_status"}],
 }
@@ -3044,7 +3074,11 @@ CHASE_LOCK_EVICTED_AGENT = {
 }
 
 
-SEED_VERSION = 14
+SEED_VERSION = 15
+# 2026-12-03 (14 -> 15): `MARKET_STATUS_ALERT_AGENT` lost its `email`
+# entry (operator: "market open and close alerts should not reach
+# email") — see that agent's own `events` comment.
+#
 # Bump this whenever an EXISTING seeded row's `conditions`/`events`/
 # `actions` shape changes (so already-seeded prod/dev rows get
 # re-synced) — a brand-new slug doesn't strictly need a bump, since

@@ -198,6 +198,12 @@ def test_error_agent_untouched():
 
 
 def test_deploy_sync_and_summary_and_visitor_report_untouched():
+    """`market-summary`'s channel set is NO LONGER untouched as of
+    2026-12-03 (operator: "market open and close alerts should not reach
+    email") — it lost its `email` entry. The other two agents this test
+    covers (`deploy-sync-alert`, `visitor-report-alert`) are genuinely
+    unaffected; the test keeps its original name for history/diff
+    continuity rather than splitting market-summary into its own test."""
     assert ea.DEPLOY_SYNC_AGENT["conditions"]["log"]["where"] == {"alert_event": "deploy_out_of_sync"}
     assert ea.SUMMARY_AGENT["conditions"]["log"]["where"] == {"alert_event": "summary"}
     assert ea.VISITOR_REPORT_AGENT["conditions"]["log"]["where"] == {"alert_event": "visitor_report"}
@@ -207,8 +213,7 @@ def test_deploy_sync_and_summary_and_visitor_report_untouched():
     ) == [{"channel": "telegram_deploy", "enabled": True, "gate": False}]
     assert alert_routing.resolve_channels(
         name="market-summary", priority=ea.SUMMARY_AGENT.get("priority"), agent_events=[],
-    ) == [{"channel": "telegram_info", "enabled": True, "gate": False},
-          {"channel": "email", "enabled": True, "gate": False}]
+    ) == [{"channel": "telegram_info", "enabled": True, "gate": False}]
     assert alert_routing.resolve_channels(
         name="visitor-report-alert", priority=ea.VISITOR_REPORT_AGENT.get("priority"), agent_events=[],
     ) == [{"channel": "telegram_info", "enabled": True, "gate": False}]

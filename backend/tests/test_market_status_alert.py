@@ -169,11 +169,14 @@ class TestActionLiveSendMarketStatus:
     test_alert_header_identity_2026_11_03.py."""
 
     def test_market_status_alert_agent_uses_static_events_not_a_per_record_override(self):
+        """2026-12-03 (operator: "market open and close alerts should not
+        reach email") — `email` is gone (SEED_VERSION 14 -> 15); telegram
+        and log remain."""
         from backend.api.algo.event_agents import MARKET_STATUS_ALERT_AGENT
         channels = {c["channel"]: c for c in MARKET_STATUS_ALERT_AGENT["events"]}
         assert channels["telegram"]["enabled"] is True
-        assert channels["email"]["enabled"] is True
         assert channels["log"]["enabled"] is True
+        assert "email" not in channels
         assert "ntfy" not in channels
 
     @pytest.mark.asyncio

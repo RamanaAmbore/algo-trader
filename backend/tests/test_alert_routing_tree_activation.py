@@ -554,9 +554,12 @@ class TestSeedVersionBumpTransition:
         Part 3). 2026-11-28: bumped again, 13 -> 14, folding
         CHASE_LOCK_EVICTED_AGENT into `_COLLAPSED_DETECTOR_SPECS` (closes
         the 22-fires-in-14-days `unrouted-alert-catch-all` gap for
-        chase.py's own position-lock TTL eviction housekeeping)."""
+        chase.py's own position-lock TTL eviction housekeeping). 2026-12-03:
+        bumped again, 14 -> 15, dropping MARKET_STATUS_ALERT_AGENT's
+        `email` entry (operator: "market open and close alerts should
+        not reach email")."""
         from backend.api.algo.event_agents import SEED_VERSION
-        assert SEED_VERSION == 14
+        assert SEED_VERSION == 15
 
     def test_hash_match_row_from_old_version_updates_at_new_version(self):
         """A row last seeded at the OLD SEED_VERSION=2, whose current
@@ -660,7 +663,7 @@ class TestModifiedSkipLogsRealWarning:
         # then alert-channel-collapse) — this test's mechanism
         # (modified_skip still bumps seed_version) is unaffected; see
         # the historical note on test_seed_version_is_now_3 above.
-        assert row.seed_version == ea.SEED_VERSION == 14
+        assert row.seed_version == ea.SEED_VERSION == 15
         # stderr line preserved (an existing sibling test pins this too).
         assert "operator-modified" in capsys.readouterr().err
         # New Step 6 behaviour — a real, visible WARNING through
@@ -743,7 +746,7 @@ class TestSeedVersionBumpUpdateBranchEndToEnd:
         # 2026-10-25: SEED_VERSION moved 3 -> 4 -> 5 (tag-unification,
         # then alert-channel-collapse) —
         # see the historical note on test_seed_version_is_now_3 above.
-        assert row.seed_version == ea.SEED_VERSION == 14
+        assert row.seed_version == ea.SEED_VERSION == 15
         new_hash = ea.compute_seed_spec_hash(row.conditions, row.events, row.actions)
         assert row.seed_spec_hash == new_hash, "hash must reflect the NEW write, not the old one"
 

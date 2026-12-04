@@ -131,9 +131,58 @@ _PER_SLUG_OVERRIDES: dict[str, list[dict]] = {
         {"channel": "ntfy", "enabled": True, "gate": False},
         {"channel": "email", "enabled": True, "gate": False},
     ],
+    # 2026-12-03 (operator: "market open and close alerts should not
+    # reach email") — lost its `email` entry. `telegram_info` alone now.
     "market-summary": [
         {"channel": "telegram_info", "enabled": True, "gate": False},
-        {"channel": "email", "enabled": True, "gate": False},
+    ],
+    # ─────────────────────────────────────────────────────────────────
+    # 2026-12-03 extension — per-TRIGGERING-cycle-agent override rows,
+    # consulted ONLY via `override_for_slug()` below, from
+    # `event_agents.py:_render_rich_alert()`. This table's own module
+    # docstring calls it "the ONE place a `kind='event'` agent's
+    # rendered output resolves to a channel set" — true for every row
+    # above this one, resolved through `resolve_channels()`. These 3
+    # rows are different in kind: they key on a `kind='cycle'`
+    # (BUILTIN_AGENTS threshold/notify-only) agent's own slug, carried
+    # through via `rec["extra"]["agent_slug"]` (set unconditionally in
+    # `agent_engine.py`'s "Agent [...] alert recorded" log call, the
+    # SAME record `RICH_ALERT_AGENT`/`agent-alert-rich` above renders).
+    #
+    # Confirmed live-incident finding (operator: "market open and close
+    # alerts should not reach email"): EVERY cycle agent's own `events`
+    # field is cosmetic/display-only on the /agents page — real delivery
+    # for ALL of them (loss agents, expiry agents, market-open/preclose
+    # agents, every one) goes through `agent-alert-rich`'s fixed channel
+    # set above (telegram+ntfy+email, `gate: False`, always-on),
+    # regardless of what that cycle agent's own `events` says. Verified
+    # via live `log_events` delivery traces on prod 2026-12-03:
+    # `market-open-nse` (whose own stored `events` carries NO email
+    # entry at all) still sent an email, through `agent-alert-rich`.
+    #
+    # `override_for_slug()` is a deliberately OPT-IN escape hatch: a
+    # cycle agent absent from this sub-table keeps the exact pre-
+    # existing behavior (falls through to `agent-alert-rich`'s own
+    # channels, unchanged) — so adding a row here can only ever narrow
+    # ONE named cycle agent's delivery, never any other agent's
+    # (expiry/loss agents deliberately have NO row here — they must
+    # keep reaching email). Mirrors `agent-alert-rich`'s own shape
+    # (telegram + ntfy, both `gate: False`, no hardcoded ntfy priority
+    # so the tracked-tier resolution is unaffected) minus the `email`
+    # entry — never an empty list, which would suppress every channel
+    # (same hazard `_render_market_status`'s own docstring warns about
+    # for `out[4]`).
+    "market-open-nse": [
+        {"channel": "telegram", "enabled": True, "gate": False},
+        {"channel": "ntfy", "enabled": True, "gate": False},
+    ],
+    "market-preclose-mcx-v2": [
+        {"channel": "telegram", "enabled": True, "gate": False},
+        {"channel": "ntfy", "enabled": True, "gate": False},
+    ],
+    "market-preclose-nonmcx": [
+        {"channel": "telegram", "enabled": True, "gate": False},
+        {"channel": "ntfy", "enabled": True, "gate": False},
     ],
     # 2026-10-28 noise tightening — a GTT the broker rejected outright
     # leaves the position genuinely unprotected; this IS action-required,
@@ -383,6 +432,32 @@ def resolve_channels(
         return _TIER_DEFAULTS[priority]
     _warn_catch_all_once(name, priority, level, tags)
     return CATCH_ALL_CHANNELS
+
+
+def override_for_slug(slug: "str | None") -> "list[dict] | None":
+    """Return a deep copy of `_PER_SLUG_OVERRIDES[slug]`, or `None` when
+    `slug` has no row.
+
+    Public accessor for the 2026-12-03 cycle-agent extension (see the
+    "extension" comment block above `market-open-nse`'s row in
+    `_PER_SLUG_OVERRIDES`) — `event_agents.py:_render_rich_alert()` is
+    the one caller, looking up the REAL triggering cycle agent's own
+    slug (`rec["extra"]["agent_slug"]`) to decide whether that one
+    agent should narrow `agent-alert-rich`'s own channel set for this
+    one record. `None` (not an empty list) means "no override for this
+    slug" — the caller's fallback path, not a suppress-everything
+    signal; an empty list would be indistinguishable from
+    `cycle-breach-alert`'s own deliberate `[]` row otherwise.
+
+    A deep copy (never the live list) so a caller mutating the
+    returned value (e.g. `_channel_with_tracked_priority`, which does
+    not mutate in place today, but a future change might) can never
+    corrupt this module's own stored table for the next lookup.
+    """
+    row = _PER_SLUG_OVERRIDES.get(slug) if slug else None
+    if row is None:
+        return None
+    return [dict(ch) for ch in row]
 
 
 # `_dispatch_agent` resolves every active loaded agent's channels once

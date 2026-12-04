@@ -105,9 +105,11 @@ _FROZEN_ORACLE: dict[str, list[dict]] = {
         {"channel": "ntfy", "enabled": True, "gate": False},
         {"channel": "email", "enabled": True, "gate": False},
     ],
+    # 2026-12-03 (operator: "market open and close alerts should not
+    # reach email") — lost its `email` entry; see
+    # `alert_routing._PER_SLUG_OVERRIDES["market-summary"]`'s own comment.
     "market-summary": [
         {"channel": "telegram_info", "enabled": True, "gate": False},
-        {"channel": "email", "enabled": True, "gate": False},
     ],
     # 2026-10-28 noise tightening — a broker-rejected GTT leaves a
     # position genuinely unprotected; action-required. Gained `telegram`

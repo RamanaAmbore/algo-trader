@@ -4246,7 +4246,7 @@ _INFO_AGENTS = [
         # "Market-cycle event tokens" section for the token data flow.
         "slug": "market-preclose-mcx-v2",
         "name": "MCX pre-close",
-        "long_name": "when:minutes_until_mcx_close<=30   schedule:always/cooldown:1320   alert:info/tg+ntfy(default)+email+log   do:notify-only",
+        "long_name": "when:minutes_until_mcx_close<=30   schedule:always/cooldown:1320   alert:info/tg+ntfy(default)+log   do:notify-only",
         "description": "Fires once 30 minutes before MCX's own session closes today.",
         "conditions": {"op": "<=", "scope": "funds.total", "metric": "minutes_until_mcx_close", "value": 30},
         # 2026-10-28 operator instruction: MCX pre-close is an important
@@ -4256,6 +4256,28 @@ _INFO_AGENTS = [
         # below, which only fills keys via setdefault) so market-open-nse
         # is deliberately left untouched — operator named MCX pre-close
         # only.
+        #
+        # 2026-12-03 CORRECTION (operator: "market open and close alerts
+        # should not reach email") — this `events` list (and every other
+        # cycle agent's) is COSMETIC/display-only on the /agents page; it
+        # has never actually controlled real delivery. Every cycle agent
+        # in BUILTIN_AGENTS renders through the SAME generic multiplexer,
+        # `RICH_ALERT_AGENT`/`agent-alert-rich` (see `event_agents.py:
+        # _render_rich_alert`), whose own fixed channel set — resolved
+        # from `alert_routing._PER_SLUG_OVERRIDES["agent-alert-rich"]`,
+        # never from THIS dict — is what every cycle agent actually sent
+        # through, regardless of what its own `events` said (confirmed
+        # via a live prod `log_events` delivery trace: `market-open-nse`,
+        # whose own `events` below carries no email entry at all, still
+        # sent one). The 2026-10-28 instruction above is honoured now via
+        # a dedicated opt-OUT row in `alert_routing._PER_SLUG_OVERRIDES
+        # ["market-preclose-mcx-v2"]`, consulted by `_render_rich_alert`
+        # — NOT by editing this field, which stays as it was (still
+        # claiming `email`, left alone on purpose so a future reader
+        # comparing this comment to the field isn't misled into "fixing"
+        # a drift that was already deliberate). `long_name` above (which
+        # DOES force-sync to an already-seeded row — see `_ae_sync_
+        # existing_builtin`) has been corrected to drop "+email".
         "events": [
             {"channel": "telegram", "enabled": True},
             {"channel": "log",      "enabled": True},

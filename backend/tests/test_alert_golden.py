@@ -844,21 +844,24 @@ async def test_rich_alert_priority_resolved_from_tracked_tier(monkeypatch, tier,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("msg_type, title, subject, sha", [
+@pytest.mark.parametrize("msg_type, title", [
     # 2026-10-31 — trailing action-agent/alert-agent tag/pill changes the
-    # `info` text and email body -> re-derived. Action agent "manual"
-    # (no agent_id/agent_name in this fixture's extra); alert agent
-    # SUMMARY_AGENT's own slug "market-summary" (tag-token'd
-    # "market_summary" — "summary" has no `ALERT_EVENT_DISPATCH` entry).
-    # 2026-11-06 — SHAs re-derived: the trailing pill row gains a 3rd
-    # badge (this fixture's own level, "info").
-    ("open", "Open Summary — 10:15:30 IST", "RamboQuant Open Summary: Summary — 10:15:30 IST",
-     "ebc3f86fe8dcc92efe03ebe057fa889d214292ffbf3b3e5b5a8f6434daa57b92"),
-    ("close", "Close Summary — 10:15:30 IST", "RamboQuant Close Summary: Summary — 10:15:30 IST",
-     "76496fd18f7427d69f31e4ccec370b535d70864d5d00e5ff41909986dfc31a53"),
+    # `info` text. Action agent "manual" (no agent_id/agent_name in this
+    # fixture's extra); alert agent SUMMARY_AGENT's own slug
+    # "market-summary" (tag-token'd "market_summary" — "summary" has no
+    # `ALERT_EVENT_DISPATCH` entry).
+    #
+    # 2026-12-03 (operator: "market open and close alerts should not
+    # reach email") — `market-summary` lost its `email` entry (see
+    # `alert_routing._PER_SLUG_OVERRIDES["market-summary"]`'s own
+    # comment). This test's own SHA-pinned email assertions are gone;
+    # it now proves the OPPOSITE — email is never sent for this record
+    # — alongside the still-live `telegram_info` assertion. The pinned
+    # SHAs from before this fix are historical only (git log).
+    ("open", "Open Summary — 10:15:30 IST"),
+    ("close", "Close Summary — 10:15:30 IST"),
 ])
-async def test_summary_matches_the_pre_migration_dispatch(monkeypatch, msg_type, title, subject, sha):
-    import hashlib
+async def test_summary_matches_the_pre_migration_dispatch(monkeypatch, msg_type, title):
     from backend.api.algo import event_agents
     import backend.shared.helpers.utils as u
     import backend.shared.helpers.alert_utils as au
@@ -885,13 +888,11 @@ async def test_summary_matches_the_pre_migration_dispatch(monkeypatch, msg_type,
     await event_agents.dispatch([rec], [agent])
     # 2026-10 plain-text reversal — no `<b>`/`<code>` tags.
     # 2026-11-06 — 4th slot is this record's own level ("info").
-        # 2026-11-08 — no action slot (this fixture carries no
+    # 2026-11-08 — no action slot (this fixture carries no
     # `agent_id`/`agent_name` key at all -> genuinely unknown, no
     # fabricated "manual").
     assert sent["info"] == [f"{title}\n\nHoldings  ZG####  ₹1,20,000\nPositions  ZG####  -₹300\n#via_market_summary #info"]
-    _, addr, subj, body = sent["mail"][0]
-    assert subj == subject
-    assert hashlib.sha256(body.encode()).hexdigest() == sha
+    assert sent["mail"] == [], "market-summary must no longer reach email"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
