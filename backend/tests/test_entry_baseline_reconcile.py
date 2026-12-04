@@ -637,6 +637,51 @@ class TestCursorAndPacing:
         assert stats["transitions_considered"] == 2  # both real change-days visited
         assert set_mock.await_count >= 1
 
+    async def test_quiet_root_after_full_window_completion_still_reaches_a_much_later_transition(self, rc_session_factory):
+        """Pins the OTHER half of the stall fix: on a FULLY-completed
+        window (no budget exhaustion, no broker error), the cursor must
+        advance to the window's own END, never just the last real
+        transition's own date -- otherwise a root that opens, closes,
+        then stays flat for over a `_WINDOW_DAYS` span gets its cursor
+        stuck at the close date FOREVER, and a genuinely new transition
+        landing ~40 days later (well past the first 25-day window) is
+        never reached by any later run."""
+        await _seed(rc_session_factory, [
+            _broker_account("ZG0790", "zerodha_kite"),
+            _dbook("ZG0790", date(2026, 11, 2), "AAA26DECFUT", 50, exchange="MCX"),
+            _dbook("ZG0790", date(2026, 11, 4), "AAA26DECFUT", 0, exchange="MCX"),
+            _dbook("ZG0790", date(2026, 12, 14), "AAA26DECFUT", 30, exchange="MCX"),
+        ])
+        for d, price in [(date(2026, 11, 2), 100.0), (date(2026, 11, 4), 110.0), (date(2026, 12, 14), 120.0)]:
+            await _tradebook_row(
+                rc_session_factory, account_masked="Z1####", symbol="AAA26DECFUT",
+                trade_date=d, exec_time=datetime(d.year, d.month, d.day, 9, 30),
+                price=price, trade_id=f"T-{d}", symbol_root="AAA", instrument_type="future",
+            )
+        cursor_store: dict = {tr._MTD_SYNCED_THROUGH_KEY: "2026-12-20"}
+
+        async def fake_set_string(key, value, **kw):
+            cursor_store[key] = value
+
+        def fake_get_string(key, default=""):
+            return cursor_store.get(key, default)
+
+        with _patch_async_session(rc_session_factory), \
+             _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.shared.helpers.date_time_utils.timestamp_indian",
+                   return_value=datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)), \
+             patch("backend.shared.helpers.settings.get_string", side_effect=fake_get_string), \
+             patch("backend.shared.helpers.settings.set_string", side_effect=fake_set_string):
+            stats1 = await tr.run_entry_baseline_reconciliation()
+            stats2 = await tr.run_entry_baseline_reconciliation()
+
+        rows = await _rows(rc_session_factory)
+        assert (("AAA26DECFUT", date(2026, 12, 14)) in {(r.symbol, r.session_date) for r in rows})
+        assert stats1["inserted"] + stats2["inserted"] == 3
+        # The cursor genuinely reached yesterday -- the root is caught up,
+        # never stuck at the Nov 4 close.
+        assert cursor_store[tr._tr_cursor_key("AAA")] == "2026-12-20"
+
     async def test_second_run_after_budget_exhaustion_finishes_the_remaining_root(self, rc_session_factory):
         """End-to-end confirmation of the stall fix across two runs with
         a tiny shared budget: root A (3 transition days) and root B
@@ -660,7 +705,10 @@ class TestCursorAndPacing:
                 price=price, trade_id=f"T-{sym}-{d}", symbol_root=sym[:3],
                 instrument_type="future",
             )
-        cursor_store: dict = {}
+        # Seed the Kite tradebook sync's own "synced through" marker so
+        # this run's upper bound isn't capped below yesterday (2026-11-09)
+        # -- see the "Tradebook-sync-lag safety" addition.
+        cursor_store: dict = {tr._MTD_SYNCED_THROUGH_KEY: "2026-11-09"}
 
         async def fake_set_string(key, value, **kw):
             cursor_store[key] = value
@@ -733,7 +781,10 @@ class TestEndToEnd:
              _registry_patch({"ZG0790": "Z1####"}), \
              patch("backend.shared.helpers.date_time_utils.timestamp_indian",
                    return_value=datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)), \
-             patch("backend.shared.helpers.settings.get_string", return_value=""), \
+             patch("backend.shared.helpers.settings.get_string",
+                   side_effect=lambda key, default="": (
+                       "2026-11-09" if key == tr._MTD_SYNCED_THROUGH_KEY else default
+                   )), \
              patch("backend.shared.helpers.settings.set_string", new=AsyncMock()):
             stats = await tr.run_entry_baseline_reconciliation()
 
@@ -751,6 +802,61 @@ class TestEndToEnd:
         assert row.algo_order_id is None
         assert row.reconcile_key == "ZG0790|GOLD26DECFUT|2026-11-04"
 
+    async def test_missing_synced_through_marker_skips_the_whole_run(self, rc_session_factory):
+        """No `kite_console_pnl_sync` marker yet (fresh deploy) -- this
+        job must never guess an upper bound; it skips entirely rather
+        than trusting potentially-unsynced tradebook data."""
+        await _seed(rc_session_factory, [
+            _broker_account("ZG0790", "zerodha_kite"),
+            _dbook("ZG0790", date(2026, 11, 2), "GOLD26DECFUT", 50, 125000.0),
+            _dbook("ZG0790", date(2026, 11, 4), "GOLD26DECFUT", 0, 0.0),
+        ])
+        exec_ts = datetime(2026, 11, 4, 9, 30, tzinfo=timezone.utc)
+        await _tradebook_row(
+            rc_session_factory, account_masked="Z1####", symbol="GOLD26DECFUT",
+            trade_date=date(2026, 11, 4), exec_time=exec_ts, price=125500.0,
+            trade_id="T9", symbol_root="GOLD", instrument_type="future", buy=False, qty=50,
+        )
+        with _patch_async_session(rc_session_factory), \
+             _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.shared.helpers.date_time_utils.timestamp_indian",
+                   return_value=datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)), \
+             patch("backend.shared.helpers.settings.get_string", return_value=""), \
+             patch("backend.shared.helpers.settings.set_string", new=AsyncMock()) as set_mock:
+            stats = await tr.run_entry_baseline_reconciliation()
+        assert stats["inserted"] == 0
+        assert await _rows(rc_session_factory) == []
+        set_mock.assert_not_awaited()
+
+    async def test_synced_through_marker_caps_the_upper_bound(self, rc_session_factory):
+        """A transition dated AFTER the sync's own 'synced through'
+        marker must not be reconciled this run -- its own tradebook rows
+        cannot yet be trusted to be complete, even though they happen to
+        already be present in this test's fixture."""
+        await _seed(rc_session_factory, [
+            _broker_account("ZG0790", "zerodha_kite"),
+            _dbook("ZG0790", date(2026, 11, 2), "GOLD26DECFUT", 50, 125000.0),
+            _dbook("ZG0790", date(2026, 11, 4), "GOLD26DECFUT", 0, 0.0),
+        ])
+        exec_ts = datetime(2026, 11, 4, 9, 30, tzinfo=timezone.utc)
+        await _tradebook_row(
+            rc_session_factory, account_masked="Z1####", symbol="GOLD26DECFUT",
+            trade_date=date(2026, 11, 4), exec_time=exec_ts, price=125500.0,
+            trade_id="T9", symbol_root="GOLD", instrument_type="future", buy=False, qty=50,
+        )
+        with _patch_async_session(rc_session_factory), \
+             _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.shared.helpers.date_time_utils.timestamp_indian",
+                   return_value=datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)), \
+             patch("backend.shared.helpers.settings.get_string",
+                   side_effect=lambda key, default="": (
+                       "2026-11-03" if key == tr._MTD_SYNCED_THROUGH_KEY else default
+                   )), \
+             patch("backend.shared.helpers.settings.set_string", new=AsyncMock()):
+            stats = await tr.run_entry_baseline_reconciliation()
+        assert stats["inserted"] == 0
+        assert await _rows(rc_session_factory) == []
+
     async def test_second_run_does_not_duplicate_the_same_transition(self, rc_session_factory):
         await _seed(rc_session_factory, [
             _broker_account("ZG0790", "zerodha_kite"),
@@ -763,7 +869,7 @@ class TestEndToEnd:
             trade_date=date(2026, 11, 4), exec_time=exec_ts, price=125500.0,
             trade_id="T9", symbol_root="GOLD", instrument_type="future", buy=False, qty=50,
         )
-        cursor_store = {}
+        cursor_store = {tr._MTD_SYNCED_THROUGH_KEY: "2026-11-09"}
 
         async def fake_set_string(key, value, **kw):
             cursor_store[key] = value

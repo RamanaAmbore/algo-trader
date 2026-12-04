@@ -112,10 +112,31 @@ this module only makes plain broker REST calls
 call this backend already makes from dozens of other routes/background
 tasks) — there is no browser-automation risk to avoid here. Hooked into
 `_daily_pnl_sync_cycle()` (same prod-only gate, same fire-and-forget
-task) AFTER the Kite tradebook sync subprocess step completes — so the
-tradebook rows this module needs already exist — and BEFORE the Dhan
+task) AFTER the Kite tradebook sync subprocess step, so most of the time
+the tradebook rows this module needs already exist — AND BEFORE the Dhan
 steps, so a slow or failing reconciliation run never blocks Dhan's own
 sync.
+
+**Tradebook-sync-lag safety (post-review addition).** `_run_pnl_sync_step()`
+(`background.py`) swallows a launch failure, timeout or non-zero exit
+and only logs CRITICAL — it never raises — so this module runs
+regardless of whether the Kite sync step it ran right after actually
+succeeded (confirmed real incident: the Kite step was killed at its
+then-900s timeout mid-run on 2026-12-03). Without a cap, a real
+`daily_book` transition whose own tradebook rows simply haven't synced
+YET reads identically to a genuine settlement-only change with no real
+trade (`skipped_no_trade`) — and since the cursor then advances past it
+(see the stall fix below), that would be a PERMANENT, silent loss of a
+genuinely reconcilable transition. This module instead reads the SAME
+"month to date synced through" marker
+(`task_markers.kite_console_pnl_sync_last_mtd_end_date`,
+`_MTD_SYNCED_THROUGH_KEY`) the sync script's own always-on MTD plan
+advances ONLY on real success, for EVERY segment (equity, derivatives,
+commodities) every 05:30 IST wake-up regardless of whether an NFO/MCX
+expiry trigger fired that day, and caps its own `yesterday` upper bound
+at `min(yesterday, synced_through)`. A missing marker (a fresh deploy,
+or the sync script has genuinely never completed once) skips the WHOLE
+run rather than guessing an upper bound.
 
 Never a correctness gate, same convention as `entry_baseline.py`: every
 public entry point here is best-effort and swallows its own failures.
@@ -143,6 +164,17 @@ DEFAULT_BATCH_SIZE = 80
 
 _RECONCILE_CURSOR_PREFIX = "task_markers.entry_baseline_reconcile_cursor_"
 
+# The SAME marker `scripts/kite_console_pnl_sync.py:mark_mtd_synced_through()`
+# writes (`_MTD_MARKER_KEY` there) -- read here as a plain string literal,
+# never an import, since importing that module pulls in its Playwright
+# dependency (exactly the OOM/blocking risk this job's own module
+# docstring explains it stays clear of). This is the "month to date"
+# marker, refreshed every 05:30 IST wake-up for EVERY segment including
+# commodities/derivatives, REGARDLESS of whether an NFO/MCX expiry
+# trigger fired that day -- see this module's own "Tradebook-sync-lag
+# safety" section below for why this job caps its own upper bound here.
+_MTD_SYNCED_THROUGH_KEY = "task_markers.kite_console_pnl_sync_last_mtd_end_date"
+
 
 def _tr_reconcile_key(account: str, symbol: str, session_date: date) -> str:
     """The transition's own natural identity -- see module docstring's
@@ -152,6 +184,23 @@ def _tr_reconcile_key(account: str, symbol: str, session_date: date) -> str:
 
 def _tr_cursor_key(root: str) -> str:
     return f"{_RECONCILE_CURSOR_PREFIX}{root.upper()}"
+
+
+def _tr_read_mtd_synced_through() -> Optional[date]:
+    """The Kite tradebook sync's own "synced through" marker (see
+    `_MTD_SYNCED_THROUGH_KEY`'s own comment). `None` when the marker has
+    never been written -- the caller treats that as "cannot trust ANY
+    tradebook data yet" and skips the whole run, never a silent
+    unbounded-upper-date fallback."""
+    from backend.shared.helpers.settings import get_string
+
+    raw = get_string(_MTD_SYNCED_THROUGH_KEY, "")
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
 
 
 def _tr_read_cursor(root: str) -> Optional[date]:
@@ -562,13 +611,27 @@ async def _tr_process_window(
 ) -> "tuple[bool, Optional[date]]":
     """One `reconstruct_position_timeline()` call's worth of transitions.
 
-    Returns `(ok, safe_through)`. `safe_through` is the `as_of` of the
-    LAST frame that was FULLY processed with no budget exhaustion and no
-    broker error mid-frame -- the caller advances the resume cursor only
-    that far, never blindly to `end`. This is deliberately NOT
-    "all-or-nothing per window": a 25-day window can hold several real
-    transition days, and advancing the cursor only past the genuinely
-    safe prefix means
+    Returns `(ok, safe_through)`.
+
+    On a FULLY-completed window (every frame considered, no budget
+    exhaustion, no broker error) `safe_through = end` -- the window's
+    own end, NOT the last real transition's own date. This matters for a
+    root that goes quiet: a `daily_book`-seed-only or completely empty
+    window must still advance the cursor all the way to `end`, or a
+    quiet root's cursor gets stuck at its last real transition FOREVER
+    and can never reach a later window where its NEXT (e.g. outside-
+    platform) trade actually lives -- a real bug this review fixed
+    (earlier draft returned the last frame's own `as_of`, including the
+    seed's, even on full completion).
+
+    On an EARLY exit (budget exhausted mid-window, or a broker error on
+    one frame), `safe_through` is the `as_of` of the LAST REAL
+    TRANSITION FRAME that fully completed before the exit -- never a
+    seed frame (seed represents the carried-forward baseline, not a new
+    transition, and must never itself advance the cursor). This is
+    deliberately NOT "all-or-nothing per window": a 25-day window can
+    hold several real transition days, and advancing only past the
+    genuinely safe prefix means
       (a) a budget-exhausted run still makes guaranteed forward progress
           (fixes a real stall: charging budget per-LEG but only ever
           advancing per-WINDOW meant a root with more changed legs than
@@ -578,6 +641,11 @@ async def _tr_process_window(
       (b) a transient broker outage on one day's option-spot fetch
           doesn't retroactively block re-trying that SAME day later,
           while still keeping whatever came before it genuinely done.
+
+    The budget check sits at each FRAME's own boundary (never mid-frame)
+    -- a frame that has started is always run to completion, even past
+    zero, so a single day with more changed legs than the whole
+    per-run budget still finishes rather than never completing.
 
     `ok=False` only on a hard failure (`FrameCapExceeded`, never expected
     given the window-size bound but defended anyway, or an unexpected
@@ -602,26 +670,30 @@ async def _tr_process_window(
         return False, None
 
     history = _tr_build_qty_history(frames)
-    safe_through: Optional[date] = None
+    last_done: Optional[date] = None
     for idx, fr in enumerate(frames):
         if fr.event_type == "seed" or not fr.changed_legs:
-            safe_through = fr.as_of
+            # Not a real transition -- never advances `last_done`, and
+            # never itself exits early (nothing to charge budget for).
             continue
+        if budget[0] <= 0:
+            # Stop BEFORE starting a new frame -- a frame already in
+            # progress always runs to completion (see docstring).
+            return True, last_done
         prev_state = history[idx]
         frame_had_error = False
-        budget_exhausted = False
         for leg in fr.changed_legs:
-            if budget[0] <= 0:
-                budget_exhausted = True
-                break
             budget[0] -= 1
             stats["transitions_considered"] += 1
             if await _tr_process_leg_transition(session, leg, fr.as_of, prev_state, stats):
                 frame_had_error = True
-        if budget_exhausted or frame_had_error:
-            return True, safe_through
-        safe_through = fr.as_of
-    return True, safe_through
+        if frame_had_error:
+            return True, last_done
+        last_done = fr.as_of
+    # Every frame in this window was fully, safely considered -- including
+    # the common case of zero real transitions -- so the window's own end
+    # is the correct advance point.
+    return True, end
 
 
 async def _tr_process_root(
@@ -711,6 +783,33 @@ async def run_entry_baseline_reconciliation(batch_size: int = DEFAULT_BATCH_SIZE
 
             today = timestamp_indian().date()
             yesterday = today - timedelta(days=1)
+
+            # Tradebook-sync-lag safety (post-review addition): the Kite
+            # tradebook sync step this job runs right after can legitimately
+            # fail or time out partway through (confirmed real incident,
+            # 2026-12-03, killed at its then-900s cap mid-run) WITHOUT
+            # raising -- `_run_pnl_sync_step()` swallows a launch failure,
+            # timeout or non-zero exit and just logs CRITICAL, so this job
+            # runs regardless. Without a cap, a `daily_book` transition on a
+            # day whose tradebook rows simply haven't synced YET reads
+            # identically to a genuine settlement-only change with no real
+            # trade -- `skipped_no_trade`, permanently, since the cursor
+            # then advances past it. Capping the upper bound at the SAME
+            # "month to date synced through" marker the sync script itself
+            # advances only on real success means this job never looks past
+            # a day its own tradebook data cannot yet be trusted for. A
+            # missing marker (fresh deploy, sync never run) skips the WHOLE
+            # run rather than guessing.
+            synced_through = _tr_read_mtd_synced_through()
+            if synced_through is None:
+                logger.info(
+                    "[ENTRY-BASELINE-RECONCILE] no kite_console_pnl_sync "
+                    "'synced through' marker yet -- skipping this run "
+                    "entirely rather than trusting unsynced tradebook data"
+                )
+                return stats
+            yesterday = min(yesterday, synced_through)
+
             budget = [int(batch_size)]
             for root in roots:
                 if budget[0] <= 0:
