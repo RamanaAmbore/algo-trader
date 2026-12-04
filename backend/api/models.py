@@ -1005,25 +1005,70 @@ class FoEntryBaseline(Base):
     `positions.py:_model_price_futures_leg`'s "a future's basis to spot
     is assumed constant" docstring) -- never a second quote fetch.
 
-    `algo_order_id` is UNIQUE -- the idempotency key against duplicate
-    postback delivery (`INSERT ... ON CONFLICT (algo_order_id) DO
-    NOTHING`). `session_date` is derived via
-    `expiry_freeze.session_date_of(filled_at)`, never a naive
+    `algo_order_id` is UNIQUE and NULLABLE (nullable added 2026-12,
+    reconciliation follow-up below) -- the idempotency key against
+    duplicate postback delivery for the LIVE capture path (`INSERT ...
+    ON CONFLICT (algo_order_id) DO NOTHING`). `session_date` is derived
+    via `expiry_freeze.session_date_of(filled_at)`, never a naive
     `.date()` -- MCX-evening-session-safe, consistent with every other
-    "which trading session" question in this codebase."""
+    "which trading session" question in this codebase.
+
+    **Two independent write paths, two independent idempotency keys
+    (2026-12 addition -- `backend/api/algo/entry_baseline_reconcile.py`)**:
+    the live postback-triggered capture above only ever sees a fill that
+    passed through THIS platform's own order-tracking flow
+    (`_pb_write_ledger_fills`). A real, confirmed gap -- 37% of historical
+    F&O trades (683 of 1,860) predate the first `AlgoOrder` row ever
+    created, and the operator has confirmed trades are still sometimes
+    placed manually via the Kite app directly, outside this platform's
+    flow, ON AN ONGOING BASIS -- means that gap never closes on its own.
+    `entry_baseline_reconcile.py` closes both the one-off historical
+    backlog and the ongoing gap with ONE mechanism: it detects real
+    POSITION-CHANGE TRANSITIONS (the same day-over-day `daily_book` diff
+    `payoff_clip.py:reconstruct_position_timeline()` already performs --
+    reused wholesale, never re-implemented) that have no
+    `fo_entry_baselines` row yet, and backfills exactly ONE row per
+    transition from the Kite tradebook (`broker_pnl_history`), using the
+    LAST contributing trade's own timestamp as the capture moment (a
+    transition can be composed of several individual fills/orders; this
+    deliberately does NOT write one row per raw trade).
+
+      - `algo_order_id` is `NULL` for every reconcile-path row (it has no
+        AlgoOrder at all) -- the live path's own `ON CONFLICT
+        (algo_order_id) DO NOTHING` idempotency is unaffected: Postgres
+        and SQLite both treat every NULL as distinct under a UNIQUE
+        constraint, so any number of NULL rows can coexist without
+        colliding with each other or with a real `algo_order_id`.
+      - `reconcile_key` (nullable, UNIQUE) is the reconcile path's OWN
+        idempotency key -- `f"{account}|{symbol}|{session_date.isoformat()}"`,
+        the transition's own natural identity (the same triple
+        `TimelineFrame`/this table's own lookup index already use), NOT
+        `trade_id`. A transition is the unit of work, not a trade -- a
+        late-posted trade on a re-sync can change which trade was "last"
+        for an ALREADY-captured transition without that transition being
+        genuinely new, so `trade_id` must never be the dedup key.
+      - `trade_id` (nullable, NOT unique) is purely forensic -- the last
+        contributing trade's own id, for traceability only.
+
+    See `entry_baseline_reconcile.py`'s own module docstring for the full
+    design (batch pacing, the 25-day window bound vs `payoff_clip.MAX_FRAMES`,
+    Kite-only scope, and the historical-spot-resolution degrade rule)."""
     __tablename__ = "fo_entry_baselines"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    algo_order_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("algo_orders.id", ondelete="CASCADE"), nullable=False,
+    algo_order_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("algo_orders.id", ondelete="CASCADE"), nullable=True,
     )
     account: Mapped[str]  = mapped_column(String(32), nullable=False)
     symbol: Mapped[str]   = mapped_column(String(64), nullable=False)
     exchange: Mapped[str] = mapped_column(String(8), nullable=False)
     side: Mapped[str]     = mapped_column(String(4), nullable=False)  # BUY/SELL
-    # Contracts filled in THIS specific fill -- never the resultant
-    # position quantity, never lots. Combined with `side` this gives
-    # the signed trade size for an order-shaped overlay.
+    # Contracts for THIS transition -- never lots. For the live path this
+    # is one fill's own traded quantity; for the reconcile path (2026-12)
+    # it is the NET signed quantity change (|curr_qty - prev_qty| from the
+    # daily_book diff) the transition represents, which may be the sum of
+    # several individual trades. Combined with `side` this gives the
+    # signed trade size for an order-shaped overlay either way.
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     fill_price: Mapped[float] = mapped_column(Numeric(16, 4), nullable=False)
     underlying_exchange: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
@@ -1036,11 +1081,23 @@ class FoEntryBaseline(Base):
     )
     session_date: Mapped[date] = mapped_column(Date, nullable=False)
     # Which caller captured this fill -- "kite_postback" / "dhan_groww_postback"
-    # / "chase_terminal" / "order_truth_reconcile" -- forensic only.
+    # / "chase_terminal" / "order_truth_reconcile" / "tradebook_reconcile"
+    # (2026-12, the day-level backfill/outside-platform-trade mechanism
+    # above) -- forensic only.
     source: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Forensic only (2026-12) -- the last contributing Kite tradebook
+    # trade's own `trade_id` for a reconcile-path row; always NULL for a
+    # live-path row (not cheaply available at postback time; see this
+    # column's own idempotency note above -- it is NEVER the dedup key).
+    trade_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    # The reconcile path's OWN idempotency key (2026-12) -- see the class
+    # docstring's "Two independent write paths" section. Always NULL for
+    # a live-path row.
+    reconcile_key: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("algo_order_id", name="uq_fo_entry_baselines_algo_order_id"),
+        UniqueConstraint("reconcile_key", name="uq_fo_entry_baselines_reconcile_key"),
         # Backs both consumers' lookups -- `(account, symbol, session_date)`
         # is the shared key shape `entry_baseline.fetch_entry_baseline_rows()`
         # queries on; `side` is filtered in Python (small per-key row count).

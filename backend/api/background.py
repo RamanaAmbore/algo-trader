@@ -1263,6 +1263,25 @@ async def _daily_pnl_sync_cycle() -> None:
         ("kite sync (P&L + tradebook + ledger)",
          [python, "-m", "scripts.kite_console_pnl_sync", "--mode", "sync"],
          _PNL_SYNC_KITE_STEP_TIMEOUT_S),
+    ]
+    for label, argv, timeout_s in steps:
+        await _run_pnl_sync_step(label, argv, root=root, timeout_s=timeout_s)
+
+    # entry_baseline_reconcile — runs IN-PROCESS (never a subprocess; see
+    # that module's own docstring for why), AFTER the Kite tradebook sync
+    # step above so the `broker_pnl_history` rows it reads already exist,
+    # and BEFORE the Dhan steps below so a slow/failing reconciliation run
+    # never blocks Dhan's own sync. Independently wrapped — its own
+    # internal try/except never raises, this outer one is pure defense in
+    # depth, matching every other step in this cycle's "one step's
+    # failure never blocks the next" rule.
+    try:
+        from backend.api.algo.entry_baseline_reconcile import run_entry_baseline_reconciliation
+        await run_entry_baseline_reconciliation()
+    except Exception as exc:
+        logger.critical(f"[PNL-SYNC] entry-baseline reconciliation crashed: {exc}")
+
+    steps = [
         ("dhan sync (tradebook + ledger, incremental default)",
          [python, "-m", "scripts.dhan_pnl_sync"],
          _PNL_SYNC_STEP_TIMEOUT_S),
