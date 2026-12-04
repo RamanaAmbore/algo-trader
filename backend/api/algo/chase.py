@@ -287,7 +287,7 @@ async def _chase_terminal_update_db(
                         # chase-filled order with a strategy_id silently
                         # never reached the strategy lot ledger.
                         from backend.api.routes.orders_postback import _pb_write_ledger_fills
-                        await _pb_write_ledger_fills(_s, [row])
+                        await _pb_write_ledger_fills(_s, [row], source="chase_terminal")
                         await _s.commit()
                         # Gap fix (2026-10): chase is the primary
                         # fill-detection path for Dhan/Groww (whose

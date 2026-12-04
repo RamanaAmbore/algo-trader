@@ -724,7 +724,7 @@ async def test_chase_terminal_update_db_ledger_write_actually_invoked():
             attempts=1, final_price=88.0, error=None,
         )
 
-    mock_ledger.assert_awaited_once_with(mock_session, [mock_row])
+    mock_ledger.assert_awaited_once_with(mock_session, [mock_row], source="chase_terminal")
 
 
 @pytest.mark.asyncio

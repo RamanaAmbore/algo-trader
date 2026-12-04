@@ -347,7 +347,7 @@ async def _sync_algo_order_rows(
         # ledger entries for Dhan/Groww fills — only the Kite postback path
         # (_pb_event_kite) called _pb_write_ledger_fills. Live fills routed
         # through Dhan/Groww silently never reached the strategy lot ledger.
-        await _pb_write_ledger_fills(_s, _filled_rows)
+        await _pb_write_ledger_fills(_s, _filled_rows, source=f"{broker_id}_postback")
         await _s.commit()
 
         for _r in _rows:
@@ -626,13 +626,54 @@ async def _pb_ledger_fill_row(_s, _r, record_fn) -> None:
         )
 
 
-async def _pb_write_ledger_fills(_s, filled_rows: list) -> None:
-    """Record FIFO ledger entries and fill alerts for every newly FILLED row."""
+def _pb_entry_baseline_spec(_r, source: str) -> dict:
+    """Plain-primitive dict for one filled `AlgoOrder` row — never the
+    bound ORM row itself, since the caller's own DB session may close
+    before `entry_baseline._capture_one()`'s scheduled task runs. See
+    that module's own docstring for the write-time filter applied to
+    this spec."""
+    return {
+        "algo_order_id": int(_r.id),
+        "account": str(_r.account or ""),
+        "symbol": str(_r.symbol or ""),
+        "exchange": str(_r.exchange or "NFO"),
+        "side": str(_r.transaction_type or "BUY"),
+        "quantity": int(_r.filled_quantity or _r.quantity or 0),
+        "fill_price": float(_r.fill_price) if _r.fill_price else 0.0,
+        "mode": str(_r.mode or "live"),
+        "filled_at": _r.filled_at,
+        "source": source,
+    }
+
+
+async def _pb_write_ledger_fills(_s, filled_rows: list, *, source: str = "unknown") -> None:
+    """Record FIFO ledger entries and fill alerts for every newly FILLED
+    row, then schedule the entry-baseline capture (real underlying price
+    at fill time — see `entry_baseline.py`) for each of them.
+
+    This is the single choke point every live-fill writer (Kite
+    postback, Dhan/Groww postback, chase terminal, broker-truth
+    reconcile) funnels through with an open session and committed rows
+    in scope — see each call site's own `source=` label. The capture
+    itself is scheduled via `schedule_entry_baseline_capture()`
+    (non-blocking, `asyncio.create_task` under the hood) so this
+    function's own callers are never slowed by a quote round-trip.
+
+    The scheduling call itself is wrapped in its own try/except — a
+    failure building/scheduling the capture specs (vanishingly unlikely;
+    the real fetch/skip logic lives inside `entry_baseline._capture_one`,
+    which already swallows its own exceptions) must never take down the
+    ledger/notify work this function already did for a real fill."""
     from backend.api.algo.lot_ledger import record_fill as _record_ledger_fill
     from backend.api.algo.fill_notify import notify_fills
+    from backend.api.algo.entry_baseline import schedule_entry_baseline_capture
     for _r in filled_rows:
         await _pb_ledger_fill_row(_s, _r, _record_ledger_fill)
     await notify_fills(filled_rows)
+    try:
+        schedule_entry_baseline_capture([_pb_entry_baseline_spec(_r, source) for _r in filled_rows])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[ENTRY-BASELINE] schedule_entry_baseline_capture call failed: {exc}")
 
 
 async def _pb_write_timeline_events(
@@ -781,7 +822,7 @@ async def _pb_event_kite(
                     _filled_rows.append(_r)
             await _s.commit()
 
-            await _pb_write_ledger_fills(_s, _filled_rows)
+            await _pb_write_ledger_fills(_s, _filled_rows, source="kite_postback")
             await _s.commit()
 
         await _pb_write_timeline_events(

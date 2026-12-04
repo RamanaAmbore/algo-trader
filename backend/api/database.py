@@ -534,6 +534,7 @@ async def _migrate_create_tables(conn) -> None:
         CodeMetricsSnapshot, MarketLifecycleEvent, MarketHoliday,
         MarketSpecialSession, BrokerAccount, PerfSnapshot, AppMessage,
         ExchangeSchedule, TickerCalendarVerdict, BrokerPnlHistory,
+        FoEntryBaseline,
     )
     from sqlalchemy import text
     _branch_local_tables = [

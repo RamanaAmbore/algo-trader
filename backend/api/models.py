@@ -964,6 +964,93 @@ class AlgoEvent(Base):
     )
 
 
+class FoEntryBaseline(Base):
+    """Real underlying-market price captured at the moment of an F&O
+    (option OR future) fill -- one row per qualifying fill, written by
+    `backend/api/algo/entry_baseline.py:schedule_entry_baseline_capture()`
+    from the single postback/chase/reconcile choke point
+    `orders_postback.py:_pb_write_ledger_fills`.
+
+    Captured on EVERY qualifying live fill regardless of whether it
+    opens, adds to, reduces, or closes a position -- there is
+    deliberately no "is this the opening fill" filter at write time (see
+    the module docstring in `entry_baseline.py` for why). Two
+    consumers read this table:
+
+      1. `positions.py:_enrich_model_day_pnl` -- for a same-day-opened
+         OPTION leg with no `daily_book` settlement baseline yet, this
+         table supplies an entry-session σ-calibration baseline
+         (`S_base`/`ltp_base`). Selected at READ time by picking the
+         most-recent row for `(account, symbol, session_date=today)`
+         whose `side` matches the position's CURRENT qty sign -- this
+         one rule excludes a reducing/closing fill (its side is opposite
+         the resulting position's sign) with no extra bookkeeping.
+      2. `payoff_clip.py` -- for ANY transition frame's day (not just
+         today's), overlays the REAL order(s) that caused that frame
+         (side/quantity/fill price) instead of the resulting position
+         state, and anchors the chart's spot marker to the real
+         underlying price at fill time instead of a fabricated
+         strike-mean placeholder.
+
+    `underlying_exchange`/`underlying_symbol`/`underlying_price` are
+    NULLABLE -- a quote failure, a cold anchor resolution, or the
+    staleness guard (a late capture, e.g. from the 5s postback-followup
+    or chase-reconcile paths, must never be calibrated against a spot
+    fetched long after the real fill) means this fill's own order-shape
+    info (side/quantity/fill_price) is still captured and useful for
+    consumer 2's order overlay, even with no real spot resolved for
+    consumer 1 or the chart's spot marker. For a FUTURES fill the
+    future's own `fill_price` IS the underlying reference (this
+    codebase's own established convention -- see
+    `positions.py:_model_price_futures_leg`'s "a future's basis to spot
+    is assumed constant" docstring) -- never a second quote fetch.
+
+    `algo_order_id` is UNIQUE -- the idempotency key against duplicate
+    postback delivery (`INSERT ... ON CONFLICT (algo_order_id) DO
+    NOTHING`). `session_date` is derived via
+    `expiry_freeze.session_date_of(filled_at)`, never a naive
+    `.date()` -- MCX-evening-session-safe, consistent with every other
+    "which trading session" question in this codebase."""
+    __tablename__ = "fo_entry_baselines"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    algo_order_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("algo_orders.id", ondelete="CASCADE"), nullable=False,
+    )
+    account: Mapped[str]  = mapped_column(String(32), nullable=False)
+    symbol: Mapped[str]   = mapped_column(String(64), nullable=False)
+    exchange: Mapped[str] = mapped_column(String(8), nullable=False)
+    side: Mapped[str]     = mapped_column(String(4), nullable=False)  # BUY/SELL
+    # Contracts filled in THIS specific fill -- never the resultant
+    # position quantity, never lots. Combined with `side` this gives
+    # the signed trade size for an order-shaped overlay.
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    fill_price: Mapped[float] = mapped_column(Numeric(16, 4), nullable=False)
+    underlying_exchange: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
+    underlying_symbol: Mapped[Optional[str]]   = mapped_column(String(64), nullable=True)
+    underlying_price: Mapped[Optional[float]]  = mapped_column(Numeric(16, 4), nullable=True)
+    filled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    session_date: Mapped[date] = mapped_column(Date, nullable=False)
+    # Which caller captured this fill -- "kite_postback" / "dhan_groww_postback"
+    # / "chase_terminal" / "order_truth_reconcile" -- forensic only.
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("algo_order_id", name="uq_fo_entry_baselines_algo_order_id"),
+        # Backs both consumers' lookups -- `(account, symbol, session_date)`
+        # is the shared key shape `entry_baseline.fetch_entry_baseline_rows()`
+        # queries on; `side` is filtered in Python (small per-key row count).
+        Index(
+            "ix_fo_entry_baselines_acct_sym_session",
+            "account", "symbol", "session_date",
+        ),
+    )
+
+
 class AlgoOrderEvent(Base):
     """Append-only per-order timeline. One row per state transition so
     operators have a full audit trail (placed → chase_modify × N → fill /

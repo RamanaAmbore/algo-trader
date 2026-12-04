@@ -1003,7 +1003,7 @@ async def apply_order_truth(
         await _s.commit()
         if truth.algo_status == "FILLED":
             from backend.api.routes.orders_postback import _pb_write_ledger_fills
-            await _pb_write_ledger_fills(_s, [row])
+            await _pb_write_ledger_fills(_s, [row], source="order_truth_reconcile")
             await _s.commit()
     return True
 

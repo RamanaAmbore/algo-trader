@@ -58,6 +58,101 @@ def test_postback_fanout_is_defined():
     )
 
 
+# ---------------------------------------------------------------------------
+# _pb_write_ledger_fills — entry-baseline capture scheduling (2026-12-03)
+#
+# `_pb_write_ledger_fills` is the single choke point every live-fill
+# writer funnels through; it must schedule exactly one entry-baseline
+# capture task per filled row, regardless of instrument kind or whether
+# the fill opens/adds/reduces/closes a position (there is no `intent`
+# filter at this layer at all — see `entry_baseline.py`'s own module
+# docstring for why). It must also never raise even if the capture
+# module itself throws, since this runs inline in the postback/chase/
+# reconcile hot path.
+# ---------------------------------------------------------------------------
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+
+def _fake_filled_row(**overrides):
+    base = dict(
+        id=1, account="ZG0790", symbol="GOLD26DEC126000CE", exchange="MCX",
+        transaction_type="BUY", quantity=1, filled_quantity=1, fill_price=234.5,
+        mode="live", filled_at=None, strategy_id=None,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+class TestPbWriteLedgerFillsSchedulesEntryBaselineCapture:
+    @pytest.mark.asyncio
+    async def test_one_capture_spec_scheduled_per_filled_row(self):
+        from backend.api.routes.orders_postback import _pb_write_ledger_fills
+
+        rows = [_fake_filled_row(id=1), _fake_filled_row(id=2, symbol="GOLD26DECFUT")]
+        with patch("backend.api.algo.lot_ledger.record_fill", new=AsyncMock()), \
+             patch("backend.api.algo.fill_notify.notify_fills", new=AsyncMock()), \
+             patch("backend.api.algo.entry_baseline.schedule_entry_baseline_capture") as sched:
+            await _pb_write_ledger_fills(AsyncMock(), rows, source="kite_postback")
+
+        sched.assert_called_once()
+        (specs,), _ = sched.call_args
+        assert len(specs) == 2
+        assert {s["algo_order_id"] for s in specs} == {1, 2}
+
+    @pytest.mark.asyncio
+    async def test_source_label_threaded_into_every_spec(self):
+        from backend.api.routes.orders_postback import _pb_write_ledger_fills
+
+        rows = [_fake_filled_row(id=1)]
+        with patch("backend.api.algo.lot_ledger.record_fill", new=AsyncMock()), \
+             patch("backend.api.algo.fill_notify.notify_fills", new=AsyncMock()), \
+             patch("backend.api.algo.entry_baseline.schedule_entry_baseline_capture") as sched:
+            await _pb_write_ledger_fills(AsyncMock(), rows, source="chase_terminal")
+
+        (specs,), _ = sched.call_args
+        assert specs[0]["source"] == "chase_terminal"
+
+    @pytest.mark.asyncio
+    async def test_a_closing_or_futures_fill_is_scheduled_the_same_as_any_other(self):
+        """No `intent`/`kind` short-circuit at this layer at all — every
+        filter (option-vs-future, open-vs-close) lives inside
+        `entry_baseline._capture_one()`, never here."""
+        from backend.api.routes.orders_postback import _pb_write_ledger_fills
+
+        rows = [
+            _fake_filled_row(id=1, symbol="GOLD26DECFUT", transaction_type="SELL"),
+            _fake_filled_row(id=2, symbol="GOLD26DEC126000CE", transaction_type="SELL"),
+        ]
+        with patch("backend.api.algo.lot_ledger.record_fill", new=AsyncMock()), \
+             patch("backend.api.algo.fill_notify.notify_fills", new=AsyncMock()), \
+             patch("backend.api.algo.entry_baseline.schedule_entry_baseline_capture") as sched:
+            await _pb_write_ledger_fills(AsyncMock(), rows, source="dhan_postback")
+
+        (specs,), _ = sched.call_args
+        assert len(specs) == 2
+
+    @pytest.mark.asyncio
+    async def test_capture_module_exception_never_propagates_to_the_caller(self):
+        """A SYNCHRONOUS failure scheduling the capture (e.g. a
+        programming error building the specs) must never break the
+        postback's own ledger/notify writes, which already completed by
+        the time this call happens."""
+        from backend.api.routes.orders_postback import _pb_write_ledger_fills
+
+        rows = [_fake_filled_row(id=1)]
+        with patch("backend.api.algo.lot_ledger.record_fill", new=AsyncMock()), \
+             patch("backend.api.algo.fill_notify.notify_fills", new=AsyncMock()) as notify, \
+             patch("backend.api.algo.entry_baseline.schedule_entry_baseline_capture",
+                   side_effect=RuntimeError("boom")):
+            await _pb_write_ledger_fills(AsyncMock(), rows, source="kite_postback")  # must not raise
+            notify.assert_awaited_once()
+
+
 def test_raw_cache_also_invalidated():
     from backend.api.routes import orders as _ord
     src = inspect.getsource(_ord._rco_invalidate_terminal_caches)
