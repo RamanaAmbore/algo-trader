@@ -3018,6 +3018,61 @@ def _model_classify_rows(rows: list) -> tuple[list[int], dict, set]:
     return fut_idx, opt_candidates, anchor_pairs_needed
 
 
+def _model_flatten_entry_rows(raw: dict) -> dict:
+    """Flatten `entry_baseline.fetch_entry_baseline_rows()`'s
+    `{(account, symbol, session_date): [row, ...]}` (each list already
+    sorted most-recent-`filled_at`-first) into the
+    `{(account, symbol, side): row}` shape `_model_resolve_leg_baseline_
+    inputs()` reads — one row PER SIDE, the most recent of that side
+    (both a BUY-side and a SELL-side entry can legitimately coexist for
+    the same symbol on the same day — e.g. bought, sold, bought again —
+    and the caller picks by the position's OWN current side). A row with
+    no resolved `underlying_price` is skipped here — Consumer 1 can
+    never calibrate σ against a `None` spot, even though that same row
+    is perfectly usable by the payoff-clip consumer's order overlay."""
+    out: dict = {}
+    for (account, symbol, _session), rows in raw.items():
+        for row in rows:
+            if row.get("underlying_price") is None:
+                continue
+            key = (account, symbol, row.get("side"))
+            if key not in out:
+                out[key] = row
+    return out
+
+
+async def _model_resolve_entry_map(rows: list, opt_candidates: dict, ref) -> dict:
+    """Batch-fetch the same-session entry-baseline tier for every option
+    candidate that FAILS the prior-session `daily_book` settlement-
+    baseline gate (`_model_leg_has_resolved_baseline`) — i.e. a leg
+    opened/added-to THIS trading session, which has nothing in
+    `daily_book` to calibrate against yet. Scoped to *ref*'s own trading
+    SESSION (`expiry_freeze.session_date_of(ref)`, never wall-clock
+    `date.today()`) so the closed-hours snapshot path (serving e.g.
+    Friday's frozen batch on a Saturday request) looks up Friday's own
+    session, not Saturday's empty one. Returns `{}` (never raises) when
+    nothing needs this tier or the fetch fails."""
+    needs_entry = [i for i in opt_candidates if not _model_leg_has_resolved_baseline(rows[i])]
+    if not needs_entry:
+        return {}
+    from backend.api.algo.expiry_freeze import session_date_of
+    from backend.api.algo.entry_baseline import fetch_entry_baseline_rows
+    from backend.api.database import async_session
+
+    session_date = session_date_of(ref)
+    keys = {
+        (str(rows[i].account or ""), rows[i].tradingsymbol, session_date)
+        for i in needs_entry
+    }
+    try:
+        async with async_session() as session:
+            raw = await fetch_entry_baseline_rows(session, keys)
+    except Exception as exc:
+        logger.warning(f"[MODEL-DAY-PNL] entry-baseline fetch failed: {exc}")
+        return {}
+    return _model_flatten_entry_rows(raw)
+
+
 def _model_price_futures_leg(r) -> "float | None":
     """One futures leg's model Day P&L. A future has no implied-vol
     component — its "model" move under this feature's own framing
@@ -3388,8 +3443,53 @@ async def _model_resolve_option_s_base_map(
     return {**db_close, **sibling_close}
 
 
+def _model_resolve_leg_baseline_inputs(
+    r, anchor_exch: str, anchor_sym: str, S_base_map: dict, baseline_ts, entry_map: "dict | None",
+) -> "tuple[float, float, object] | None":
+    """`(S_base, ltp_base, baseline_ts)` for one option leg — the
+    prior-session `daily_book` settlement tier when resolved, else the
+    SAME-SESSION entry-baseline tier (`entry_baseline.py` — a real fill
+    captured earlier today) when available, else `None`. Extracted from
+    `_model_price_one_option_candidate` purely to keep that function
+    under the radon complexity gate.
+
+    The entry-baseline tier is read-time-selected: *entry_map* is keyed
+    `(account, tradingsymbol, side)` where `side` is the row's own
+    CURRENT qty sign (`"BUY"` if long, `"SELL"` if short) — see
+    `entry_baseline.fetch_entry_baseline_rows()`'s own docstring and
+    `backend.api.models.FoEntryBaseline`'s for why this one rule
+    correctly excludes a same-day reducing/closing fill (its side is
+    opposite the resulting position's sign) with no extra bookkeeping,
+    even though that table now also carries rows for every closing fill
+    (captured for the payoff-clip consumer's own needs)."""
+    if _model_leg_has_resolved_baseline(r):
+        S_base = S_base_map.get((anchor_exch, anchor_sym))
+        if S_base is None or S_base <= 0:
+            return None
+        try:
+            ltp_base = float(r.prev_close or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if ltp_base <= 0:
+            return None
+        return S_base, ltp_base, baseline_ts
+
+    if not entry_map:
+        return None
+    side = "BUY" if (r.quantity or 0) > 0 else "SELL"
+    entry = entry_map.get((str(r.account or ""), r.tradingsymbol, side))
+    if entry is None:
+        return None
+    S_base = entry.get("underlying_price")
+    ltp_base = entry.get("fill_price")
+    if S_base is None or S_base <= 0 or ltp_base is None or ltp_base <= 0:
+        return None
+    return float(S_base), float(ltp_base), entry.get("filled_at")
+
+
 def _model_price_one_option_candidate(r, p: dict, anchor_exch: str, anchor_sym: str,
-                                     S_base_map: dict, baseline_ts, now) -> "tuple[float | None, float | None]":
+                                     S_base_map: dict, baseline_ts, now,
+                                     entry_map: "dict | None" = None) -> "tuple[float | None, float | None]":
     """One option candidate's gating + pricing — extracted from
     `_enrich_model_day_pnl`'s per-leg loop to keep that function
     under the radon complexity gate. Returns `(model_price_now,
@@ -3397,34 +3497,29 @@ def _model_price_one_option_candidate(r, p: dict, anchor_exch: str, anchor_sym: 
     calibration, or reprice failure, same "skip, never fabricate"
     convention every other helper in this family uses.
 
-    Delegates both values to `_model_price_option_leg` (unchanged
-    signature) — one σ calibration per leg, `grammar.py` itself left
-    completely untouched by the 2026-12-02 `model_price` addition. See
-    that function's own docstring for how `model_price`/`model_day_pnl`
-    are derived from the identical baseline so they can never
-    independently disagree about whether a leg priced (and why an
-    OPTION leg's raw price has no existence apart from a resolved
-    baseline at all, unlike a futures leg's — `PositionRow.model_price`'s
-    own docstring)."""
+    Baseline resolution (daily_book settlement tier, else same-session
+    entry-baseline tier) is delegated to
+    `_model_resolve_leg_baseline_inputs()` — see that function's own
+    docstring. Both values are then delegated to `_model_price_option_leg`
+    (unchanged signature) — one σ calibration per leg, `grammar.py`
+    itself left completely untouched. See that function's own docstring
+    for how `model_price`/`model_day_pnl` are derived from the identical
+    baseline so they can never independently disagree about whether a
+    leg priced (and why an OPTION leg's raw price has no existence apart
+    from a resolved baseline at all, unlike a futures leg's —
+    `PositionRow.model_price`'s own docstring)."""
     from backend.api.algo.derivatives import is_mcx_underlying
-    if not _model_leg_has_resolved_baseline(r):
+    resolved = _model_resolve_leg_baseline_inputs(r, anchor_exch, anchor_sym, S_base_map, baseline_ts, entry_map)
+    if resolved is None:
         return None, None
-    S_base = S_base_map.get((anchor_exch, anchor_sym))
-    if S_base is None or S_base <= 0:
-        return None, None
-    try:
-        ltp_base = float(r.prev_close or 0.0)
-    except (TypeError, ValueError):
-        return None, None
-    if ltp_base <= 0:
-        return None, None
+    S_base, ltp_base, baseline_ts_eff = resolved
     S_now = getattr(r, "underlying_ltp", None)
     if not S_now or S_now <= 0:
         return None, None
     is_mcx = is_mcx_underlying(p.get("root") or "")
     try:
         return _model_price_option_leg(
-            p, S_base, ltp_base, r.quantity, is_mcx, baseline_ts, float(S_now), now,
+            p, S_base, ltp_base, r.quantity, is_mcx, baseline_ts_eff, float(S_now), now,
         )
     except Exception as exc:
         logger.debug(f"[MODEL-DAY-PNL] option reprice failed for {r.tradingsymbol}: {exc}")
@@ -3554,14 +3649,27 @@ async def _enrich_model_day_pnl(rows: list, *, anchor_ts=None) -> None:
         S_base_map = await _model_resolve_option_s_base_map(
             rows, anchor_pairs_needed, ref, prior_day,
         )
-        if not S_base_map:
+        # Same-session entry-baseline tier (2026-12-03 addition) — a leg
+        # with NO daily_book settlement baseline (opened/added-to THIS
+        # session) still prices via a real fill captured earlier today.
+        # Fetched regardless of whether S_base_map resolved anything —
+        # the two tiers cover DIFFERENT legs (settlement-baseline legs
+        # vs. same-session legs), so one being present/absent says
+        # nothing about the other.
+        entry_map = await _model_resolve_entry_map(rows, opt_candidates, ref)
+        # Fixed 2026-12-03 — the blanket `if not S_base_map: return`
+        # used to skip the WHOLE per-leg loop (including this new tier)
+        # on a book where every leg opened today (no daily_book baseline
+        # for ANY of them, so S_base_map is legitimately empty even
+        # though entry_map may have everything needed).
+        if not S_base_map and not entry_map:
             return
 
         baseline_ts = _dt.combine(prior_day, _time(15, 30), tzinfo=ref.tzinfo)
 
         for i, (p, anchor_exch, anchor_sym) in opt_candidates.items():
             price_now, delta = _model_price_one_option_candidate(
-                rows[i], p, anchor_exch, anchor_sym, S_base_map, baseline_ts, now,
+                rows[i], p, anchor_exch, anchor_sym, S_base_map, baseline_ts, now, entry_map,
             )
             if price_now is not None:
                 rows[i].model_price = price_now

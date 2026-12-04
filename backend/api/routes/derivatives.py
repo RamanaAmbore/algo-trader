@@ -213,7 +213,10 @@ class DerivativesController(Controller):
             # changed. `render_frame_curve()` masks it before it ever
             # reaches `_build_frame_figure()` -- the raw account never
             # passes through this route.
-            curve = render_frame_curve(fr.legs, changed_legs=fr.changed_legs)
+            curve = render_frame_curve(
+                fr.legs, changed_legs=fr.changed_legs,
+                entry_spot=fr.entry_spot, order_overlay=fr.order_overlay,
+            )
             if curve is None:
                 continue
             curve["as_of"] = fr.as_of.isoformat()

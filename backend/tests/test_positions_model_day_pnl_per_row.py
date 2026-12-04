@@ -1461,3 +1461,239 @@ class TestModelPriceWireRoundTrip:
         r.model_price = 888.0
         masked = msgspec.structs.replace(r, account="T#####1")
         assert masked.model_price == 888.0
+
+
+# ---------------------------------------------------------------------------
+# Entry-baseline tier (2026-12-03) — a same-day-opened OPTION leg (no
+# `daily_book` settlement baseline) prices via a real fill captured
+# earlier today through `entry_baseline.py`, read-time-selected by
+# matching the row's CURRENT qty sign to the captured fill's own `side`.
+# ---------------------------------------------------------------------------
+
+def _mock_scalars_session(rows):
+    """Like `_mock_session()` above, but for a `select(ORM_CLASS)` ...
+    `.scalars().all()` read shape — the one `entry_baseline.
+    fetch_entry_baseline_rows()` uses, distinct from the plain
+    `.all()`-of-tuples shape the sibling DB-fallback helpers in this file
+    use."""
+    mock_result = MagicMock()
+    mock_result.scalars.return_value.all.return_value = rows
+    mock_session = AsyncMock()
+    mock_session.execute = AsyncMock(return_value=mock_result)
+    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session.__aexit__ = AsyncMock(return_value=False)
+    mock_session.expunge_all = MagicMock()
+    return mock_session
+
+
+def _fake_fo_entry_baseline_row(**kw):
+    """A plain object exposing the same attributes
+    `entry_baseline._eb_row_to_dict()` reads off a real
+    `FoEntryBaseline` ORM row."""
+    base = dict(
+        algo_order_id=1, account="TEST001", symbol="GOLD26DEC64500CE",
+        exchange="MCX", side="BUY", quantity=10, fill_price=500.0,
+        underlying_exchange="MCX", underlying_symbol="GOLD26DECFUT",
+        underlying_price=65000.0,
+        filled_at=datetime(2026, 11, 25, 9, 30, tzinfo=IST),
+        session_date=date(2026, 11, 25), source="test",
+    )
+    base.update(kw)
+    return MagicMock(**base)
+
+
+class TestModelResolveLegBaselineInputs:
+    def test_resolved_daily_book_baseline_tier_unchanged(self):
+        r = _row(tradingsymbol="GOLD26DEC64500CE", prev_close=500.0, prev_settlement_pnl=-10.0)
+        baseline_ts = datetime(2026, 11, 24, 15, 30, tzinfo=IST)
+        out = pos._model_resolve_leg_baseline_inputs(
+            r, "MCX", "GOLD26DECFUT", {("MCX", "GOLD26DECFUT"): 65000.0}, baseline_ts, None,
+        )
+        assert out == (65000.0, 500.0, baseline_ts)
+
+    def test_no_resolved_baseline_falls_through_to_entry_map(self):
+        r = _row(tradingsymbol="GOLD26DEC64500CE", quantity=10, prev_settlement_pnl=None)
+        entry_map = {("TEST001", "GOLD26DEC64500CE", "BUY"):
+                     {"underlying_price": 65000.0, "fill_price": 500.0, "filled_at": "x"}}
+        out = pos._model_resolve_leg_baseline_inputs(r, "MCX", "GOLD26DECFUT", {}, None, entry_map)
+        assert out == (65000.0, 500.0, "x")
+
+    def test_short_position_matches_sell_side_entry(self):
+        r = _row(tradingsymbol="GOLD26DEC64500CE", quantity=-10, prev_settlement_pnl=None)
+        entry_map = {
+            ("TEST001", "GOLD26DEC64500CE", "SELL"):
+                {"underlying_price": 65000.0, "fill_price": 500.0, "filled_at": "x"},
+            ("TEST001", "GOLD26DEC64500CE", "BUY"):
+                {"underlying_price": 99999.0, "fill_price": 999.0, "filled_at": "y"},
+        }
+        out = pos._model_resolve_leg_baseline_inputs(r, "MCX", "GOLD26DECFUT", {}, None, entry_map)
+        assert out == (65000.0, 500.0, "x")
+
+    def test_no_resolved_baseline_and_no_entry_map_match_returns_none(self):
+        r = _row(tradingsymbol="GOLD26DEC64500CE", quantity=10, prev_settlement_pnl=None)
+        out = pos._model_resolve_leg_baseline_inputs(r, "MCX", "GOLD26DECFUT", {}, None, {})
+        assert out is None
+
+    def test_entry_map_present_but_empty_underlying_price_returns_none(self):
+        r = _row(tradingsymbol="GOLD26DEC64500CE", quantity=10, prev_settlement_pnl=None)
+        entry_map = {("TEST001", "GOLD26DEC64500CE", "BUY"):
+                     {"underlying_price": None, "fill_price": 500.0, "filled_at": "x"}}
+        out = pos._model_resolve_leg_baseline_inputs(r, "MCX", "GOLD26DECFUT", {}, None, entry_map)
+        assert out is None
+
+
+class TestModelFlattenEntryRows:
+    def test_picks_most_recent_row_per_side(self):
+        raw = {
+            ("TEST001", "GOLD26DEC64500CE", date(2026, 11, 25)): [
+                {"side": "BUY", "underlying_price": 65100.0, "fill_price": 510.0, "filled_at": "later"},
+                {"side": "BUY", "underlying_price": 65000.0, "fill_price": 500.0, "filled_at": "earlier"},
+            ],
+        }
+        out = pos._model_flatten_entry_rows(raw)
+        key = ("TEST001", "GOLD26DEC64500CE", "BUY")
+        assert out[key]["underlying_price"] == 65100.0  # the FIRST (most recent) row for that side wins
+
+    def test_skips_rows_with_no_resolved_underlying_price(self):
+        raw = {
+            ("TEST001", "X", date(2026, 11, 25)): [
+                {"side": "BUY", "underlying_price": None, "fill_price": 10.0, "filled_at": "a"},
+            ],
+        }
+        assert pos._model_flatten_entry_rows(raw) == {}
+
+    def test_both_sides_for_the_same_symbol_coexist(self):
+        raw = {
+            ("TEST001", "X", date(2026, 11, 25)): [
+                {"side": "SELL", "underlying_price": 100.0, "fill_price": 1.0, "filled_at": "a"},
+                {"side": "BUY", "underlying_price": 200.0, "fill_price": 2.0, "filled_at": "b"},
+            ],
+        }
+        out = pos._model_flatten_entry_rows(raw)
+        assert out[("TEST001", "X", "SELL")]["underlying_price"] == 100.0
+        assert out[("TEST001", "X", "BUY")]["underlying_price"] == 200.0
+
+
+class TestEnrichEndToEndEntryBaselineTier:
+    """Full `_enrich_model_day_pnl` orchestration through the NEW
+    same-session entry-baseline tier — a leg with NO `daily_book`
+    settlement baseline (opened today) still prices via a real captured
+    fill, and the `S_base_map`-empty-but-`entry_map`-present bug fix is
+    proven directly (every leg in the batch is a same-day open, so
+    `S_base_map` resolves to `{}` from BOTH tiers, and the per-leg loop
+    must still run)."""
+
+    def test_same_day_opened_option_prices_via_entry_baseline(self):
+        now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
+        rows = [
+            _row(tradingsymbol="GOLD26DEC64500CE", exchange="MCX", account="TEST001",
+                 quantity=10, last_price=560.0, prev_close=0.0,
+                 prev_settlement_pnl=None, underlying_ltp=65800.0),
+        ]
+        entry_map = {
+            ("TEST001", "GOLD26DEC64500CE", "BUY"):
+                {"underlying_price": 65000.0, "fill_price": 500.0,
+                 "filled_at": datetime(2026, 11, 25, 9, 30, tzinfo=IST)},
+        }
+        with patch(
+            "backend.brokers.broker_apis.fetch_holidays", return_value=set()
+        ), patch(
+            "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
+        ), patch(
+            "backend.api.routes.positions._model_resolve_entry_map",
+            new=AsyncMock(return_value=entry_map),
+        ):
+            asyncio.run(pos._enrich_model_day_pnl(rows))
+
+        assert rows[0].model_price is not None
+        assert rows[0].model_day_pnl is not None
+
+    def test_s_base_map_empty_but_entry_map_present_still_prices_the_whole_batch(self):
+        """Regression proof for the 2026-12-03 fix: previously `if not
+        S_base_map: return` skipped the WHOLE per-leg loop (this tier
+        included) whenever every leg opened today."""
+        now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
+        rows = [
+            _row(tradingsymbol="GOLD26DEC64500CE", exchange="MCX", account="TEST001",
+                 quantity=10, last_price=560.0, prev_close=0.0,
+                 prev_settlement_pnl=None, underlying_ltp=65800.0),
+        ]
+        entry_map = {
+            ("TEST001", "GOLD26DEC64500CE", "BUY"):
+                {"underlying_price": 65000.0, "fill_price": 500.0,
+                 "filled_at": datetime(2026, 11, 25, 9, 30, tzinfo=IST)},
+        }
+        empty_db_session = _mock_session([])  # S_base_map's own DB fallback finds nothing
+        with patch(
+            "backend.brokers.broker_apis.fetch_holidays", return_value=set()
+        ), patch(
+            "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
+        ), patch(
+            "backend.api.database.async_session", return_value=empty_db_session,
+        ), patch(
+            "backend.api.routes.positions._model_resolve_entry_map",
+            new=AsyncMock(return_value=entry_map),
+        ):
+            asyncio.run(pos._enrich_model_day_pnl(rows))
+
+        assert rows[0].model_price is not None, (
+            "S_base_map resolved to {} (no sibling, no DB match) and the "
+            "function must NOT bail out early just because that ONE tier "
+            "is empty — the entry-baseline tier still has what it needs"
+        )
+
+    def test_no_entry_baseline_match_stays_none_same_as_before(self):
+        now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
+        rows = [
+            _row(tradingsymbol="GOLD26DEC64500CE", exchange="MCX", account="TEST001",
+                 quantity=10, last_price=560.0, prev_close=0.0,
+                 prev_settlement_pnl=None, underlying_ltp=65800.0),
+        ]
+        empty_db_session = _mock_session([])
+        with patch(
+            "backend.brokers.broker_apis.fetch_holidays", return_value=set()
+        ), patch(
+            "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
+        ), patch(
+            "backend.api.database.async_session", return_value=empty_db_session,
+        ), patch(
+            "backend.api.routes.positions._model_resolve_entry_map",
+            new=AsyncMock(return_value={}),
+        ):
+            asyncio.run(pos._enrich_model_day_pnl(rows))
+
+        assert rows[0].model_price is None
+        assert rows[0].model_day_pnl is None
+
+    def test_stale_yesterday_dated_entry_baseline_row_is_never_returned_by_the_real_fetch(self):
+        """Exercises the REAL `_model_resolve_entry_map` (not mocked) —
+        a `fo_entry_baselines` row captured YESTERDAY must never be
+        returned for TODAY's session-date-scoped lookup. The DB layer's
+        own exact-tuple-match is covered in `test_entry_baseline.py`;
+        this proves the wiring from `_enrich_model_day_pnl` reaches it
+        with the correct (today's) session_date."""
+        now = datetime(2026, 11, 25, 10, 0, tzinfo=IST)
+        rows = [
+            _row(tradingsymbol="GOLD26DEC64500CE", exchange="MCX", account="TEST001",
+                 quantity=10, last_price=560.0, prev_close=0.0,
+                 prev_settlement_pnl=None, underlying_ltp=65800.0),
+        ]
+        stale_row = _fake_fo_entry_baseline_row(
+            session_date=date(2026, 11, 24),  # YESTERDAY, not today
+            filled_at=datetime(2026, 11, 24, 9, 30, tzinfo=IST),
+        )
+        scalars_session = _mock_scalars_session([stale_row])
+        with patch(
+            "backend.brokers.broker_apis.fetch_holidays", return_value=set()
+        ), patch(
+            "backend.shared.helpers.date_time_utils.timestamp_indian", return_value=now,
+        ), patch(
+            "backend.api.database.async_session", return_value=scalars_session,
+        ):
+            asyncio.run(pos._enrich_model_day_pnl(rows))
+
+        assert rows[0].model_price is None, (
+            "a yesterday-dated fo_entry_baselines row must never calibrate "
+            "today's same-day-opened leg"
+        )
+        assert rows[0].model_day_pnl is None

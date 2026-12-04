@@ -35,7 +35,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from backend.api.algo import payoff_clip as pc
-from backend.api.models import AlgoOrder, Base, DailyBook
+from backend.api.models import AlgoOrder, Base, DailyBook, FoEntryBaseline
 
 
 # ---------------------------------------------------------------------------
@@ -81,7 +81,8 @@ async def clip_session_factory():
     async with engine.begin() as conn:
         await conn.run_sync(meta.create_all)
         await conn.run_sync(
-            Base.metadata.create_all, tables=[DailyBook.__table__, AlgoOrder.__table__],
+            Base.metadata.create_all,
+            tables=[DailyBook.__table__, AlgoOrder.__table__, FoEntryBaseline.__table__],
         )
     session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     yield session_factory
@@ -95,6 +96,21 @@ def _dbook(account, d, symbol, qty, avg_cost, *, exchange="MCX", ltp=0.0, lot_si
         symbol=symbol, exchange=exchange, qty=qty, lots=lots or 1,
         lot_size=lot_size, avg_cost=avg_cost, ltp=ltp,
         captured_at=datetime(d.year, d.month, d.day, 10, tzinfo=timezone.utc),
+    )
+
+
+def _entry_baseline(
+    algo_order_id, account, symbol, *, exchange="MCX", side="BUY", quantity=1,
+    fill_price=1.0, underlying_exchange="MCX", underlying_symbol="XFUT",
+    underlying_price=100.0, filled_at=None, session_date=None, source="test",
+):
+    fa = filled_at or datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    return FoEntryBaseline(
+        algo_order_id=algo_order_id, account=account, symbol=symbol, exchange=exchange,
+        side=side, quantity=quantity, fill_price=fill_price,
+        underlying_exchange=underlying_exchange, underlying_symbol=underlying_symbol,
+        underlying_price=underlying_price, filled_at=fa,
+        session_date=session_date or fa.date(), source=source,
     )
 
 
@@ -418,6 +434,112 @@ class TestTodayBucket:
         leg = next(l for l in today_frames[0].legs if l["symbol"] == sym)
         # If double-counted this would be 200, not 100.
         assert leg["qty"] == 100
+
+
+# ---------------------------------------------------------------------------
+# _enrich_frames_with_order_overlay — end-to-end, both the "today" frame
+# AND an ordinary historical frame get the real-fill overlay when a
+# matching fo_entry_baselines row exists (2026-12-03 addition)
+# ---------------------------------------------------------------------------
+
+class TestEntryBaselineOrderOverlayEndToEnd:
+    @pytest.mark.asyncio
+    async def test_today_frame_gets_order_overlay_and_real_entry_spot(self, clip_session_factory):
+        account = "ZG0790"
+        sym = "GOLD26NOV123000PE"
+        today = date(2026, 11, 28)
+        await _seed(clip_session_factory, [
+            _dbook(account, date(2026, 11, 26), sym, 0, 963.0, ltp=1500.0),
+        ])
+        async with clip_session_factory() as session:
+            algo_order = AlgoOrder(
+                account=account, symbol=sym, exchange="MCX",
+                transaction_type="BUY", quantity=100, filled_quantity=100,
+                fill_price=1200.0, status="FILLED", mode="live", engine="manual",
+                created_at=datetime(today.year, today.month, today.day, 10, tzinfo=timezone.utc),
+                filled_at=datetime(today.year, today.month, today.day, 10, tzinfo=timezone.utc),
+            )
+            session.add(algo_order)
+            await session.flush()
+            session.add(_entry_baseline(
+                algo_order.id, account, sym, side="BUY", quantity=100, fill_price=1200.0,
+                underlying_price=1495.0,
+                filled_at=datetime(today.year, today.month, today.day, 10, tzinfo=timezone.utc),
+                session_date=today,
+            ))
+            await session.commit()
+
+        with _patch_async_session(clip_session_factory), _patch_today(today):
+            frames = await pc.reconstruct_position_timeline(
+                [account], "GOLD", date(2026, 11, 26), today,
+            )
+
+        today_frame = next(f for f in frames if f.event_type == "today")
+        assert len(today_frame.order_overlay) == 1
+        assert today_frame.order_overlay[0]["side"] == "BUY"
+        assert today_frame.order_overlay[0]["fill_price"] == 1200.0
+        assert today_frame.entry_spot == 1495.0
+
+    @pytest.mark.asyncio
+    async def test_historical_transition_frame_also_gets_order_overlay(self, clip_session_factory):
+        """Broadened scope (2026-12-03): NOT just the 'today' frame --
+        any ordinary historical day's transition frame benefits once a
+        matching fo_entry_baselines row exists for that exact day."""
+        account = "ZG0790"
+        sym = "GOLD26NOV123000PE"
+        change_day = date(2026, 11, 20)
+        await _seed(clip_session_factory, [
+            _dbook(account, date(2026, 11, 19), sym, 0, 0.0, ltp=0.0),
+            _dbook(account, change_day, sym, -100, 963.0, ltp=1000.0),
+        ])
+        async with clip_session_factory() as session:
+            algo_order = AlgoOrder(
+                account=account, symbol=sym, exchange="MCX",
+                transaction_type="SELL", quantity=100, filled_quantity=100,
+                fill_price=963.0, status="FILLED", mode="live", engine="manual",
+                created_at=datetime(change_day.year, change_day.month, change_day.day, 10, tzinfo=timezone.utc),
+                filled_at=datetime(change_day.year, change_day.month, change_day.day, 10, tzinfo=timezone.utc),
+            )
+            session.add(algo_order)
+            await session.flush()
+            session.add(_entry_baseline(
+                algo_order.id, account, sym, side="SELL", quantity=100, fill_price=963.0,
+                underlying_price=974.5,
+                filled_at=datetime(change_day.year, change_day.month, change_day.day, 10, tzinfo=timezone.utc),
+                session_date=change_day,
+            ))
+            await session.commit()
+
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 28)):
+            frames = await pc.reconstruct_position_timeline(
+                [account], "GOLD", date(2026, 11, 19), date(2026, 11, 28),
+            )
+
+        hist_frame = next(f for f in frames if f.as_of == change_day)
+        assert len(hist_frame.order_overlay) == 1
+        assert hist_frame.order_overlay[0]["side"] == "SELL"
+        assert hist_frame.entry_spot == 974.5
+
+    @pytest.mark.asyncio
+    async def test_frame_with_no_matching_row_falls_back_unchanged(self, clip_session_factory):
+        """A day with a real position change but NO captured
+        fo_entry_baselines row (e.g. pre-dating this feature) keeps
+        today's existing position-shaped display -- `order_overlay`
+        stays empty and `entry_spot` stays `None`."""
+        account = "ZG0790"
+        sym = "GOLD26NOV123000PE"
+        change_day = date(2026, 11, 20)
+        await _seed(clip_session_factory, [
+            _dbook(account, date(2026, 11, 19), sym, 0, 0.0, ltp=0.0),
+            _dbook(account, change_day, sym, -100, 963.0, ltp=1000.0),
+        ])
+        with _patch_async_session(clip_session_factory), _patch_today(date(2026, 11, 28)):
+            frames = await pc.reconstruct_position_timeline(
+                [account], "GOLD", date(2026, 11, 19), date(2026, 11, 28),
+            )
+        hist_frame = next(f for f in frames if f.as_of == change_day)
+        assert hist_frame.order_overlay == []
+        assert hist_frame.entry_spot is None
 
 
 # ---------------------------------------------------------------------------
@@ -1341,6 +1463,95 @@ class TestRenderFrameCurveTransitionWiring:
         result = pc.render_frame_curve(legs)
         assert result is not None
         assert result["breakevens"] == pytest.approx([125000.0], abs=1.0)
+
+
+# ---------------------------------------------------------------------------
+# render_frame_curve / _build_transition_rows — order overlay + entry_spot
+# (2026-12-03 addition — real captured fill replaces the fabricated
+# strike-mean placeholder and the resultant-position-shaped overlay)
+# ---------------------------------------------------------------------------
+
+class TestOrderOverlayAndEntrySpotWiring:
+    def test_order_overlay_replaces_position_shaped_transition_legs(self):
+        raw_account = "ZG0790"
+        # `changed_legs` carries the resultant (CLOSED) position state --
+        # a fully-flat leg list has no curve_legs at all, so the HELD
+        # leg list passed as `legs` below is what the curve itself
+        # renders from; what this test actually checks is the
+        # transition_legs shape, which must come from `order_overlay`.
+        changed_legs = [{"account": raw_account, "symbol": "GOLD26DEC126000CE", "qty": 0, "avg_cost": 0.0}]
+        order_overlay = [{
+            "account": raw_account, "symbol": "GOLD26DEC126000CE",
+            "side": "SELL", "quantity": 1, "fill_price": 240.0,
+        }]
+        legs_held = [{"account": raw_account, "symbol": "GOLD26DEC126000CE", "qty": -1,
+                       "avg_cost": 240.0, "ltp": 230.0}]
+        result = pc.render_frame_curve(legs_held, changed_legs=changed_legs, order_overlay=order_overlay)
+        assert result is not None
+        assert len(result["transition_legs"]) == 1
+        row = result["transition_legs"][0]
+        assert row["side"] == "SELL"
+        assert row["qty"] == -1          # TRADE qty, signed by side -- not the resultant position qty
+        assert row["avg_cost"] == 240.0  # the FILL price, not a resultant average cost
+        assert raw_account not in row["account"]
+        assert raw_account not in repr(result)
+
+    def test_empty_order_overlay_falls_back_to_byte_identical_position_rows(self):
+        """`order_overlay=[]`/`None` must produce the EXACT same
+        transition_legs shape as before this feature existed -- no new
+        `kind` key, no behavioural change."""
+        raw_account = "ZG0790"
+        legs = [{"account": raw_account, "symbol": "GOLD26DECFUT", "qty": 10,
+                  "avg_cost": 125000.0, "ltp": 126000.0}]
+        changed_legs = [dict(legs[0])]
+        result_none = pc.render_frame_curve(legs, changed_legs=changed_legs, order_overlay=None)
+        result_empty = pc.render_frame_curve(legs, changed_legs=changed_legs, order_overlay=[])
+        expected = {
+            "symbol": "GOLD26DECFUT", "qty": 10, "avg_cost": 125000.0,
+            "side": "BUY", "account": "ZG####",
+        }
+        assert result_none["transition_legs"] == [expected]
+        assert result_empty["transition_legs"] == [expected]
+
+    def test_entry_spot_overrides_fabricated_strike_mean_when_no_real_spot(self):
+        """Pure options, no futures leg -- `_resolve_curve_spot()` would
+        fall back to the strike-mean placeholder (`spot_is_real=False`);
+        `entry_spot` must override it to a REAL value."""
+        legs = [{"account": "ZG0790", "symbol": "GOLD26DEC126000CE", "qty": -1,
+                  "avg_cost": 240.0, "ltp": 230.0}]
+        no_entry = pc.render_frame_curve(legs)
+        assert no_entry["spot_is_real"] is False
+
+        with_entry = pc.render_frame_curve(legs, entry_spot=125500.0)
+        assert with_entry["spot_is_real"] is True
+        assert with_entry["spot"] == 125500.0
+
+    def test_entry_spot_never_overrides_a_real_futures_ltp(self):
+        """A frame with a real futures leg already resolves a REAL spot
+        from that leg's own LTP -- `entry_spot` must never override it,
+        even when one was captured."""
+        legs = [
+            {"account": "ZG0790", "symbol": "GOLD26DECFUT", "qty": 1,
+             "avg_cost": 125000.0, "ltp": 126000.0},
+            {"account": "ZG0790", "symbol": "GOLD26DEC126000CE", "qty": -1,
+             "avg_cost": 240.0, "ltp": 230.0},
+        ]
+        result = pc.render_frame_curve(legs, entry_spot=999999.0)
+        assert result["spot_is_real"] is True
+        assert result["spot"] == 126000.0  # the real futures LTP, never the entry_spot override
+
+    def test_order_overlay_header_differs_from_position_header(self):
+        order_rows = pc._build_order_overlay_rows([{
+            "account": "ZG0790", "symbol": "GOLD26DEC126000CE",
+            "side": "SELL", "quantity": 1, "fill_price": 240.0,
+        }])
+        position_rows = pc._build_transition_rows(
+            [{"account": "ZG0790", "symbol": "GOLD26DEC126000CE", "qty": -1, "avg_cost": 240.0}],
+        )
+        assert "SELL" in pc._format_transition_row(order_rows[0])
+        assert "SELL" in pc._format_transition_row(position_rows[0])
+        assert order_rows[0]["kind"] == "order"
+        assert "kind" not in position_rows[0]
 
 
 # ---------------------------------------------------------------------------

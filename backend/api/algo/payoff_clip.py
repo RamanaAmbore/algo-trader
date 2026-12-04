@@ -254,6 +254,25 @@ class TimelineFrame:
     # `[]` for the 'seed' frame, which represents the starting snapshot,
     # not a transition caused by any one leg.
     changed_legs: list[dict] = field(default_factory=list)
+    # Both populated by `_enrich_frames_with_order_overlay()` AFTER this
+    # frame is built (2026-12-03 addition) -- NEVER by `_build_history_
+    # frames()`/the "today" block themselves, which stay pure/I-O-free.
+    # `order_overlay` -- the REAL fo_entry_baselines fill row(s) (side,
+    # quantity TRADED, fill price) for this frame's own changed leg(s) on
+    # this frame's own day, when any were captured; `[]` when none were
+    # (every frame before this feature shipped, or a capture miss -- see
+    # `entry_baseline.py`'s "known coverage gaps"). `render_frame_curve()`
+    # prefers these ORDER-shaped rows over `changed_legs`' POSITION-shaped
+    # ones when present, falling back to `changed_legs` exactly as before
+    # when empty -- see `_build_transition_rows()`.
+    order_overlay: list[dict] = field(default_factory=list)
+    # The real underlying price at the moment of whichever `order_overlay`
+    # fill is most recent (ties broken by `filled_at`), when any
+    # `order_overlay` row resolved a spot; `None` otherwise.
+    # `render_frame_curve()` uses this to override the fabricated
+    # strike-mean placeholder -- never a real futures LTP, which always
+    # wins (see that function's docstring).
+    entry_spot: Optional[float] = None
 
 
 def _row_to_leg(row) -> dict:
@@ -925,9 +944,76 @@ async def reconstruct_position_timeline(
                         today, "today", [dict(v) for v in today_state.values()], changed_legs,
                     ))
 
+        # 2026-12-03 addition -- still inside the open session so this
+        # is ONE extra batched round trip, not a second session. See
+        # `_enrich_frames_with_order_overlay()`'s own docstring for why
+        # this covers EVERY frame (historical going forward, and
+        # "today") uniformly, with no special-casing here.
+        await _enrich_frames_with_order_overlay(session, frames)
+
     if len(frames) > MAX_FRAMES:
         raise FrameCapExceeded(len(frames))
     return frames
+
+
+async def _enrich_frames_with_order_overlay(session, frames: list[TimelineFrame]) -> None:
+    """Batch-fetch `fo_entry_baselines` for every frame's own changed-leg
+    (account, symbol) keys on that frame's own `as_of` day, and attach
+    the result as each frame's `order_overlay`/`entry_spot` (2026-12-03
+    addition).
+
+    ONE query total across every frame in *frames* (never per-frame) --
+    the `(account, symbol, session_date)` key naturally scopes to EXACTLY
+    this frame's own day for EXACTLY the leg(s) that changed on it, so no
+    heuristic is needed to decide "which fill caused this frame": every
+    `fo_entry_baselines` row matching that key genuinely is one of this
+    frame's own real fills, whether this is the "today" frame or any
+    historical trading day going forward from whenever this feature
+    shipped (a day from before that has nothing captured, by
+    construction -- see `entry_baseline.py`'s module docstring).
+
+    Deliberately a POST-processing pass over already-built frames, never
+    threaded into `_build_history_frames()`'s own loop -- that function
+    stays pure/I-O-free (see its own docstring), and the "today" block in
+    `reconstruct_position_timeline()` needed no special-casing either:
+    this single pass covers both uniformly.
+
+    Mutates *frames* in place. Swallows its own fetch failure (via
+    `fetch_entry_baseline_rows()`'s own `{}`-on-error contract) -- a
+    lookup problem here degrades every frame back to its existing
+    position-shaped `changed_legs` display, never a 500/crash for the
+    whole clip."""
+    from backend.api.algo.entry_baseline import fetch_entry_baseline_rows
+
+    keys: set = set()
+    for fr in frames:
+        for leg in fr.changed_legs:
+            account = str(leg.get("account") or "")
+            symbol = str(leg.get("symbol") or "").upper()
+            if account and symbol:
+                keys.add((account, symbol, fr.as_of))
+    if not keys:
+        return
+
+    raw = await fetch_entry_baseline_rows(session, keys)
+    if not raw:
+        return
+
+    for fr in frames:
+        overlay: list[dict] = []
+        spot_candidates: list[dict] = []
+        for leg in fr.changed_legs:
+            account = str(leg.get("account") or "")
+            symbol = str(leg.get("symbol") or "").upper()
+            for row in raw.get((account, symbol, fr.as_of)) or []:
+                overlay.append(row)
+                if row.get("underlying_price") is not None:
+                    spot_candidates.append(row)
+        if overlay:
+            fr.order_overlay = overlay
+        if spot_candidates:
+            best = max(spot_candidates, key=lambda r: r["filled_at"])
+            fr.entry_spot = float(best["underlying_price"])
 
 
 def _select_anchor_future_symbol(
@@ -1150,13 +1236,62 @@ def _compute_breakevens(curve: list[dict]) -> list[float]:
 MAX_TRANSITION_LEGS = 4
 
 
-def _build_transition_rows(changed_legs: list[dict]) -> list[dict]:
-    """Display-safe rows for the frame's TRANSITION leg(s) -- the one(s)
-    that actually caused this frame (`TimelineFrame.changed_legs`), never
-    the full currently-held book. `account` is masked via `mask_account()`
-    BEFORE anything leaves this function -- the raw account code must
-    never reach `_build_frame_figure()` (same guarantee the rest of this
-    module already gives its masked-account callers).
+def _build_order_overlay_rows(order_overlay: list[dict]) -> list[dict]:
+    """ORDER-shaped transition rows from real `fo_entry_baselines` fills
+    -- the ACTION that caused this frame (side, quantity TRADED, fill
+    price), never the resulting position state. `qty` carries the TRADE
+    size signed by `side` (never the resultant leg quantity), and
+    `avg_cost` carries the fill's own traded price (never a resultant
+    average cost) -- deliberately reusing `_build_transition_rows()`'s
+    existing dict SHAPE (`symbol`/`qty`/`avg_cost`/`side`/`account`) so
+    every downstream reader (`_format_transition_row()`,
+    `_draw_transition_overlay()`, any test) keeps working unchanged; a
+    `kind: "order"` tag is the only new key, letting the formatter
+    render these differently from a position-shaped row.
+
+    `account` is masked via `mask_account()` BEFORE anything leaves this
+    function -- the raw account code from `fo_entry_baselines` must never
+    reach `_build_frame_figure()`, same guarantee this module's other
+    masked-account callers already give."""
+    from backend.shared.helpers.utils import mask_account
+
+    rows: list[dict] = []
+    for fill in order_overlay[:MAX_TRANSITION_LEGS]:
+        side = str(fill.get("side") or "")
+        qty = int(fill.get("quantity") or 0)
+        signed_qty = qty if side == "BUY" else -qty
+        rows.append({
+            "symbol": str(fill.get("symbol") or ""),
+            "qty": signed_qty,
+            "avg_cost": float(fill.get("fill_price") or 0.0),
+            "side": side,
+            "account": mask_account(str(fill.get("account") or "")),
+            "kind": "order",
+        })
+    extra = len(order_overlay) - MAX_TRANSITION_LEGS
+    if extra > 0:
+        rows.append({
+            "symbol": f"+{extra} more", "qty": None, "avg_cost": None,
+            "side": "", "account": "", "kind": "order",
+        })
+    return rows
+
+
+def _build_transition_rows(
+    changed_legs: list[dict], order_overlay: Optional[list[dict]] = None,
+) -> list[dict]:
+    """Display-safe rows for the frame's TRANSITION leg(s). Prefers the
+    REAL `order_overlay` fill(s) (2026-12-03 addition -- see
+    `_build_order_overlay_rows()`) when present; falls back to the
+    existing POSITION-shaped `changed_legs` reading EXACTLY as before
+    (byte-identical) when `order_overlay` is empty/`None` -- every frame
+    from before this feature existed, and any frame with a capture miss,
+    keeps today's display unchanged.
+
+    `account` is masked via `mask_account()` BEFORE anything leaves this
+    function -- the raw account code must never reach
+    `_build_frame_figure()` (same guarantee the rest of this module
+    already gives its masked-account callers).
 
     The overwhelmingly common case is exactly one row (one real trade /
     settlement / devolvement on one symbol). `MAX_TRANSITION_LEGS` is a
@@ -1164,6 +1299,13 @@ def _build_transition_rows(changed_legs: list[dict]) -> list[dict]:
     one symbol for the same underlying (e.g. two separate fills) -- it is
     never the expected path, and the excess is summarised as one
     '+N more' pseudo-row rather than silently dropped."""
+    if order_overlay:
+        return _build_order_overlay_rows(order_overlay)
+
+    # Byte-identical to this function's pre-2026-12-03 behaviour -- no
+    # `kind` key at all on a position-shaped row (`_format_transition_
+    # row()`/`_draw_transition_overlay()` treat a MISSING `kind` as the
+    # legacy "position" rendering, never a third literal value here).
     from backend.shared.helpers.utils import mask_account
 
     rows: list[dict] = []
@@ -1183,7 +1325,10 @@ def _build_transition_rows(changed_legs: list[dict]) -> list[dict]:
     return rows
 
 
-def render_frame_curve(legs: list[dict], changed_legs: Optional[list[dict]] = None) -> Optional[dict]:
+def render_frame_curve(
+    legs: list[dict], changed_legs: Optional[list[dict]] = None,
+    entry_spot: Optional[float] = None, order_overlay: Optional[list[dict]] = None,
+) -> Optional[dict]:
     """Build one frame's at-expiry payoff curve from its FULL combined
     leg list (`legs`) -- the curve always reflects the whole held book,
     never just whatever changed this frame.
@@ -1199,6 +1344,18 @@ def render_frame_curve(legs: list[dict], changed_legs: Optional[list[dict]] = No
     the returned `transition_legs` display rows (via
     `_build_transition_rows()`), never the curve/spot math above, which
     always reads `legs` in full.
+
+    `entry_spot`/`order_overlay` (2026-12-03 addition, both default
+    `None`, both from `TimelineFrame`'s own fields of the same name --
+    see `_enrich_frames_with_order_overlay()`) are the REAL captured
+    data for this frame's transition, when any was found:
+      - `order_overlay`, when non-empty, REPLACES `changed_legs` as the
+        source `_build_transition_rows()` reads -- the real fill(s)
+        (side/qty-traded/fill-price), not the resulting position state.
+      - `entry_spot`, when not `None`, overrides the spot resolved below
+        ONLY when that resolution was NOT already real (i.e. only ever
+        replaces the fabricated strike-mean placeholder; a real futures
+        LTP from `_resolve_curve_spot()` always wins).
 
     Reuses `multileg_payoff_curve()` with `eval_T=None` -- see the module
     docstring's "No fabricated historical volatility" section. Only
@@ -1222,6 +1379,8 @@ def render_frame_curve(legs: list[dict], changed_legs: Optional[list[dict]] = No
         return None
 
     spot, spot_is_real = _resolve_curve_spot(classified)
+    if entry_spot is not None and not spot_is_real:
+        spot, spot_is_real = float(entry_spot), True
     if spot is None:
         return None
 
@@ -1237,7 +1396,7 @@ def render_frame_curve(legs: list[dict], changed_legs: Optional[list[dict]] = No
         "curve": curve_for_payload,
         "active_legs": len(classified.curve_legs),
         "breakevens": _compute_breakevens(curve_for_payload),
-        "transition_legs": _build_transition_rows(changed_legs or []),
+        "transition_legs": _build_transition_rows(changed_legs or [], order_overlay),
     }
 
 
@@ -1353,11 +1512,22 @@ def _format_transition_row(row: dict) -> str:
     `symbol` text. `qty` is ALREADY in contracts, never lots (see
     `_row_to_leg()`'s own docstring) -- labelled plainly "qty" here, not
     "lot", so this overlay can never be misread as a lot count (see
-    CLAUDE.md's "Option qty vs lot_size" guard)."""
+    CLAUDE.md's "Option qty vs lot_size" guard).
+
+    `row.get("kind") == "order"` (2026-12-03 addition, from
+    `_build_order_overlay_rows()`) renders the ACTION -- side, quantity
+    TRADED, fill price -- e.g. "SELL   40 @ ₹125,001.00". A row with no
+    `kind` key at all (every pre-existing position-shaped row) keeps the
+    EXACT prior "qty ±N avg ₹X SIDE account" line, byte-identical."""
     if row.get("qty") is None:
         return str(row.get("symbol") or "")
     qty = row["qty"]
     avg = row.get("avg_cost") or 0.0
+    if row.get("kind") == "order":
+        return (
+            f"{row.get('symbol', ''):<16} {row.get('side', ''):<4} {abs(qty):>5d} "
+            f"@ ₹{avg:,.2f}  {row.get('account', '')}"
+        )
     return (
         f"{row.get('symbol', ''):<16} qty {qty:>+6d}  avg ₹{avg:,.2f}  "
         f"{row.get('side', ''):<6} {row.get('account', '')}"
@@ -1371,12 +1541,19 @@ def _draw_transition_overlay(fig, rows: list[dict]) -> None:
     in the bottom margin, OUTSIDE the plot Axes. Deliberately never an
     `ax.table()`: with almost always exactly one row, a couple of text
     lines is simpler and reads more clearly on a 720p video frame than
-    a table widget would."""
+    a table widget would.
+
+    Header text (2026-12-03) reflects which shape `rows` actually is --
+    "Order this frame:" for the real-fill overlay, the EXACT prior
+    "Position change this frame:" otherwise. All rows in one call share
+    one shape (they come from one `_build_transition_rows()` call), so
+    checking the first row is enough."""
     if not rows:
         return
     header_y = _OVERLAY_BAND - _OVERLAY_TOP_PAD
+    header_text = "Order this frame:" if rows[0].get("kind") == "order" else "Position change this frame:"
     fig.text(
-        0.02, header_y, "Position change this frame:",
+        0.02, header_y, header_text,
         color="#7e97b8", fontsize=9, fontweight="bold",
         va="top", ha="left", family="monospace",
     )
