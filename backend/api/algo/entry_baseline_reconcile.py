@@ -186,15 +186,43 @@ def _tr_cursor_key(root: str) -> str:
     return f"{_RECONCILE_CURSOR_PREFIX}{root.upper()}"
 
 
-def _tr_read_mtd_synced_through() -> Optional[date]:
+async def _tr_read_mtd_synced_through(session) -> Optional[date]:
     """The Kite tradebook sync's own "synced through" marker (see
-    `_MTD_SYNCED_THROUGH_KEY`'s own comment). `None` when the marker has
-    never been written -- the caller treats that as "cannot trust ANY
-    tradebook data yet" and skips the whole run, never a silent
-    unbounded-upper-date fallback."""
-    from backend.shared.helpers.settings import get_string
+    `_MTD_SYNCED_THROUGH_KEY`'s own comment) -- read via a DIRECT,
+    single-key DB SELECT, deliberately bypassing `settings.get_string()`'s
+    in-process `_CACHE`.
 
-    raw = get_string(_MTD_SYNCED_THROUGH_KEY, "")
+    This marker is written by `scripts/kite_console_pnl_sync.py`, which
+    runs as a SEPARATE, short-lived OS subprocess (see that script's own
+    `load_last_synced_through()` docstring for the identical trap in the
+    other direction: its `_CACHE` never sees a write from THIS process
+    either). This job runs IN-PROCESS inside the long-lived `ramboq_api`,
+    whose `_CACHE` is populated once at boot and refreshed only on a
+    same-process PATCH (`/admin/settings`) -- never on a write made by
+    that subprocess. Reading through `get_string()` here would silently
+    serve a STALE value (frozen at whatever it was at the API process's
+    last boot/cache-reload) for the entire remaining process lifetime,
+    making this safety cap fall further behind reality every day rather
+    than genuinely tracking the sync script's real progress. A full
+    `settings.reload_cache()` was considered and rejected: it clears and
+    rebuilds the ENTIRE process-global `_CACHE`, which would introduce a
+    brief empty-cache window for every OTHER concurrent request in the
+    live API process reading an unrelated setting -- a single-key SELECT
+    has no such side effect.
+
+    `None` when the marker has never been written -- the caller treats
+    that as "cannot trust ANY tradebook data yet" and skips the whole
+    run, never a silent unbounded-upper-date fallback."""
+    from sqlalchemy import select
+    from backend.api.models import Setting
+
+    try:
+        raw = (await session.execute(
+            select(Setting.value).where(Setting.key == _MTD_SYNCED_THROUGH_KEY)
+        )).scalar_one_or_none()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[ENTRY-BASELINE-RECONCILE] synced-through marker read failed: {exc}")
+        return None
     if not raw:
         return None
     try:
@@ -356,15 +384,33 @@ async def _tr_resolve_option_underlying(
     coarser EOD-close fallback is added.
 
     `had_broker_error=True` ONLY when `get_or_fetch_intraday()` itself
-    RAISES (a real connection/auth/rate-limit failure -- e.g. the Kite
-    access-token rollover window around 06:00 IST this job can run
-    into) -- NEVER when it returns a genuinely empty `[]` (a definitive
-    "no data for this cold/too-old contract" answer). The caller uses
-    this distinction to avoid turning a TRANSIENT broker outage into a
-    PERMANENT null-spot row: on `had_broker_error`, the whole containing
-    day is left un-advanced so it is retried on a later, healthy run,
-    rather than inserted now with a spot that was simply never
-    attempted."""
+    RAISES, so a transient outage never bakes in as a permanent
+    null-spot row (the caller leaves the whole containing day
+    un-advanced on this signal, retried on a later, healthy run).
+
+    **CONFIRMED LIMITATION (post-review, not fixed):** verified against
+    `intraday_store.py`'s real implementation -- `IntradayStore._broker_
+    fetch()` and `_fetch_raw_intraday()` both wrap `broker.historical_
+    data()` in their OWN `try/except Exception: return []`/`None`, so
+    `get_or_fetch_intraday()` NEVER actually raises for a broker-side
+    failure (a Kite token-rollover/auth failure, a network error, a
+    rate-limit) in its current implementation -- `had_broker_error` is
+    therefore DEAD CODE for exactly the real-world risk it was built to
+    catch, and that risk instead degrades through the SAME definitive-
+    miss path as a genuinely cold/expired contract (null spot, inserted,
+    never retried). A run-level "is the broker/token actually healthy
+    right now" PROBE was considered as the real fix, and rejected for
+    this change: this job runs minutes after the 05:30 IST wake-up,
+    before the 08:30 IST instrument-cache warm this probe would need to
+    resolve a token via `_get_today_token_map()` -- an unverified-
+    reliable probe could make things WORSE by spuriously skipping the
+    ENTIRE run every single morning on a false positive, which is a
+    worse failure mode than the one being guarded against. This
+    try/except is kept as cheap defense-in-depth for a FUTURE change to
+    `get_or_fetch_intraday()`'s own error contract, but is NOT, today, a
+    real mitigation for the token-rollover risk -- mitigated today only
+    by `_task_holiday_refresh()`'s own best-effort proactive token
+    refresh at the SAME 05:30 IST wake-up (`background.py`)."""
     from backend.api.algo.derivatives import option_underlying_quote_key
 
     try:
@@ -800,7 +846,7 @@ async def run_entry_baseline_reconciliation(batch_size: int = DEFAULT_BATCH_SIZE
             # a day its own tradebook data cannot yet be trusted for. A
             # missing marker (fresh deploy, sync never run) skips the WHOLE
             # run rather than guessing.
-            synced_through = _tr_read_mtd_synced_through()
+            synced_through = await _tr_read_mtd_synced_through(session)
             if synced_through is None:
                 logger.info(
                     "[ENTRY-BASELINE-RECONCILE] no kite_console_pnl_sync "

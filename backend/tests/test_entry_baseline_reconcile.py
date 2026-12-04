@@ -98,11 +98,48 @@ def _build_broker_accounts_table(meta: MetaData) -> Table:
     )
 
 
+def _build_settings_table(meta: MetaData) -> Table:
+    """SQLite-compatible substitute for `Setting.__table__` -- `schema`
+    is Postgres-only JSONB, same precedent as the other substitute
+    tables above. `_tr_read_mtd_synced_through()` reads this table
+    directly (bypassing `settings.get_string()`'s in-process cache --
+    see that function's own docstring for why), so tests seed a real
+    row here rather than patching `get_string`."""
+    return Table(
+        "settings", meta,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("category", String(32), nullable=False),
+        Column("key", String(128), nullable=False, unique=True),
+        Column("value_type", String(16), nullable=False),
+        Column("value", Text, nullable=False, default=""),
+        Column("default_value", Text, nullable=False, default=""),
+        Column("description", Text, nullable=False, default=""),
+        Column("schema", JSON),
+        Column("units", String(16)),
+        Column("updated_at", DateTime(timezone=True)),
+    )
+
+
+async def _seed_mtd_marker(session_factory, value: str) -> None:
+    """Seeds the Kite tradebook sync's own 'synced through' marker as a
+    real `settings` row -- `_tr_read_mtd_synced_through()` SELECTs this
+    table directly, never `get_string()`."""
+    from sqlalchemy import insert
+    async with session_factory() as session:
+        table = Base.metadata.tables["settings"]
+        await session.execute(insert(table).values(
+            category="task_markers", key=tr._MTD_SYNCED_THROUGH_KEY,
+            value_type="string", value=value, default_value="",
+        ))
+        await session.commit()
+
+
 @pytest_asyncio.fixture
 async def rc_session_factory():
     meta = MetaData()
     _build_broker_pnl_history_table(meta)
     _build_broker_accounts_table(meta)
+    _build_settings_table(meta)
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(meta.create_all)
@@ -658,7 +695,8 @@ class TestCursorAndPacing:
                 trade_date=d, exec_time=datetime(d.year, d.month, d.day, 9, 30),
                 price=price, trade_id=f"T-{d}", symbol_root="AAA", instrument_type="future",
             )
-        cursor_store: dict = {tr._MTD_SYNCED_THROUGH_KEY: "2026-12-20"}
+        await _seed_mtd_marker(rc_session_factory, "2026-12-20")
+        cursor_store: dict = {}
 
         async def fake_set_string(key, value, **kw):
             cursor_store[key] = value
@@ -708,7 +746,8 @@ class TestCursorAndPacing:
         # Seed the Kite tradebook sync's own "synced through" marker so
         # this run's upper bound isn't capped below yesterday (2026-11-09)
         # -- see the "Tradebook-sync-lag safety" addition.
-        cursor_store: dict = {tr._MTD_SYNCED_THROUGH_KEY: "2026-11-09"}
+        await _seed_mtd_marker(rc_session_factory, "2026-11-09")
+        cursor_store: dict = {}
 
         async def fake_set_string(key, value, **kw):
             cursor_store[key] = value
@@ -764,6 +803,43 @@ class TestFrameCapExceededHandling:
 # run_entry_baseline_reconciliation() entry point
 # ---------------------------------------------------------------------------
 
+class TestSyncedThroughBypassesStaleProcessCache:
+    async def test_marker_is_read_directly_from_db_not_through_a_stale_get_string_cache(
+        self, rc_session_factory,
+    ):
+        """Pins the cross-process cache-staleness fix: the marker is
+        written by a SEPARATE OS subprocess (the Kite Console sync
+        script), so `settings.get_string()`'s in-process `_CACHE` in
+        `ramboq_api` can be frozen at a stale (or missing) value for
+        the whole life of the process. A real `settings` row in the DB
+        must be honoured even when `get_string` itself is patched to
+        return a STALE/empty value for every key -- proving the read
+        goes through a direct SELECT, never through that cache."""
+        await _seed(rc_session_factory, [
+            _broker_account("ZG0790", "zerodha_kite"),
+            _dbook("ZG0790", date(2026, 11, 2), "GOLD26DECFUT", 50, 125000.0),
+            _dbook("ZG0790", date(2026, 11, 4), "GOLD26DECFUT", 0, 0.0),
+        ])
+        exec_ts = datetime(2026, 11, 4, 9, 30, tzinfo=timezone.utc)
+        await _tradebook_row(
+            rc_session_factory, account_masked="Z1####", symbol="GOLD26DECFUT",
+            trade_date=date(2026, 11, 4), exec_time=exec_ts, price=125500.0,
+            trade_id="T9", symbol_root="GOLD", instrument_type="future", buy=False, qty=50,
+        )
+        # Seed a REAL, FRESH marker row -- but patch get_string to return
+        # the stale/empty "as if this process never reloaded its cache"
+        # answer for EVERY key, simulating exactly the cross-process trap.
+        await _seed_mtd_marker(rc_session_factory, "2026-11-09")
+        with _patch_async_session(rc_session_factory), \
+             _registry_patch({"ZG0790": "Z1####"}), \
+             patch("backend.shared.helpers.date_time_utils.timestamp_indian",
+                   return_value=datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)), \
+             patch("backend.shared.helpers.settings.get_string", return_value="STALE-OR-MISSING"), \
+             patch("backend.shared.helpers.settings.set_string", new=AsyncMock()):
+            stats = await tr.run_entry_baseline_reconciliation()
+        assert stats["inserted"] == 1
+
+
 class TestEndToEnd:
     async def test_missing_transition_is_reconciled_end_to_end(self, rc_session_factory):
         await _seed(rc_session_factory, [
@@ -777,14 +853,12 @@ class TestEndToEnd:
             trade_date=date(2026, 11, 4), exec_time=exec_ts, price=125500.0,
             trade_id="T9", symbol_root="GOLD", instrument_type="future", buy=False, qty=50,
         )
+        await _seed_mtd_marker(rc_session_factory, "2026-11-09")
         with _patch_async_session(rc_session_factory), \
              _registry_patch({"ZG0790": "Z1####"}), \
              patch("backend.shared.helpers.date_time_utils.timestamp_indian",
                    return_value=datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)), \
-             patch("backend.shared.helpers.settings.get_string",
-                   side_effect=lambda key, default="": (
-                       "2026-11-09" if key == tr._MTD_SYNCED_THROUGH_KEY else default
-                   )), \
+             patch("backend.shared.helpers.settings.get_string", return_value=""), \
              patch("backend.shared.helpers.settings.set_string", new=AsyncMock()):
             stats = await tr.run_entry_baseline_reconciliation()
 
@@ -844,14 +918,12 @@ class TestEndToEnd:
             trade_date=date(2026, 11, 4), exec_time=exec_ts, price=125500.0,
             trade_id="T9", symbol_root="GOLD", instrument_type="future", buy=False, qty=50,
         )
+        await _seed_mtd_marker(rc_session_factory, "2026-11-03")
         with _patch_async_session(rc_session_factory), \
              _registry_patch({"ZG0790": "Z1####"}), \
              patch("backend.shared.helpers.date_time_utils.timestamp_indian",
                    return_value=datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)), \
-             patch("backend.shared.helpers.settings.get_string",
-                   side_effect=lambda key, default="": (
-                       "2026-11-03" if key == tr._MTD_SYNCED_THROUGH_KEY else default
-                   )), \
+             patch("backend.shared.helpers.settings.get_string", return_value=""), \
              patch("backend.shared.helpers.settings.set_string", new=AsyncMock()):
             stats = await tr.run_entry_baseline_reconciliation()
         assert stats["inserted"] == 0
@@ -869,7 +941,8 @@ class TestEndToEnd:
             trade_date=date(2026, 11, 4), exec_time=exec_ts, price=125500.0,
             trade_id="T9", symbol_root="GOLD", instrument_type="future", buy=False, qty=50,
         )
-        cursor_store = {tr._MTD_SYNCED_THROUGH_KEY: "2026-11-09"}
+        await _seed_mtd_marker(rc_session_factory, "2026-11-09")
+        cursor_store = {}
 
         async def fake_set_string(key, value, **kw):
             cursor_store[key] = value
