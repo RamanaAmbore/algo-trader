@@ -1203,6 +1203,18 @@
            visibly disagreeing with them. -->
       {#if curveAtSpot && _spotInDataRange}
         {#if curveAtSpot.today_value != null}
+        <!-- 2026-12-04 FIX (double-count bug): `curveAtSpot.today_value` is
+             built from `adjustedPayoff` (see that $derived above), which
+             ALREADY has `realizedPnl` baked in — it is the chart's own
+             TODAY-curve value, the same one the amber dart's Y-position
+             reads. The original "Model P&L = Mark P&L + Mark Adj" edit
+             added `realizedPnl` a SECOND time on top of an already-adjusted
+             figure. Fix: "Mark P&L" now shows the true PRE-adjustment value
+             (subtract the baked-in offset back out, display-only — this
+             does not touch `adjustedPayoff`/the drawn curve), and
+             "Model P&L" shows `curveAtSpot.today_value` directly — the
+             same value the chart's own curve/dart already draws, so the
+             two can never visually disagree again. -->
         <div class="ps-row">
           <span class="ps-k" bind:this={_psHintAnchor.pnl} role="button" tabindex="0"
                 aria-expanded={_psHintOpen.pnl}
@@ -1210,24 +1222,21 @@
                 onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.pnl = !_psHintOpen.pnl)}>Mark P&amp;L
             <InfoHint popup hideButton id="ps-hint-pnl" anchor={_psHintAnchor.pnl} bind:open={_psHintOpen.pnl}
               panel title="Mark P&amp;L" text={realizedPnl !== 0
-              ? `Position lifetime P&amp;L at the current spot (open + closed legs combined), before adjustment. Model P&amp;L row below shows the adjusted figure that matches the dashboard exactly.`
+              ? `Position lifetime P&amp;L at the current spot (open + closed legs combined), before adjustment. Model P&amp;L row below shows the adjusted figure that matches the dashboard exactly and the chart's own curve.`
               : "Position lifetime P&amp;L at the current spot — Black-Scholes value of all open legs minus entry cost. NOT today's intraday move — use the Day P&amp;L row above for that."} />
           </span>
-          <span class={'ps-v ' + ((curveAtSpot?.today_value ?? 0) >= 0 ? 'ps-pos' : 'ps-neg')}>
-            {fmtMoney(curveAtSpot?.today_value)}
+          <span class={'ps-v ' + (((curveAtSpot?.today_value ?? 0) - realizedPnl) >= 0 ? 'ps-pos' : 'ps-neg')}>
+            {fmtMoney((curveAtSpot?.today_value ?? 0) - realizedPnl)}
           </span>
         </div>
         {#if realizedPnl !== 0}
-          <!-- 2026-12-04 (operator): "Mark Adj" (the raw offset) replaced
-               with "Model P&L" — the single combined, adjusted figure
-               (Mark P&L + Mark Adj), so the reader sees the final number
-               that matches the dashboard exactly, not a delta they'd have
-               to add by hand. This is the chart's ONE "Model P&L" label —
-               the legend's former "Model P&L" dart (the raw, unadjusted
-               today-curve value, same figure as the Mark P&L row above)
-               was renamed "Today P&L" in the same change to avoid two
-               different numbers sharing one label in this card.
-               The offset itself has two contributions:
+          <!-- "Model P&L" — the chart's own already-adjusted TODAY-curve
+               value, read directly, never recomputed. Matches the curve
+               and dart by construction (same source), and equals
+               Mark P&L + Mark Adj mathematically (Mark P&L above is
+               derived as today_value - realizedPnl specifically so this
+               identity holds for display, without altering the curve
+               itself). The offset itself has two contributions:
                  - realised P&L from closed positions (qty=0)
                  - theoretical-vs-LTP gap on open legs (BS chart
                    pricing drifts from market LTP for illiquid
@@ -1238,10 +1247,10 @@
                   onclick={() => { _psHintOpen.adj = !_psHintOpen.adj; }}
                   onkeydown={(e) => _psHintKeydown(e, () => _psHintOpen.adj = !_psHintOpen.adj)}>Model P&amp;L
               <InfoHint popup hideButton id="ps-hint-adj" anchor={_psHintAnchor.adj} bind:open={_psHintOpen.adj}
-                panel title="Model P&amp;L" text="Mark P&amp;L adjusted to match the dashboard exactly — includes realised P&amp;L from today's closed positions plus the theoretical-vs-LTP gap on open legs." />
+                panel title="Model P&amp;L" text="Mark P&amp;L adjusted to match the dashboard exactly — includes realised P&amp;L from today's closed positions plus the theoretical-vs-LTP gap on open legs. Same figure as the chart's own TODAY curve at this spot." />
             </span>
-            <span class={'ps-v ' + (((curveAtSpot?.today_value ?? 0) + realizedPnl) >= 0 ? 'ps-pos' : 'ps-neg')}>
-              {fmtMoney((curveAtSpot?.today_value ?? 0) + realizedPnl)}
+            <span class={'ps-v ' + ((curveAtSpot?.today_value ?? 0) >= 0 ? 'ps-pos' : 'ps-neg')}>
+              {fmtMoney(curveAtSpot?.today_value)}
             </span>
           </div>
         {/if}
@@ -1525,13 +1534,20 @@
            should have the filled circle with outer circle." Two
            concentric circles in the today curve's amber hue so the
            marker ties to its curve. Filled inner + outer ring; halo
-           dropped per "outer circle close to inner". -->
-      {#if currentPnl != null && spot >= sMin && spot <= sMax}
-        <circle cx={spotX} cy={yOf(currentPnl)} r="6" class="payoff-dart-today"
+           dropped per "outer circle close to inner".
+           2026-12-04 fix: `currentPnl` is a documented prop no caller
+           has ever actually passed (grepped — zero call sites), so this
+           dart never drew. It belongs exactly on the TODAY curve at the
+           current spot — the same `curveAtSpot.today_value` the
+           "Model P&L" stat row now reads directly — so default to that
+           instead of the unwired prop; an explicit `currentPnl` still
+           wins if a future caller ever passes one. -->
+      {#if (currentPnl ?? curveAtSpot?.today_value) != null && spot >= sMin && spot <= sMax}
+        <circle cx={spotX} cy={yOf(currentPnl ?? curveAtSpot?.today_value)} r="6" class="payoff-dart-today"
                 fill="none" stroke="#fbbf24" stroke-width="1.25"
                 stroke-opacity="0.55"
                 pointer-events="none"/>
-        <circle cx={spotX} cy={yOf(currentPnl)} r="3" class="payoff-dart-today"
+        <circle cx={spotX} cy={yOf(currentPnl ?? curveAtSpot?.today_value)} r="3" class="payoff-dart-today"
                 fill="#fbbf24" fill-opacity="0.85"
                 stroke="#0c1830" stroke-width="1"
                 pointer-events="none"/>
@@ -1688,13 +1704,16 @@
             class="data-path" clip-path="url(#{_clipId})"/>
       <!-- Foreground spot × today-curve dart — amber (today curve hue).
            Re-painted on the fg layer so the marker sits cleanly on
-           top of the curves regardless of paint order. -->
-      {#if currentPnl != null && spot >= sMin && spot <= sMax}
-        <circle cx={spotX} cy={yOf(currentPnl)} r="6" class="payoff-dart-today"
+           top of the curves regardless of paint order.
+           2026-12-04 fix: see the background-layer dart above for why
+           this defaults to `curveAtSpot.today_value` instead of the
+           never-wired `currentPnl` prop. -->
+      {#if (currentPnl ?? curveAtSpot?.today_value) != null && spot >= sMin && spot <= sMax}
+        <circle cx={spotX} cy={yOf(currentPnl ?? curveAtSpot?.today_value)} r="6" class="payoff-dart-today"
                 fill="none" stroke="#fbbf24" stroke-width="1.25"
                 stroke-opacity="0.55"
                 pointer-events="none"/>
-        <circle cx={spotX} cy={yOf(currentPnl)} r="3" class="payoff-dart-today"
+        <circle cx={spotX} cy={yOf(currentPnl ?? curveAtSpot?.today_value)} r="3" class="payoff-dart-today"
                 fill="#fbbf24" fill-opacity="0.85"
                 stroke="#0c1830" stroke-width="1"
                 pointer-events="none"/>

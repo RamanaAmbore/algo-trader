@@ -117,11 +117,11 @@ function positionsBody(rows) {
 }
 
 /** @param {{symbol:string,account:string,qty:number,avgCost:number,ltp:number}} opts */
-function optionRow({ symbol, account, qty, avgCost, ltp }) {
+function optionRow({ symbol, account, qty, avgCost, ltp, pnl = 0 }) {
   return {
     tradingsymbol: symbol, symbol, account,
     quantity: qty, average_price: avgCost, last_price: ltp,
-    pnl: 0, realised: 0, unrealised: 0,
+    pnl, realised: 0, unrealised: 0,
     overnight_quantity: qty, day_buy_quantity: 0, day_sell_quantity: 0,
     day_buy_value: 0, day_sell_value: 0,
   };
@@ -166,7 +166,7 @@ function flatCurve(expiryValue, todayValue, spotCenter) {
   return pts.map((spot) => ({ spot, today_value: todayValue, expiry_value: expiryValue }));
 }
 
-async function gotoNiftyStrategy(page, { expPnl, todayPnl, spot = 20000 }) {
+async function gotoNiftyStrategy(page, { expPnl, todayPnl, spot = 20000, openPnl = 0 }) {
   await loginAsAdmin(page);
   await blockLiveTicks(page);
   // Pin the browser clock to the day BEFORE the mocked expiry below
@@ -183,7 +183,7 @@ async function gotoNiftyStrategy(page, { expPnl, todayPnl, spot = 20000 }) {
 
   const SYM = 'NIFTY26NOV20000CE';
   await mockCommonEndpoints(page, {
-    positionsRows: [optionRow({ symbol: SYM, account: ACCOUNT_A, qty: 1, avgCost: 100, ltp: 110 })],
+    positionsRows: [optionRow({ symbol: SYM, account: ACCOUNT_A, qty: 1, avgCost: 100, ltp: 110, pnl: openPnl })],
     instrumentItems: [
       { s: SYM, e: 'NFO', t: 'CE', ls: 50, ts: 0.05, u: 'NIFTY', x: '2026-11-27', k: spot },
     ],
@@ -936,5 +936,71 @@ test.describe('Payoff chart — Exp P&L bottom pill, label renames, legend marke
     // Old line-swatch classes must be gone from the legend entirely.
     await expect(legend.locator('.legend-today')).toHaveCount(0);
     await expect(legend.locator('.legend-expiry')).toHaveCount(0);
+  });
+});
+
+/** Parse an en-IN `₹1,234` / `-₹1,234` / `₹-1,234` label back to a number. */
+function parseInr(text) {
+  const m = String(text).replace(/\s/g, '').match(/-?[\d,]+(\.\d+)?/);
+  if (!m) throw new Error(`no number in "${text}"`);
+  return Number(m[0].replace(/,/g, ''));
+}
+
+test.describe('Payoff chart — Model P&L double-count regression (2026-12-04 fix)', () => {
+  // Fixture (hand-computed, not inherited from another test):
+  //   open leg dashboard pnl (candidatesActualPnl)  P = 1000
+  //   backend flat TODAY curve value                T =  600
+  //   chart offset  realizedPnl = candidatesActualPnl - chartTheoreticalAtSpot
+  //                             = P - T = 400
+  //   curveAtSpot.today_value   = T + offset = 1000  (== P, the dashboard figure)
+  //   EXPECTED  Mark P&L  = today_value - realizedPnl = 600   (== T, pre-adjustment)
+  //   EXPECTED  Model P&L = today_value               = 1000  (== P, no arithmetic)
+  //   BUG would show Model P&L = today_value + realizedPnl = 1400 (double-count)
+  // NOTE: the prop named `realizedPnl` on <OptionsPayoff> is actually the
+  // dashboard-vs-chart offset (derivatives +page.svelte chartPnlOffset), not
+  // closed-leg realised P&L alone — so the oracle is P and T, not a closed leg.
+  const P = 1000;
+  const T = 600;
+  const EXPECTED_OFFSET = P - T;          // 400
+  const EXPECTED_MARK = T;                // 600
+  const EXPECTED_MODEL = P;               // 1000
+  const BUG_MODEL = P + EXPECTED_OFFSET;  // 1400
+
+  test('Mark P&L shows the pre-adjustment value and Model P&L equals the chart today-curve value (no double-count)', async ({ page }) => {
+    const overlay = await gotoNiftyStrategy(page, { expPnl: 500, todayPnl: T, openPnl: P });
+
+    const markText = await overlay.locator('.ps-row', { has: page.locator('.ps-k', { hasText: 'Mark P&L' }) }).locator('.ps-v').textContent();
+    const modelRow = overlay.locator('.ps-row', { has: page.locator('.ps-k', { hasText: 'Model P&L' }) });
+    await expect(modelRow).toBeVisible({ timeout: 10_000 });
+    const modelText = await modelRow.locator('.ps-v').textContent();
+
+    expect(parseInr(markText), `Mark P&L (${markText}) must be T - offset + offset = ${EXPECTED_MARK}`).toBe(EXPECTED_MARK);
+    expect(parseInr(modelText), `Model P&L (${modelText}) must equal today_value = ${EXPECTED_MODEL}, not the double-count ${BUG_MODEL}`).toBe(EXPECTED_MODEL);
+    expect(parseInr(modelText)).not.toBe(BUG_MODEL);
+    // Identity the displayed rows must satisfy: Model - Mark == offset.
+    expect(parseInr(modelText) - parseInr(markText)).toBe(EXPECTED_OFFSET);
+  });
+
+  test('amber today dart is drawn at yOf(today_value), i.e. on the today curve, in both svg layers', async ({ page }) => {
+    await gotoNiftyStrategy(page, { expPnl: 500, todayPnl: T, openPnl: P });
+
+    // Today curve = the solid amber primary path (stroke-width 1.75). Its
+    // curve is flat (flatCurve), so every vertex sits at yOf(today_value);
+    // the dart centre must land on that same y.
+    const todayPath = page.locator('path.data-path[stroke="#fbbf24"][stroke-width="1.75"]').first();
+    await expect(todayPath).toHaveCount(1);
+    const pathD = await todayPath.getAttribute('d');
+    const pathYs = [...pathD.matchAll(/[ML]([\d.+-]+),([\d.+-]+)/g)].map((m) => Number(m[2]));
+    expect(pathYs.length).toBeGreaterThan(1);
+    const curveY = pathYs[0];
+    for (const y of pathYs) expect(Math.abs(y - curveY)).toBeLessThan(0.05);
+
+    const darts = page.locator('circle.payoff-dart-today');
+    // Two layers x (halo ring + filled core) = 4 circles.
+    await expect(darts).toHaveCount(4, { timeout: 10_000 });
+    const cys = await darts.evaluateAll((els) => els.map((e) => Number(e.getAttribute('cy'))));
+    for (const cy of cys) {
+      expect(Math.abs(cy - curveY), `dart cy ${cy} must sit on today curve y ${curveY}`).toBeLessThan(0.05);
+    }
   });
 });
