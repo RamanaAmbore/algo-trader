@@ -1020,8 +1020,12 @@
        M/H .ps-agg pills, see the template above), so bumping its own gap
        directly adds breathing room before M and before H without
        touching any value's own internal spacing (.ps-agg/.ps-agg-sep
-       keep their own zero/tight gaps). Mobile's own tuned-for-overflow
-       gap (≤640px / ≤380px below) is left untouched on purpose. */
+       keep their own zero/tight gaps). 2026-12-04 correction: mobile
+       USED to override this gap down to 0.15rem ("tuned-for-overflow"),
+       which silently undid this exact fix on mobile only — the operator
+       confirmed the gap must be identical on both. The mobile media
+       query below no longer sets `gap` at all, so it inherits this
+       value unconditionally. */
     gap: 1rem;
     height: 100%;
     box-sizing: border-box;
@@ -1172,8 +1176,15 @@
   @media (max-width: 640px) {
     /* Pills flow left-to-right; .ps-strip-scroll scrolls horizontally
        when content overflows. Right side clips cleanly — no overlapping.
-       No justify-content: space-between (that was the overlap cause). */
-    .ps-strip-scroll { gap: 0.15rem; padding: 0 0.25rem; }
+       No justify-content: space-between (that was the overlap cause).
+       2026-12-04 (operator): the inter-group gap must match desktop's
+       1rem, not a separate "tuned-for-overflow" mobile value — the strip
+       already scrolls horizontally when content overflows (see above),
+       so a wider gap costs a little more scroll distance, not breakage.
+       `gap` is intentionally NOT re-set here anymore; it inherits the
+       base `.ps-strip-scroll` rule's `gap: 1rem`, so mobile and desktop
+       can never again silently diverge the way they just did. */
+    .ps-strip-scroll { padding: 0 0.25rem; }
     .ps-agg     { gap: 0; flex-shrink: 0; }
     .ps-agg-k   { font-size: var(--fs-sm); }
     .ps-agg-v   { font-size: var(--fs-sm); }
