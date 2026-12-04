@@ -1344,6 +1344,53 @@ drives the Kite Console web UI offline. It must never place orders. It runs stan
 - Invariant: a Console scrape never changes the live trading account's login state. The masked
   account is the only account identity written to disk, to logs, or into an alert.
 
+**A stale CSV export from the immediately-preceding chunk blocked every commodities sync, and with
+it `entry_baseline_reconcile.py` (2026-12-04)** — The daily MTD trigger's commodities tradebook chunk
+CRITICAL-failed on every real run with `N row(s) have a trade_date outside the requested range`,
+`N` matching the already-ingested PREVIOUS month's own row count exactly (202/179 for the two live
+accounts). Because this sync never completed, `task_markers.kite_console_pnl_sync_last_mtd_end_date`
+was never written, which is the marker `entry_baseline_reconcile.py` requires before it runs at all —
+confirmed via a direct prod DB query (zero rows under that key) and a byte-for-byte md5 match across
+all 3 retry downloads, every row dated in the prior month, zero rows in the requested month.
+- **Root cause, confirmed via live diagnostics, not guessed.** Kite Console's on-page render and
+  `#date_fetched_label` were already correctly showing the NEW month ("Showing page 1 (rows 1 - 20
+  out of 135)", label `2026-11-01` to `2026-11-30`), while the CSV-export endpoint still served the
+  PREVIOUS chunk's own file in full — not a timezone bug (dates came verbatim from Kite's own CSV,
+  never locally derived) and not a `chunk_by_calendar_month()` off-by-one (the requested boundaries
+  were correct; only the download's content was stale). The existing 3-attempt retry has no
+  inter-attempt wait, so it could not reliably outrun this.
+- **Fix, two parts, in [scripts/kite_console_pnl_sync.py](scripts/kite_console_pnl_sync.py).**
+  (1) `validate_tradebook_rows()` gained `drop_out_of_range` (mirrors `validate_ledger_rows()`'s own
+  param, `d < start` only, never `d > end`, never an unparseable date): a genuine small-MINORITY
+  carried-forward prefix is filtered and logged, never fatal; when out-of-range rows are a `>=`
+  majority (including the all-rows case this incident actually hit), it raises
+  `StaleReportContentError` — never silently returns an empty/filtered result, which would otherwise
+  let `sync_account()` mark the chunk `tradebook_confirmed_empty` and risk the pnl confirmed-empty
+  fallback fabricating a zero-P&L row for a month with real trades. (2) `KiteConsoleReportsPage.
+  trigger_download()` gained an `attempt`-keyed escalating wait (`exponential_backoff_seconds`,
+  `_CSV_EXPORT_STALENESS_WAIT_BASE_S`/`_CAP_S` = 5s/20s) between the confirmed-fresh render and the
+  download click, for tradebook/ledger only — giving the slower CSV-export endpoint real wall-clock
+  time to catch up. `_ingest_one_report()`'s except clause now also catches `StaleReportContentError`
+  (a `ConsoleStructuralError`, not a `ReportValidationError`), so this failure mode degrades one
+  chunk only, never aborts the rest of that account's segments.
+- **Not independently confirmed against Kite's own undocumented CSV-regeneration latency** — the
+  5s/20s values are a reasoned estimate from the real retry-interval evidence (~1.8s apart, stale for
+  5-10s across fresh page loads), not a timed measurement of exactly how long the endpoint needs.
+  **Watch the next real 05:30 IST run**: commodities tradebook `[KITE-CONSOLE-SYNC] ... attempt N/3`
+  lines should now show attempt 2 or later succeeding (not 3/3 exhausted), and
+  `task_markers.kite_console_pnl_sync_last_mtd_end_date` should appear in `settings` afterward. If the
+  wait proves insufficient, raise `_CSV_EXPORT_STALENESS_WAIT_BASE_S`/`_CAP_S` rather than reintroducing
+  a blanket retry-count increase.
+- Tests: `backend/tests/test_kite_console_pnl_sync.py` — `TestValidateTradebookRowsDropOutOfRange`,
+  `TestSyncAccountTradebookDropOutOfRangeWiring`, `TestTriggerDownloadStalenessWait`,
+  `TestScrapeOneChunkStaleTradebookRecovery` (full real-incident shape: recovers once a later attempt
+  returns fresh content; still fails loud, never silently swallowed, if every attempt stays stale).
+- Invariant: a tradebook chunk's stale-content detection must distinguish a genuine small-minority
+  carried-forward prefix (filter, never fatal) from a majority/all-stale download (raise loud, never
+  silently treated as "nothing to ingest this month") — and either outcome degrades one chunk only,
+  never the rest of an account's sync or the completion marker a later, genuinely clean run would need
+  to write.
+
 Full incident history: CLAUDE_HISTORY.md.
 
 **Dhan historical trade and ledger backfill — REST SDK, not a browser (2026-11-27)** —

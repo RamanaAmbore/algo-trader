@@ -565,6 +565,159 @@ class TestValidateTradebookRows:
         )
 
 
+class TestValidateTradebookRowsDropOutOfRange:
+    """2026-12-04 fix — confirmed live: a commodities/tradebook sync for
+    November 2026 CRITICAL-failed every real run with the downloaded CSV's
+    `len(bad)` row count EXACTLY matching the already-ingested October
+    count for that same account (202 for one account, 179 for the other;
+    confirmed via `broker_pnl_history` and an md5-identical-across-3-
+    retries real downloaded file, every single row dated in October, zero
+    November rows at all). This mirrors `validate_ledger_rows()`'s own
+    `drop_out_of_range` fix (same `d < start`-only, never `d > end`,
+    leniency rule) for the genuine, small-minority carried-forward-prefix
+    case, but ALSO classifies the much larger "the whole download is
+    stale" case distinctly, via `StaleReportContentError` rather than
+    silently returning an empty/filtered result — see
+    `validate_tradebook_rows()`'s own docstring."""
+
+    _START = date(2026, 11, 1)
+    _END = date(2026, 11, 30)
+
+    def test_well_formed_out_of_range_row_is_filtered_not_fatal(self):
+        """A genuine small-minority carried-forward prefix (the ledger
+        quirk's own shape) must be dropped, never raised on. Two
+        in-range rows against one out-of-range row keeps out-of-range a
+        strict minority."""
+        in_range_1 = _one_tradebook_row(trade_id="T_NOV1", trade_date="2026-11-15")
+        in_range_2 = _one_tradebook_row(trade_id="T_NOV2", trade_date="2026-11-16")
+        carried_forward = _one_tradebook_row(trade_id="T_OCT", trade_date="2026-10-01")
+        result = mod.validate_tradebook_rows(
+            [carried_forward, in_range_1, in_range_2],
+            segment="commodities", start=self._START, end=self._END,
+            drop_out_of_range=True,
+        )
+        assert result == [in_range_1, in_range_2]
+
+    def test_rest_of_chunk_genuinely_in_range_rows_still_ingest(self):
+        carried_forward = _one_tradebook_row(trade_id="T_OCT", trade_date="2026-10-01")
+        row_a = _one_tradebook_row(trade_id="T_A", trade_date="2026-11-02")
+        row_b = _one_tradebook_row(trade_id="T_B", trade_date="2026-11-20")
+        row_c = _one_tradebook_row(trade_id="T_C", trade_date="2026-11-21")
+        result = mod.validate_tradebook_rows(
+            [carried_forward, row_a, row_b, row_c],
+            segment="commodities", start=self._START, end=self._END,
+            drop_out_of_range=True,
+        )
+        assert result == [row_a, row_b, row_c]
+
+    def test_unparsable_date_still_raises_even_in_lenient_mode(self):
+        rows = [_one_tradebook_row(trade_date="not-a-date")]
+        with pytest.raises(mod.ReportValidationError, match="requested range"):
+            mod.validate_tradebook_rows(
+                rows, segment="commodities", start=self._START, end=self._END,
+                drop_out_of_range=True,
+            )
+
+    def test_row_dated_after_end_still_raises_not_filtered(self):
+        """Only `d < start` is ever lenient -- a row dated AFTER `end`
+        has no confirmed benign explanation and stays hard-failed."""
+        rows = [_one_tradebook_row(trade_date="2026-12-15")]
+        with pytest.raises(mod.ReportValidationError, match="requested range"):
+            mod.validate_tradebook_rows(
+                rows, segment="commodities", start=self._START, end=self._END,
+                drop_out_of_range=True,
+            )
+
+    def test_zero_bad_rows_baseline_case_unaffected(self):
+        rows = [
+            _one_tradebook_row(trade_id="T_A", trade_date="2026-11-05"),
+            _one_tradebook_row(trade_id="T_B", trade_date="2026-11-25"),
+        ]
+        strict = mod.validate_tradebook_rows(
+            rows, segment="commodities", start=self._START, end=self._END,
+        )
+        lenient = mod.validate_tradebook_rows(
+            rows, segment="commodities", start=self._START, end=self._END,
+            drop_out_of_range=True,
+        )
+        assert strict == rows
+        assert lenient == rows
+
+    def test_strict_mode_is_unchanged_default_still_raises_on_out_of_range(self):
+        """Regression guard for every pre-existing caller/test: with no
+        `drop_out_of_range` kwarg at all, an earlier-dated row still
+        raises `ReportValidationError` exactly as before this fix."""
+        rows = [_one_tradebook_row(trade_date="2026-10-01")]
+        with pytest.raises(mod.ReportValidationError, match="outside the requested range"):
+            mod.validate_tradebook_rows(rows, segment="commodities", start=self._START, end=self._END)
+        with pytest.raises(mod.ReportValidationError, match="outside the requested range"):
+            mod.validate_tradebook_rows(
+                rows, segment="commodities", start=self._START, end=self._END,
+                drop_out_of_range=False,
+            )
+
+    def test_all_rows_out_of_range_raises_stale_report_content_error(self):
+        """The real confirmed incident shape: EVERY dated row falls
+        before `start` -- this is not a minor carried-forward prefix,
+        it is the whole download being a stale leftover from the
+        PREVIOUS chunk's own query. Must raise `StaleReportContentError`
+        (a distinct, structural signal), never silently return an empty
+        filtered result."""
+        rows = [
+            _one_tradebook_row(trade_id=f"T_OCT{i}", trade_date="2026-10-01")
+            for i in range(179)
+        ]
+        with pytest.raises(mod.StaleReportContentError, match="stale export"):
+            mod.validate_tradebook_rows(
+                rows, segment="commodities", start=self._START, end=self._END,
+                drop_out_of_range=True,
+            )
+
+    def test_majority_out_of_range_raises_even_with_some_in_range_rows(self):
+        """"MOST" (not just "ALL") out of range must still raise loudly
+        -- this is the task's own explicit guard against silently
+        swallowing a genuinely systemic failure. 3 out-of-range vs 2
+        in-range: out-of-range is the majority."""
+        rows = [
+            _one_tradebook_row(trade_id="T_OCT1", trade_date="2026-10-01"),
+            _one_tradebook_row(trade_id="T_OCT2", trade_date="2026-10-02"),
+            _one_tradebook_row(trade_id="T_OCT3", trade_date="2026-10-03"),
+            _one_tradebook_row(trade_id="T_NOV1", trade_date="2026-11-05"),
+            _one_tradebook_row(trade_id="T_NOV2", trade_date="2026-11-20"),
+        ]
+        with pytest.raises(mod.StaleReportContentError):
+            mod.validate_tradebook_rows(
+                rows, segment="commodities", start=self._START, end=self._END,
+                drop_out_of_range=True,
+            )
+
+    def test_strict_minority_out_of_range_does_not_raise(self):
+        """A genuine minority (strictly fewer out-of-range rows than
+        in-range rows) is the "a few genuinely carried-forward rows"
+        case -- filtered silently, the chunk completes."""
+        rows = [
+            _one_tradebook_row(trade_id="T_OCT1", trade_date="2026-10-01"),
+            _one_tradebook_row(trade_id="T_NOV1", trade_date="2026-11-05"),
+            _one_tradebook_row(trade_id="T_NOV2", trade_date="2026-11-20"),
+            _one_tradebook_row(trade_id="T_NOV3", trade_date="2026-11-21"),
+        ]
+        result = mod.validate_tradebook_rows(
+            rows, segment="commodities", start=self._START, end=self._END,
+            drop_out_of_range=True,
+        )
+        assert [r["trade_id"] for r in result] == ["T_NOV1", "T_NOV2", "T_NOV3"]
+
+    def test_all_filtered_guard_does_not_fire_on_a_genuinely_empty_month(self):
+        """A chunk with zero rows at all (a real, flat, no-trade month)
+        must not trip the stale-content guard -- that guard is keyed on
+        out-of-range rows existing, not on a lack of in-range rows."""
+        result = mod.validate_tradebook_rows(
+            [], segment="commodities", start=self._START, end=self._END,
+            drop_out_of_range=True,
+        )
+        assert result == []
+
+
 # ===========================================================================
 # 2. Dedup key / row building / idempotent ingestion
 # ===========================================================================
@@ -1452,7 +1605,7 @@ class TestScrapingRobustness:
             if segment == "derivatives":
                 raise mod.ConsoleStructuralError("boom on derivatives")
 
-        def _fake_trigger_download(report_type=None, start=None, end=None, masked_account=None):
+        def _fake_trigger_download(report_type=None, start=None, end=None, masked_account=None, attempt=None):
             if last_report_type[-1] == "tradebook":
                 return tradebook_file
             if last_report_type[-1] == "ledger":
@@ -1694,6 +1847,166 @@ class TestConfirmedEmptyPnlFallback:
             [{"symbol": mod._CONFIRMED_EMPTY_PNL_SYMBOL, "realized_pnl": 0.0}]
         )
         assert sig is None
+
+
+class TestSyncAccountTradebookDropOutOfRangeWiring:
+    """2026-12-04 fix, end-to-end through `sync_account()` /
+    `_ingest_one_report()` — `validate_tradebook_rows(drop_out_of_range=
+    True)`'s two outcomes (filter a genuine minority, or raise
+    `StaleReportContentError` on a majority/all-stale download) must
+    both degrade this ONE chunk only, never the rest of this account's
+    segments/chunks, and a filtered-but-non-empty chunk must never be
+    mistaken for a genuinely empty one (see `sync_account()`'s own
+    `tradebook_confirmed_empty` docstring)."""
+
+    @pytest.mark.asyncio
+    async def test_minority_filtered_rows_still_ingest_the_rest(
+        self, recon_session_factory, monkeypatch,
+    ):
+        start, end = date(2026, 11, 1), date(2026, 11, 30)
+        chunks = [_fake_chunk("commodities", "tradebook", start, end, raw_bytes=b"irrelevant")]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        monkeypatch.setattr(mod, "parse_tradebook_csv", lambda raw: [
+            {"symbol": "CRUDEOIL26OCT8750CE", "trade_date": "2026-10-01",
+             "exchange": "MCX", "quantity": "1", "price": "100",
+             "trade_id": "T_OCT_CARRIED", "order_id": "O_OCT", "trade_type": "sell"},
+            {"symbol": "CRUDEOIL26NOV8750CE", "trade_date": "2026-11-10",
+             "exchange": "MCX", "quantity": "1", "price": "200",
+             "trade_id": "T_NOV_1", "order_id": "O_NOV1", "trade_type": "sell"},
+            {"symbol": "CRUDEOIL26NOV9000PE", "trade_date": "2026-11-20",
+             "exchange": "MCX", "quantity": "1", "price": "300",
+             "trade_id": "T_NOV_2", "order_id": "O_NOV2", "trade_type": "sell"},
+        ])
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        row = _fake_broker_account_row("ZDROPMIN1")
+        outcome = await mod.sync_account(row, plan={"commodities": (start, end)})
+
+        assert outcome.ok is True
+        assert outcome.segment_errors == []
+        assert outcome.rows_ingested == 2  # the carried-forward Oct row was excluded
+        alert_mock.assert_not_called()
+
+        from sqlalchemy import select
+        from backend.api.models import BrokerPnlHistory as T
+        async with recon_session_factory() as session:
+            result = await session.execute(select(T.trade_id))
+            trade_ids = {r[0] for r in result.all()}
+        assert trade_ids == {"T_NOV_1", "T_NOV_2"}
+
+    @pytest.mark.asyncio
+    async def test_filtered_but_non_empty_chunk_never_arms_the_confirmed_empty_fallback(
+        self, monkeypatch,
+    ):
+        """A tradebook chunk that filtered a carried-forward row but
+        still ingested real November rows (`n=2`, not 0) must NEVER be
+        treated as `tradebook_confirmed_empty` — otherwise a same-window
+        pnl failure would wrongly synthesize a zero-P&L row for a month
+        that, in truth, has real trades."""
+        start, end = date(2026, 11, 1), date(2026, 11, 30)
+        chunks = [
+            _fake_chunk("commodities", "tradebook", start, end, raw_bytes=b"irrelevant"),
+            _fake_chunk("commodities", "pnl", start, end, scrape_error="stale export, retries exhausted"),
+        ]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        monkeypatch.setattr(mod, "parse_tradebook_csv", lambda raw: [
+            {"symbol": "CRUDEOIL26OCT8750CE", "trade_date": "2026-10-01",
+             "exchange": "MCX", "quantity": "1", "price": "100",
+             "trade_id": "T_OCT_CARRIED", "order_id": "O_OCT", "trade_type": "sell"},
+            {"symbol": "CRUDEOIL26NOV8750CE", "trade_date": "2026-11-10",
+             "exchange": "MCX", "quantity": "1", "price": "200",
+             "trade_id": "T_NOV_1", "order_id": "O_NOV1", "trade_type": "sell"},
+            {"symbol": "CRUDEOIL26NOV9000PE", "trade_date": "2026-11-20",
+             "exchange": "MCX", "quantity": "1", "price": "300",
+             "trade_id": "T_NOV_2", "order_id": "O_NOV2", "trade_type": "sell"},
+        ])
+        ingest_mock = AsyncMock(return_value=2)
+        monkeypatch.setattr(mod, "ingest_rows", ingest_mock)
+        confirmed_empty_fallback_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "_ingest_confirmed_empty_pnl_row", confirmed_empty_fallback_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        row = _fake_broker_account_row("ZDROPMIN2")
+        outcome = await mod.sync_account(row, plan={"commodities": (start, end)})
+
+        confirmed_empty_fallback_mock.assert_not_awaited()
+        assert outcome.ok is False  # the pnl chunk's own failure still alerts normally
+        assert any("pnl" in e for e in outcome.segment_errors)
+        alert_mock.assert_awaited_once()  # the pnl chunk's own failure only
+
+    @pytest.mark.asyncio
+    async def test_all_stale_tradebook_chunk_degrades_one_chunk_not_the_whole_account(
+        self, monkeypatch,
+    ):
+        """The real confirmed incident shape, end-to-end: a commodities
+        tradebook chunk whose download is entirely stale (every row
+        dated in the PREVIOUS chunk's own month) must alert once and
+        record a `segment_errors` entry for THAT chunk only -- a
+        DIFFERENT, genuinely-successful chunk for the same account/run
+        must still be ingested, never skipped because of the stale
+        one's failure (matches this account's own
+        `@for_all_accounts`-style per-chunk isolation convention)."""
+        stale_start, stale_end = date(2026, 11, 1), date(2026, 11, 30)
+        ok_start, ok_end = date(2026, 12, 1), date(2026, 12, 3)
+        chunks = [
+            _fake_chunk("commodities", "tradebook", stale_start, stale_end, raw_bytes=b"stale"),
+            _fake_chunk("derivatives", "tradebook", ok_start, ok_end, raw_bytes=b"ok"),
+        ]
+
+        def fake_scrape_sync(conn, plan, ledger_range=None):
+            return {"login_ok": True, "login_failed": False, "chunks": chunks}
+
+        monkeypatch.setattr(mod, "_console_login_and_scrape_sync", fake_scrape_sync)
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+
+        def _fake_parse(raw: bytes):
+            if raw == b"stale":
+                # entirely October content for a November-requested chunk
+                return [
+                    {"symbol": "CRUDEOIL26OCT8750CE", "trade_date": "2026-10-01",
+                     "exchange": "MCX", "quantity": "1", "price": "100",
+                     "trade_id": f"T_OCT{i}", "order_id": f"O_OCT{i}", "trade_type": "sell"}
+                    for i in range(5)
+                ]
+            return [
+                {"symbol": "NIFTY25DEC25000CE", "trade_date": "2026-12-02",
+                 "exchange": "NFO", "quantity": "1", "price": "50",
+                 "trade_id": "T_OK1", "order_id": "O_OK1", "trade_type": "buy"},
+            ]
+
+        monkeypatch.setattr(mod, "parse_tradebook_csv", _fake_parse)
+        ingest_mock = AsyncMock(return_value=1)
+        monkeypatch.setattr(mod, "ingest_rows", ingest_mock)
+        alert_mock = AsyncMock()
+        monkeypatch.setattr(mod, "alert_critical", alert_mock)
+
+        row = _fake_broker_account_row("ZALLSTALE1")
+        outcome = await mod.sync_account(
+            row, plan={"commodities": (stale_start, stale_end), "derivatives": (ok_start, ok_end)},
+        )
+
+        assert outcome.ok is False
+        assert len(outcome.segment_errors) == 1
+        assert "commodities" in outcome.segment_errors[0]
+        alert_mock.assert_awaited_once()
+        detail = alert_mock.await_args.kwargs.get("detail", "")
+        assert "stale export" in detail
+        # the OTHER, genuinely-successful chunk was still ingested, not
+        # skipped because the stale chunk raised uncaught.
+        ingest_mock.assert_awaited_once()
+        assert outcome.rows_ingested == 1
 
 
 class TestConfirmedEmptyViaLandmarkWiring:
@@ -2279,6 +2592,187 @@ class TestScrapeOneChunkConfirmedEmptySucceedsOnFirstAttempt:
         diag_mock.assert_not_called()
 
 
+class TestTriggerDownloadStalenessWait:
+    """2026-12-04 fix — `trigger_download()` waits, with an escalating
+    backoff keyed on `attempt`, between a confirmed-fresh on-page render
+    and the actual CSV download click, for tradebook/ledger only. This
+    responds to a real diagnostics capture (see that method's own
+    docstring): the rendered table and `#date_fetched_label` already
+    correctly showed November, while the downloaded CSV was still
+    byte-identical, across 3 unmodified retries, to the immediately-
+    preceding October chunk's own export."""
+
+    def _page_with_csv_download(self, filename="tradebook-ZG0790.csv"):
+        page = MagicMock()
+        download = MagicMock(suggested_filename=filename)
+        cm = MagicMock()
+        cm.__enter__.return_value = MagicMock(value=download)
+        cm.__exit__.return_value = False
+        page.expect_download.return_value = cm
+        page.get_by_text.return_value.first.is_visible.return_value = False
+        return page
+
+    def test_waits_before_download_click_on_first_attempt(self, monkeypatch, tmp_path):
+        _patch_playwright_errors(monkeypatch)
+        page = self._page_with_csv_download()
+        label = page.locator.return_value
+        label.count.return_value = 1
+        label.inner_text.return_value = "2026-11-01 to 2026-11-30"
+        monkeypatch.setattr(mod, "_DOWNLOADS_DIR", tmp_path)
+
+        console = mod.KiteConsoleReportsPage(page)
+        console.trigger_download(
+            report_type="tradebook", start=date(2026, 11, 1), end=date(2026, 11, 30),
+            attempt=0,
+        )
+
+        page.wait_for_timeout.assert_called_once()
+        (ms,), _kwargs = page.wait_for_timeout.call_args
+        assert ms == int(mod._CSV_EXPORT_STALENESS_WAIT_BASE_S * 1000)
+
+    def test_wait_escalates_with_attempt_number(self, monkeypatch, tmp_path):
+        _patch_playwright_errors(monkeypatch)
+        page = self._page_with_csv_download()
+        label = page.locator.return_value
+        label.count.return_value = 1
+        label.inner_text.return_value = "2026-11-01 to 2026-11-30"
+        monkeypatch.setattr(mod, "_DOWNLOADS_DIR", tmp_path)
+
+        console = mod.KiteConsoleReportsPage(page)
+        console.trigger_download(
+            report_type="tradebook", start=date(2026, 11, 1), end=date(2026, 11, 30),
+            attempt=2,
+        )
+
+        (ms,), _kwargs = page.wait_for_timeout.call_args
+        expected = mod.exponential_backoff_seconds(
+            2, base=mod._CSV_EXPORT_STALENESS_WAIT_BASE_S, cap=mod._CSV_EXPORT_STALENESS_WAIT_CAP_S,
+        )
+        assert ms == int(expected * 1000)
+        assert ms > int(mod._CSV_EXPORT_STALENESS_WAIT_BASE_S * 1000)
+
+    def test_pnl_report_type_never_waits(self, monkeypatch, tmp_path):
+        """pnl has no `#date_fetched_label` corroboration at all (see
+        `_verify_fetched_date_range()`'s own docstring) -- the wait this
+        fix adds is scoped to the two report types that label defends,
+        never pnl."""
+        _patch_playwright_errors(monkeypatch)
+        page = self._page_with_csv_download(filename="pnl-ZG0790.xlsx")
+        label = page.locator.return_value
+        label.count.return_value = 0
+        monkeypatch.setattr(mod, "_DOWNLOADS_DIR", tmp_path)
+
+        console = mod.KiteConsoleReportsPage(page)
+        console.trigger_download(
+            report_type="pnl", start=date(2026, 11, 1), end=date(2026, 11, 30), attempt=1,
+        )
+
+        page.wait_for_timeout.assert_not_called()
+
+    def test_no_start_end_never_waits(self, monkeypatch, tmp_path):
+        _patch_playwright_errors(monkeypatch)
+        page = self._page_with_csv_download()
+        monkeypatch.setattr(mod, "_DOWNLOADS_DIR", tmp_path)
+
+        console = mod.KiteConsoleReportsPage(page)
+        console.trigger_download(report_type="tradebook", attempt=1)
+
+        page.wait_for_timeout.assert_not_called()
+
+    def test_confirmed_empty_render_never_waits(self, monkeypatch):
+        _patch_playwright_errors(monkeypatch)
+        page = MagicMock()
+        page.get_by_text.return_value.first.is_visible.return_value = True
+        label = page.locator.return_value
+        label.count.return_value = 1
+        label.inner_text.return_value = "2026-11-01 to 2026-11-30"
+
+        console = mod.KiteConsoleReportsPage(page)
+        result = console.trigger_download(
+            report_type="tradebook", start=date(2026, 11, 1), end=date(2026, 11, 30), attempt=0,
+        )
+
+        assert result is None
+        page.wait_for_timeout.assert_not_called()
+
+
+class TestScrapeOneChunkStaleTradebookRecovery:
+    """2026-12-04 fix, end-to-end through `_scrape_one_chunk()` with the
+    REAL `parse_tradebook_csv`/`validate_tradebook_rows` validation
+    pipeline (no mocking of those) — reproduces the exact confirmed live
+    incident shape: a commodities tradebook chunk's first download is
+    the immediately-preceding month's own stale file (every row dated
+    in that earlier month), and confirms the fix's two outcomes: (1) if
+    a LATER attempt gets genuinely fresh content, the chunk recovers and
+    succeeds; (2) if EVERY attempt stays stale, the chunk still fails
+    loud (`scrape_error` set) -- a persistent, genuine failure is never
+    silently swallowed."""
+
+    def _write_tradebook_csv(self, tmp_path, name, rows):
+        path = tmp_path / name
+        path.write_bytes(_csv_bytes(rows))
+        return path
+
+    def test_recovers_once_a_later_attempt_returns_fresh_content(self, tmp_path, monkeypatch):
+        stale_rows = [
+            _one_tradebook_row(trade_id=f"T_OCT{i}", trade_date="2026-10-01")
+            for i in range(179)
+        ]
+        fresh_rows = [
+            _one_tradebook_row(trade_id="T_NOV1", trade_date="2026-11-10"),
+            _one_tradebook_row(trade_id="T_NOV2", trade_date="2026-11-20"),
+        ]
+        stale_file = self._write_tradebook_csv(tmp_path, "stale.csv", stale_rows)
+        fresh_file = self._write_tradebook_csv(tmp_path, "fresh.csv", fresh_rows)
+
+        reports = MagicMock()
+        reports.navigate_to_reports = MagicMock()
+        reports.trigger_download = MagicMock(side_effect=[stale_file, fresh_file])
+        diag_mock = MagicMock(return_value={})
+        monkeypatch.setattr(mod, "capture_diagnostics", diag_mock)
+
+        entry = mod._scrape_one_chunk(
+            reports, MagicMock(), "ZSTALE1",
+            segment="commodities", report_type="tradebook",
+            start=date(2026, 11, 1), end=date(2026, 11, 30),
+            setup_query=MagicMock(), diag_label="scrape_commodities_tradebook",
+        )
+
+        assert entry["scrape_error"] is None
+        assert entry["raw_bytes"] == fresh_file.read_bytes()
+        assert reports.trigger_download.call_count == 2  # recovered on attempt 2, not all 3
+        diag_mock.assert_not_called()
+
+    def test_still_stale_after_exhausting_every_attempt_fails_loud(self, tmp_path, monkeypatch):
+        """If the download never recovers within
+        `_CHUNK_SCRAPE_MAX_ATTEMPTS`, this must still fail loud -- a
+        genuinely persistent failure is never silently treated as
+        success just because the retry/backoff mechanism exists."""
+        stale_rows = [
+            _one_tradebook_row(trade_id=f"T_OCT{i}", trade_date="2026-10-01")
+            for i in range(179)
+        ]
+        stale_file = self._write_tradebook_csv(tmp_path, "stale.csv", stale_rows)
+
+        reports = MagicMock()
+        reports.navigate_to_reports = MagicMock()
+        reports.trigger_download = MagicMock(return_value=stale_file)
+        diag_mock = MagicMock(return_value={})
+        monkeypatch.setattr(mod, "capture_diagnostics", diag_mock)
+
+        entry = mod._scrape_one_chunk(
+            reports, MagicMock(), "ZSTALE2",
+            segment="commodities", report_type="tradebook",
+            start=date(2026, 11, 1), end=date(2026, 11, 30),
+            setup_query=MagicMock(), diag_label="scrape_commodities_tradebook",
+        )
+
+        assert entry["scrape_error"] is not None
+        assert "stale export" in entry["scrape_error"]
+        assert reports.trigger_download.call_count == mod._CHUNK_SCRAPE_MAX_ATTEMPTS
+        diag_mock.assert_called_once()
+
+
 # ===========================================================================
 # 6. KiteConsoleConnection.init_kite_conn — mocked Playwright
 # ===========================================================================
@@ -2857,7 +3351,7 @@ class TestHappyPathEndToEnd:
 
         last_report_type: "list[str]" = []
 
-        def _fake_trigger_download(report_type=None, start=None, end=None, masked_account=None):
+        def _fake_trigger_download(report_type=None, start=None, end=None, masked_account=None, attempt=None):
             if last_report_type[-1] == "tradebook":
                 return tradebook_file
             if last_report_type[-1] == "ledger":
@@ -3750,7 +4244,7 @@ class TestPnlStatementPull:
         last_report_type: "list[str]" = []
         set_date_range_calls: "list[tuple]" = []
 
-        def _fake_trigger_download(report_type=None, start=None, end=None, masked_account=None):
+        def _fake_trigger_download(report_type=None, start=None, end=None, masked_account=None, attempt=None):
             if last_report_type[-1] == "tradebook":
                 return tradebook_file
             if last_report_type[-1] == "ledger":
@@ -3975,7 +4469,7 @@ class TestScrapeSegmentChunksStaleContentWiring:
         def _navigate(rt):
             last_report_type.append(rt)
 
-        def _trigger_download(report_type=None, start=None, end=None, masked_account=None):
+        def _trigger_download(report_type=None, start=None, end=None, masked_account=None, attempt=None):
             if report_type == "tradebook":
                 return tradebook_file
             if start == date(2026, 11, 1):
@@ -4024,7 +4518,7 @@ class TestScrapeSegmentChunksStaleContentWiring:
         def _navigate(rt):
             last_report_type.append(rt)
 
-        def _trigger_download(report_type=None, start=None, end=None, masked_account=None):
+        def _trigger_download(report_type=None, start=None, end=None, masked_account=None, attempt=None):
             if report_type == "tradebook":
                 return tradebook_file
             if start == date(2026, 11, 1):
@@ -4055,7 +4549,7 @@ class TestScrapeSegmentChunksStaleContentWiring:
         empty_pnl_file = tmp_path / "empty.xlsx"
         empty_pnl_file.write_bytes(_pnl_xlsx_bytes([]))
 
-        def _trigger_download(report_type=None, start=None, end=None, masked_account=None):
+        def _trigger_download(report_type=None, start=None, end=None, masked_account=None, attempt=None):
             return tradebook_file if report_type == "tradebook" else empty_pnl_file
 
         reports = self._fake_reports(trigger_download=_trigger_download)

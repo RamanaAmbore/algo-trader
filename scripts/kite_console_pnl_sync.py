@@ -218,6 +218,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from backend.shared.helpers.ramboq_logger import get_logger  # noqa: E402
+from backend.shared.helpers.backoff import exponential_backoff_seconds  # noqa: E402
 
 logger = get_logger(__name__)
 
@@ -838,7 +839,7 @@ class KiteConsoleReportsPage:
 
     def trigger_download(self, *, report_type: str, start: date | None = None,
                           end: date | None = None, masked_account: str = "",
-                          timeout_ms: int = 45000) -> "Path | None":
+                          timeout_ms: int = 45000, attempt: int = 0) -> "Path | None":
         """Submits the report-builder form (segment + date range must
         already be set), waits for the results to render, then triggers
         the real file download and waits for Playwright's own `download`
@@ -914,7 +915,28 @@ class KiteConsoleReportsPage:
         existing direct callers/tests that don't pass them keep working;
         every real caller in `_console_login_and_scrape_sync()` passes
         both.
-        """
+
+        `attempt` (2026-12-04 fix, confirmed via a real diagnostics
+        capture: the rendered results table for a commodities/tradebook
+        November chunk correctly showed ~135 rows -- i.e. `#date_fetched_
+        label` and the on-page render were genuinely fresh -- while the
+        downloaded CSV for that same chunk was BYTE-IDENTICAL, across all
+        3 retry attempts, to the immediately-preceding October chunk's
+        own 179-row export (confirmed via md5 + per-row date dump on the
+        real downloaded files in `data/kite_console_downloads/`). So
+        `_verify_fetched_date_range()` passing is NOT sufficient evidence
+        the CSV-generation endpoint has itself caught up -- it only
+        confirms the on-page AJAX render has. The two are backed by
+        DIFFERENT Kite Console endpoints with no shared freshness
+        guarantee. A bounded, escalating wait (`exponential_backoff_
+        seconds`, 0-indexed, matching `_scrape_one_chunk()`'s own
+        attempt-numbering convention) is inserted here, AFTER the render
+        is confirmed fresh and BEFORE the download click, to give that
+        slower endpoint real wall-clock time to regenerate -- tradebook/
+        ledger only (the two report types `_verify_fetched_date_range()`
+        itself defends; pnl has no such label at all, and is already
+        defended by its own, unrelated stale-content dup-check layers --
+        see the module section above `_CHUNK_SCRAPE_MAX_ATTEMPTS`)."""
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
         self._submit_report_form(timeout_ms=timeout_ms)
@@ -922,12 +944,19 @@ class KiteConsoleReportsPage:
         if start is not None and end is not None:
             self._verify_fetched_date_range(start, end, timeout_ms=timeout_ms)
 
-        if (
+        is_dated_report = (
             report_type in ("tradebook", "ledger")
             and start is not None and end is not None
-            and self._results_are_empty()
-        ):
+        )
+        if is_dated_report and self._results_are_empty():
             return None
+        if is_dated_report:
+            delay_s = exponential_backoff_seconds(
+                attempt,
+                base=_CSV_EXPORT_STALENESS_WAIT_BASE_S,
+                cap=_CSV_EXPORT_STALENESS_WAIT_CAP_S,
+            )
+            self.page.wait_for_timeout(int(delay_s * 1000))
 
         try:
             if report_type in ("tradebook", "ledger"):
@@ -1471,29 +1500,97 @@ def parse_ledger_csv(raw: bytes) -> "list[dict]":
 
 
 def validate_tradebook_rows(rows: "list[dict]", *, segment: str, start: date, end: date,
-                             allow_empty: bool = True) -> None:
-    """Raises `ReportValidationError` on a malformed/implausible report.
+                             allow_empty: bool = True,
+                             drop_out_of_range: bool = False) -> "list[dict]":
+    """Raises `ReportValidationError` on a malformed/implausible report, or
+    `StaleReportContentError` when the download itself looks like a stale
+    leftover from a DIFFERENT chunk's own query (see `drop_out_of_range`
+    below). Returns the rows this caller should actually ingest for
+    `[start, end]` — by default, identical to the input `rows` on success
+    (see `drop_out_of_range` for the one case where it differs).
 
     `allow_empty=True` by default: a real no-trade day/segment for this
     account produces a genuinely empty, otherwise well-formed tradebook,
     and that must NOT be treated as a failure — see the module docstring's
-    report-type note on why an empty-but-valid result is not an error."""
+    report-type note on why an empty-but-valid result is not an error.
+
+    `drop_out_of_range` (2026-12-04, mirrors `validate_ledger_rows()`'s own
+    param of the same name and the same `d < start` -- never `d > end`,
+    never an unparseable date -- leniency rule, defaults `False` so every
+    pre-existing direct caller/test stays byte-identical): Kite Console's
+    Tradebook export can carry a genuine, small, well-formed PREFIX of an
+    earlier period's own trades into a later chunk's export -- the same
+    export-scoping quirk already confirmed and fixed for the ledger report
+    (see `validate_ledger_rows()`'s own docstring). Those rows are real
+    and dated; they are correctly captured under their OWN earlier
+    chunk's pull, so silently excluding them here is correct, never a
+    data loss.
+
+    Confirmed live, 2026-12-04, as a DIFFERENT and much larger-magnitude
+    failure than that prefix quirk: Kite Console's CSV-export endpoint can
+    serve the ENTIRE PREVIOUS chunk's own file -- not a handful of leading
+    rows, every single one -- while `#date_fetched_label` and the on-page
+    render already correctly show THIS chunk's own requested range (see
+    `KiteConsoleReportsPage.trigger_download()`'s own docstring for the
+    confirmed live evidence, and the wait that fix adds there). When
+    EVERY dated, otherwise-well-formed row this pull returns falls before
+    `start` (`in_range_dated_count == 0`), OR when out-of-range rows are
+    at least as numerous as in-range ones (a `>=` majority, never just a
+    strict minority), this raises `StaleReportContentError` instead of
+    silently returning an empty/filtered result -- a distinct, structural
+    signal (never `ReportValidationError`) so a caller's own retry/backoff
+    can treat it as the same class of failure the pnl report's own
+    stale-content detectors already guard against, rather than a genuine
+    data-quality defect worth filtering past. This must NEVER be treated
+    as "nothing to ingest this month" -- a caller that did so would be
+    free to mark the chunk confirmed-empty, which can fabricate a zero-P&L
+    row for a month that, in truth, has real trades."""
     if not rows:
         if allow_empty:
-            return
+            return []
         raise ReportValidationError(
             f"{segment}: tradebook has zero rows for {start}..{end}"
         )
     bad: "list[object]" = []
+    kept: "list[dict]" = []
+    out_of_range_count = 0
+    in_range_dated_count = 0
     for r in rows:
         d = _parse_date_cell(r.get("trade_date"))
-        if d is None or d < start or d > end:
+        if d is None or d > end:
             bad.append(r.get("trade_date"))
+            continue
+        if d < start:
+            if drop_out_of_range:
+                out_of_range_count += 1
+                continue
+            bad.append(r.get("trade_date"))
+            continue
+        kept.append(r)
+        in_range_dated_count += 1
     if bad:
         raise ReportValidationError(
             f"{segment}: {len(bad)} row(s) have a trade_date outside the "
             f"requested range {start}..{end} (or unparsable): {bad[:5]}"
         )
+    if out_of_range_count and out_of_range_count >= in_range_dated_count:
+        raise StaleReportContentError(
+            f"{segment}: {out_of_range_count} row(s) dated before the "
+            f"requested start {start} are at least as numerous as the "
+            f"{in_range_dated_count} row(s) genuinely inside "
+            f"{start}..{end} -- this looks like a stale export (e.g. the "
+            "previous chunk's own download served again), not a few "
+            "genuinely carried-forward rows; refusing to ingest"
+        )
+    if out_of_range_count:
+        logger.info(
+            "[KITE-CONSOLE-SYNC] tradebook %s %s..%s: filtered out %d "
+            "row(s) dated before the requested start (Kite Console "
+            "export-scoping quirk -- carried-forward earlier rows; each "
+            "belongs to its own real month's chunk)",
+            segment, start, end, out_of_range_count,
+        )
+    return kept
 
 
 def validate_pnl_rows(rows: "list[dict]", *, segment: str,
@@ -2303,6 +2400,21 @@ def _console_login_and_scrape_sync(
 # during the (also time-bounded) scrape loop.
 _CHUNK_SCRAPE_MAX_ATTEMPTS = 3
 
+# Escalating wait (`exponential_backoff_seconds`, 0-indexed) inserted in
+# `KiteConsoleReportsPage.trigger_download()` between a confirmed-fresh
+# on-page render and the CSV download click -- see that method's own
+# docstring. Confirmed live, 2026-12-04: a commodities/tradebook chunk's
+# retries were only ~1.8s apart (no wait at all previously), and the
+# staleness persisted across that entire window on every one of 3
+# attempts, for a chunk requested immediately after the one before it in
+# the SAME `chunk_by_calendar_month()` sequence. These values are a
+# reasoned, evidence-informed estimate, not independently confirmed
+# against Kite Console's own undocumented CSV-regeneration latency --
+# the next real 05:30 IST run is the actual confirmation (see this
+# change's own commit message / CLAUDE.md entry for what to watch).
+_CSV_EXPORT_STALENESS_WAIT_BASE_S = 5.0
+_CSV_EXPORT_STALENESS_WAIT_CAP_S = 20.0
+
 
 # ---------------------------------------------------------------------------
 # Stale pnl-export detection — Kite's date-range picker race (see
@@ -2532,7 +2644,9 @@ def _validate_raw_report(report_type: str, segment: str, start: date, end: date,
     without a second, duplicate parse of the same bytes."""
     if report_type == "tradebook":
         rows = parse_tradebook_csv(raw_bytes)
-        validate_tradebook_rows(rows, segment=segment, start=start, end=end)
+        rows = validate_tradebook_rows(
+            rows, segment=segment, start=start, end=end, drop_out_of_range=True,
+        )
     elif report_type == "pnl":
         rows = parse_pnl_statement_xlsx(raw_bytes)
         validate_pnl_rows(rows, segment=segment)
@@ -2582,6 +2696,7 @@ def _scrape_one_chunk(
             setup_query()
             download_path = reports.trigger_download(
                 report_type=report_type, start=start, end=end, masked_account=masked,
+                attempt=attempt - 1,
             )
             if download_path is None:
                 # Confirmed, date-range-verified empty render (tradebook/
@@ -3090,7 +3205,9 @@ async def _ingest_one_report(
     try:
         if report_type == "tradebook":
             parsed_rows = parse_tradebook_csv(raw_bytes)
-            validate_tradebook_rows(parsed_rows, segment=segment, start=start, end=end)
+            parsed_rows = validate_tradebook_rows(
+                parsed_rows, segment=segment, start=start, end=end, drop_out_of_range=True,
+            )
         elif report_type == "pnl":
             parsed_rows = parse_pnl_statement_xlsx(raw_bytes)
             validate_pnl_rows(parsed_rows, segment=segment)
@@ -3110,7 +3227,15 @@ async def _ingest_one_report(
             parsed_rows = validate_ledger_rows(
                 parsed_rows, start=start, end=end, drop_out_of_range=True,
             )
-    except ReportValidationError as e:
+    except (ReportValidationError, StaleReportContentError) as e:
+        # `StaleReportContentError` is a `ConsoleStructuralError`, not a
+        # `ReportValidationError` (2026-12-04 fix) -- caught here too so a
+        # tradebook chunk's stale-content case degrades the SAME way as
+        # any other validation failure (one alert, this chunk's own
+        # `segment_errors` entry, the rest of this account's chunks keep
+        # going) rather than propagating uncaught out of this function
+        # and aborting `sync_account()`'s own per-chunk loop partway
+        # through the account's remaining segments/chunks.
         await alert_critical(
             f"Kite Console report failed validation ({segment}/{label})", masked,
             detail=str(e),
