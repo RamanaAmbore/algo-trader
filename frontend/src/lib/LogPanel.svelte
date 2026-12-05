@@ -367,9 +367,18 @@
   // Synchronous read, BEFORE onMount's first fetch (this runs as part of
   // the component's own synchronous setup, which always completes before
   // any onMount callback fires).
+  //
+  // `allowStale` (2026-12 "UI goes blank on tab return" fix, same shared
+  // persistentCache option createDataStore's cold start uses): these
+  // entries are written with `TTL.minute` (15 min), so a deploy-reload
+  // deferred to tab-return after an off-hours absence found them expired
+  // and every tab came up empty until its first fetch. Log rows are
+  // append-only history, each carrying its own timestamp, so serving an
+  // older snapshot as last-known-good while `_guarded()` refetches is
+  // safe — the rows' own times ARE the staleness marker.
   (function _hydrateLogPanelTier2() {
     try {
-      const orderCached = cachedRead(_logOrderTabCacheKey());
+      const orderCached = cachedRead(_logOrderTabCacheKey(), { allowStale: true });
       const ov = orderCached?.value;
       if (ov && typeof ov === 'object') {
         if (Array.isArray(ov.orderRows))   orderRows   = ov.orderRows;
@@ -378,9 +387,9 @@
       }
       // Same `wantSim` computation _loadAgents uses — see that function.
       const _wantSimAtInit = simScope || (gateByMode && $executionMode === 'sim');
-      const agentCached = cachedRead(_logAgentTabCacheKey(_wantSimAtInit));
+      const agentCached = cachedRead(_logAgentTabCacheKey(_wantSimAtInit), { allowStale: true });
       if (Array.isArray(agentCached?.value)) agentLog = agentCached.value;
-      const alertsCached = cachedRead(_LOG_ALERTS_CACHE_KEY);
+      const alertsCached = cachedRead(_LOG_ALERTS_CACHE_KEY, { allowStale: true });
       if (Array.isArray(alertsCached?.value)) alertsLog = alertsCached.value;
     } catch { /* localStorage unavailable (SSR / private mode) */ }
     // Record the mode this hydration ran under — NOT `_lastMode` itself.

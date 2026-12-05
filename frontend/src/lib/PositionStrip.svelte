@@ -22,7 +22,7 @@
   import { bookChanged } from '$lib/data/bookChanged';
   import { resolveUnderlying } from '$lib/data/resolveUnderlying';
   import { decomposeSymbol } from '$lib/data/decomposeSymbol';
-  import { loadUnderlyingSpots } from '$lib/data/underlyingSpotStore.svelte.js';
+  import { loadUnderlyingSpots, underlyingSpotStore } from '$lib/data/underlyingSpotStore.svelte.js';
   // baseDayPnlForPosition computation lives in portfolioStore.svelte.js now (poll-only,
   // §1 redesign — no live-tick delta term; livePositionDayPnl was removed entirely, not
   // just moved). positionsDayPnlStore is a backward-compat shim over portfolioStore.
@@ -154,7 +154,24 @@
   const _anyStoreError = $derived(Boolean(
     positionsStore.error || pulseHoldingsStore.error || holdingsStore.error || fundsStore.error
   ));
-  const _isStale = $derived(_anyDegraded || _anyStoreError);
+  // Cold-start hydration from an EXPIRED Tier-2 snapshot (2026-12 "UI goes
+  // blank on tab return" fix — dataStore.svelte.js's resolveTier2Hydration
+  // / underlyingSpotStore's `hydratedStale`). The pills now PAINT the
+  // last-known-good values instead of "—" on a deploy-reload / Safari
+  // tab eviction after an off-hours absence; this flag routes that state
+  // through the SAME `.ps-stale` amber tint + STALE@HH:MM tooltip the
+  // degraded/error cases already use (`_staleSinceStr` reads
+  // positionsStore.lastFetch, which the hydration seeds with the
+  // snapshot's own refreshed_at — so the badge shows the real age).
+  // Clears by itself the moment the first live response lands.
+  const _anyHydratedStale = $derived(Boolean(
+    positionsStore.meta?.hydratedStale
+    || pulseHoldingsStore.meta?.hydratedStale
+    || holdingsStore.meta?.hydratedStale
+    || fundsStore.meta?.hydratedStale
+    || underlyingSpotStore.hydratedStale
+  ));
+  const _isStale = $derived(_anyDegraded || _anyStoreError || _anyHydratedStale);
   // HH:MM (IST) of the last successfully-landed (non-degraded) positions
   // fetch — used for the STALE@HH:MM tooltip on the P day-delta value.
   const _staleSinceStr = $derived.by(() => {

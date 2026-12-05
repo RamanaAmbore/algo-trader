@@ -29,7 +29,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { isEmptyValue, extractStaleMeta, markFetchFailedMeta } from '$lib/data/dataStore.svelte.js';
+import { isEmptyValue, extractStaleMeta, markFetchFailedMeta, resolveTier2Hydration } from '$lib/data/dataStore.svelte.js';
 
 // ── isEmptyValue ─────────────────────────────────────────────────────────
 
@@ -69,7 +69,7 @@ describe('isEmptyValue', () => {
 describe('extractStaleMeta', () => {
   it('returns degraded=false when no metaFn is supplied (default, non-book stores)', () => {
     const meta = extractStaleMeta({ rows: [], stale_accounts: ['ZG0790'] }, undefined);
-    expect(meta).toEqual({ degraded: false, staleAccounts: [], asOf: null, fetchFailed: false });
+    expect(meta).toEqual({ degraded: false, staleAccounts: [], asOf: null, fetchFailed: false, hydratedStale: false });
   });
 
   it('returns degraded=false when metaFn reports an empty stale_accounts list', () => {
@@ -114,7 +114,7 @@ describe('extractStaleMeta', () => {
   it('defensively handles metaFn returning null/undefined', () => {
     const metaFn = () => null;
     const meta = extractStaleMeta({}, metaFn);
-    expect(meta).toEqual({ degraded: false, staleAccounts: [], asOf: null, fetchFailed: false });
+    expect(meta).toEqual({ degraded: false, staleAccounts: [], asOf: null, fetchFailed: false, hydratedStale: false });
   });
 
   it('always sets fetchFailed=false — only markFetchFailedMeta sets it true', () => {
@@ -156,10 +156,10 @@ describe('markFetchFailedMeta', () => {
 
   it('defensively handles a null/undefined previous meta (first-ever fetch throws)', () => {
     expect(markFetchFailedMeta(null)).toEqual({
-      degraded: true, staleAccounts: [], asOf: null, fetchFailed: true,
+      degraded: true, staleAccounts: [], asOf: null, fetchFailed: true, hydratedStale: false,
     });
     expect(markFetchFailedMeta(undefined)).toEqual({
-      degraded: true, staleAccounts: [], asOf: null, fetchFailed: true,
+      degraded: true, staleAccounts: [], asOf: null, fetchFailed: true, hydratedStale: false,
     });
   });
 });
@@ -293,5 +293,71 @@ describe('_fetch() request-generation guard — out-of-order response race', () 
     expect(shouldApplyFetchResult(gen2, currentGen)).toBe(false); // B stale
     expect(shouldApplyFetchResult(gen1, currentGen)).toBe(false); // A stale
     expect(shouldApplyFetchResult(gen3, currentGen)).toBe(true);  // C current
+  });
+});
+
+// ── resolveTier2Hydration — cold-start stale-while-revalidate (2026-12) ──
+//
+// Incident: a deploy-reload deferred to tab-return (quoteStream.js's
+// `version` handler) or a Safari background-tab eviction cold-started
+// every createDataStore from Tier 2; `cachedRead` dropped any entry past
+// its TTL, so after an off-hours absence the NavStrip painted "—" and the
+// derivatives page came up empty until the first fetch landed.
+// `_initFromCache` now reads `cachedRead(key, { allowStale: true })` and
+// maps it through this pure helper.
+
+describe('resolveTier2Hydration — cold-start hydration from Tier 2', () => {
+  it('returns null when nothing is cached (store boots empty, exactly as before)', () => {
+    expect(resolveTier2Hydration(null)).toBeNull();
+    expect(resolveTier2Hydration(undefined)).toBeNull();
+    expect(resolveTier2Hydration({ value: null, refreshed_at: 1, stale: false })).toBeNull();
+    expect(resolveTier2Hydration({ value: undefined, refreshed_at: 1, stale: false })).toBeNull();
+  });
+
+  it('a fresh entry hydrates value + its own refreshed_at, not flagged stale', () => {
+    const r = resolveTier2Hydration({ value: [{ pnl: 12 }], refreshed_at: 1_700_000_000_000, stale: false });
+    expect(r).toEqual({ value: [{ pnl: 12 }], last: 1_700_000_000_000, hydratedStale: false });
+  });
+
+  it('an EXPIRED entry is still served as last-known-good, flagged hydratedStale (the fix)', () => {
+    const r = resolveTier2Hydration({ value: [{ pnl: 12 }], refreshed_at: 1_700_000_000_000, stale: true });
+    expect(r?.value).toEqual([{ pnl: 12 }]);
+    // `last` is the snapshot's OWN timestamp so STALE@HH:MM shows the real age.
+    expect(r?.last).toBe(1_700_000_000_000);
+    expect(r?.hydratedStale).toBe(true);
+  });
+
+  it('a genuinely empty cached book ([]) still hydrates — empty is a real last-known value', () => {
+    const r = resolveTier2Hydration({ value: [], refreshed_at: 5, stale: true });
+    expect(r?.value).toEqual([]);
+    expect(r?.hydratedStale).toBe(true);
+  });
+
+  it('missing refreshed_at falls back to 0 (never "now")', () => {
+    expect(resolveTier2Hydration({ value: [1] })?.last).toBe(0);
+  });
+});
+
+describe('meta.hydratedStale lifecycle across the meta helpers', () => {
+  it('extractStaleMeta always reports hydratedStale:false — a landed response replaces the snapshot', () => {
+    expect(extractStaleMeta({ rows: [] }, () => ({ staleAccounts: [], asOf: null })).hydratedStale).toBe(false);
+    expect(extractStaleMeta({ rows: [] }, () => ({ staleAccounts: ['ZG####'], asOf: null })).hydratedStale).toBe(false);
+    expect(extractStaleMeta({}, undefined).hydratedStale).toBe(false);
+  });
+
+  it('markFetchFailedMeta carries hydratedStale over — a failed fetch landed nothing, so the screen still shows the snapshot', () => {
+    const prev = { degraded: false, staleAccounts: [], asOf: null, fetchFailed: false, hydratedStale: true };
+    expect(markFetchFailedMeta(prev).hydratedStale).toBe(true);
+    expect(markFetchFailedMeta({ ...prev, hydratedStale: false }).hydratedStale).toBe(false);
+    expect(markFetchFailedMeta(null).hydratedStale).toBe(false);
+    expect(markFetchFailedMeta(undefined).hydratedStale).toBe(false);
+  });
+
+  it('hydratedStale is NOT the same signal as degraded — a hydrated snapshot must still render (portfolioStore hides degraded slices)', () => {
+    // resolveTier2Hydration never produces a `degraded` verdict; the two
+    // flags are independent by design (see its doc comment).
+    const r = resolveTier2Hydration({ value: [{ pnl: 1 }], refreshed_at: 1, stale: true });
+    expect(r).not.toHaveProperty('degraded');
+    expect(r?.hydratedStale).toBe(true);
   });
 });

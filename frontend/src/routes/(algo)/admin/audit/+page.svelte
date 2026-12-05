@@ -311,7 +311,15 @@
   </div>
 </div>
 
-{#if loading}
+<!-- Skeleton only while there is genuinely nothing to show yet. `load()`
+     sets `loading = true` on EVERY 30 s marketAwareInterval tick (and on
+     the hibernation-exit refire), so gating on `loading` alone swapped
+     the whole table for a skeleton on each poll — the operator saw the
+     page "go empty" on tab return. Keep the last-good rows painted while
+     a refetch is in flight (RefreshButton's spinner already shows the
+     `loading` state); same `loading && rows.length === 0` shape
+     UnifiedLog / admin/mcp / admin/metrics use. -->
+{#if loading && rows.length === 0}
   <LoadingSkeleton variant="grid-row" rows={8} height="1.2rem" />
 {:else if rows.length === 0}
   <EmptyState

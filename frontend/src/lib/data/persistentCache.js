@@ -72,18 +72,72 @@ function _isExpired(entry) {
   return (_now() - (entry.refreshed_at || 0)) > entry.ttl_ms;
 }
 
-/** localStorage read with parse + expiry check. */
-function _readLs(key) {
+/**
+ * Stale-while-revalidate ceiling for `cachedRead(key, { allowStale: true })`.
+ *
+ * Why a stale read exists at all (2026-12 "UI goes blank on tab return"
+ * fix): a cold start — a deploy-triggered reload that quoteStream.js
+ * defers until the tab is visible again, a Safari background-tab
+ * eviction, or a plain F5 — hydrates every createDataStore from this
+ * tier. `cachedRead`'s default path drops (and DELETES) any entry past
+ * its TTL, so positions/holdings/funds (`TTL.minute`, 15 min) and the
+ * derivatives strategy snapshot (5 min) came back `null` whenever the
+ * operator had been away longer than that — which is the common case
+ * off-hours, when the pollers deliberately skip and nothing refreshes
+ * the entry. Every consumer then painted "—"/0/empty until the first
+ * network fetch landed. That contradicts the codebase's own SWR rule
+ * (CLAUDE.md "Staleness indicator freeze rule"): show the LAST KNOWN GOOD
+ * value, visibly marked stale, until fresh data arrives.
+ *
+ * The ceiling bounds how old "last known good" may be. `TTL.week` matches
+ * the operator's standing instruction that closing values must survive a
+ * weekend / holiday cluster (see the TTL table above) — anything older is
+ * genuinely ancient and is still dropped exactly as before.
+ */
+export const STALE_READ_MAX_MS = TTL.week;
+
+/**
+ * Pure classifier behind the stale-read path — hoisted (and exported) so
+ * it is unit-testable without a localStorage round-trip.
+ *
+ *   'fresh'  — within its own TTL (or ttl_ms=0 never-expire)
+ *   'stale'  — past its TTL but within `maxStaleMs`; servable when the
+ *              caller opted in via `allowStale`
+ *   'drop'   — past `maxStaleMs`, malformed, or missing — never served
+ *
+ * @param {{refreshed_at?: number, ttl_ms?: number} | null | undefined} entry
+ * @param {number} now
+ * @param {number} [maxStaleMs]
+ * @returns {'fresh' | 'stale' | 'drop'}
+ */
+export function classifyCacheEntry(entry, now, maxStaleMs = STALE_READ_MAX_MS) {
+  if (!entry || typeof entry !== 'object') return 'drop';
+  const age = now - (entry.refreshed_at || 0);
+  if (!entry.ttl_ms || age <= entry.ttl_ms) return 'fresh';
+  if (age <= maxStaleMs) return 'stale';
+  return 'drop';
+}
+
+/**
+ * localStorage read with parse + expiry check.
+ *
+ * @param {string} key
+ * @param {{ allowStale?: boolean, maxStaleMs?: number }} [opts]
+ * @returns {{value: any, refreshed_at: number, ttl_ms: number, stale: boolean} | null}
+ */
+function _readLs(key, opts) {
   if (typeof localStorage === 'undefined') return null;
   try {
     const raw = localStorage.getItem(PREFIX + key);
     if (!raw) return null;
     const entry = JSON.parse(raw);
-    if (_isExpired(entry)) {
-      try { localStorage.removeItem(PREFIX + key); } catch {}
-      return null;
-    }
-    return entry;
+    const cls = classifyCacheEntry(entry, _now(), opts?.maxStaleMs);
+    if (cls === 'fresh') return { ...entry, stale: false };
+    if (cls === 'stale' && opts?.allowStale) return { ...entry, stale: true };
+    // Expired (default path) or past the stale ceiling — drop it, exactly
+    // as before this option existed.
+    try { localStorage.removeItem(PREFIX + key); } catch {}
+    return null;
   } catch {
     return null;
   }
@@ -106,17 +160,35 @@ function _writeLs(key, entry) {
  * or expired. Promotes localStorage hits into the in-memory map so
  * subsequent reads in the same session skip the parse cost.
  *
+ * `opts.allowStale` (2026-12, stale-while-revalidate cold start — see
+ * STALE_READ_MAX_MS above): also return an entry that is past its own TTL
+ * but within `opts.maxStaleMs` (default STALE_READ_MAX_MS), flagged
+ * `stale: true`, instead of dropping it. The entry is NOT deleted and NOT
+ * promoted into the in-memory tier (a later default-path read of the same
+ * key must still see it as expired). Fresh hits carry `stale: false` so
+ * every caller gets a stable shape. Default behaviour (no opts) is
+ * byte-for-byte unchanged apart from the added `stale: false` field.
+ *
  * @param {string} key
- * @returns {{value: any, refreshed_at: number} | null}
+ * @param {{ allowStale?: boolean, maxStaleMs?: number }} [opts]
+ * @returns {{value: any, refreshed_at: number, stale: boolean} | null}
  */
-export function cachedRead(key) {
+export function cachedRead(key, opts) {
   const m = _mem.get(key);
-  if (m && !_isExpired(m)) return m;
-  if (m) _mem.delete(key);
+  if (m && !_isExpired(m)) return { ...m, stale: false };
+  if (m) {
+    _mem.delete(key);
+    // Expired in-memory copy — the stale path may still serve it (it is
+    // the freshest copy this process has; localStorage lags it by the
+    // 200 ms debounce at most and is never newer).
+    if (opts?.allowStale && classifyCacheEntry(m, _now(), opts?.maxStaleMs) === 'stale') {
+      return { ...m, stale: true };
+    }
+  }
 
-  const ls = _readLs(key);
+  const ls = _readLs(key, opts);
   if (ls) {
-    _mem.set(key, ls);
+    if (!ls.stale) _mem.set(key, ls);
     return ls;
   }
   return null;

@@ -38,6 +38,18 @@ let _lastTickAt = {};
  */
 let _quotes = $state({});
 
+/**
+ * True from a cold start that seeded `_quotes` from an EXPIRED Tier-2
+ * entry (`cachedRead(..., { allowStale: true })` — see persistentCache.js's
+ * STALE_READ_MAX_MS doc) until the first batchQuote actually lands. Read
+ * by PositionStrip's `_isStale` so the NavStrip's existing amber
+ * `.ps-stale` tint covers a stale-hydrated Exp P&L spot the same way it
+ * already covers a degraded positions/holdings/funds read. Same
+ * shared-mechanism rule as `createDataStore`'s `meta.hydratedStale`: the
+ * value is served (never blanked), and the staleness is marked.
+ */
+let _hydratedStale = $state(false);
+
 // ── Tier-2 persistence ───────────────────────────────────────────────────
 // This store previously had ZERO persistence — a reload wiped `_quotes`
 // back to `{}`, so NavStrip's Exp P&L pill and the derivatives Payoff
@@ -102,6 +114,9 @@ export function getUnderlyingSpot(root, anchorTs) {
  */
 export const underlyingSpotStore = {
   get value() { return _quotes; },
+  /** See `_hydratedStale` above — true until the first batchQuote lands
+   *  after a cold start that served an expired Tier-2 spot. */
+  get hydratedStale() { return _hydratedStale; },
 };
 
 /**
@@ -124,21 +139,32 @@ export async function loadUnderlyingSpots(pairs) {
   // a pure read and can't do this hydration on its own. A root a caller
   // hasn't asked for in THIS call simply isn't seeded here; it's seeded
   // whenever some call (from any caller) first lists it in `pairs`.
+  //
+  // `allowStale` (2026-12 "UI goes blank on tab return" fix): `TTL.short`
+  // is 2 minutes, so after ANY off-hours absence a cold start found no
+  // cached spot and the NavStrip Exp P&L pill / Payoff spot read 0 until
+  // the network call below landed. The expired entry is now served as
+  // last-known-good and flagged via `_hydratedStale` (cleared once the
+  // batchQuote below actually lands) — same shared mechanism and
+  // stale-marking rule as createDataStore's `meta.hydratedStale`.
   let _hydrated = _quotes;
   let _didHydrate = false;
+  let _anyStale = false;
   for (const p of pairs) {
     if (_hydrated[p.root] !== undefined) continue;
     try {
-      const cached = cachedRead(_uspotCacheKey(p.root));
+      const cached = cachedRead(_uspotCacheKey(p.root), { allowStale: true });
       const v = cached?.value;
       if (v && typeof v === 'object') {
         if (!_didHydrate) _hydrated = { ..._quotes };
         _hydrated[p.root] = v;
         _didHydrate = true;
+        if (cached.stale) _anyStale = true;
       }
     } catch { /* localStorage unavailable (SSR / private mode) */ }
   }
   if (_didHydrate) _quotes = _hydrated;
+  if (_anyStale && !_hydratedStale) _hydratedStale = true;
 
   // Captured before the await so buildUnderlyingQuoteUpdate can detect a
   // live tick that landed for this root WHILE the request was in flight
@@ -153,6 +179,11 @@ export async function loadUnderlyingSpots(pairs) {
   publishPulseQuotes(items);
 
   _quotes = buildUnderlyingQuoteUpdate(pairs, items, _quotes, _lastTickAt, reqStartedAt);
+  // A response actually landed (even an empty one is a real answer) — the
+  // stale-hydrated marker no longer describes what is on screen. A thrown
+  // batchQuote never reaches this line, so the flag correctly survives a
+  // failed refetch (mirrors markFetchFailedMeta's carry-over rule).
+  if (_hydratedStale) _hydratedStale = false;
 
   // Tier-2 persist — one entry per root just fetched, not the whole
   // map, matching the per-root key scheme `getUnderlyingSpot` hydrates

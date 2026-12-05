@@ -566,8 +566,18 @@ describe('underlyingSpotStore.svelte.js — Tier-2 wiring (source scan)', () => 
   it('loadUnderlyingSpots hydrates missing roots from Tier-2 BEFORE the batchQuote await (safe — always invoked from onMount/$effect, never $derived)', () => {
     const start = src.indexOf('export async function loadUnderlyingSpots(');
     expect(start).toBeGreaterThan(-1);
-    const body = src.slice(start, start + 2000);
-    const hydrateIdx = body.indexOf('cachedRead(_uspotCacheKey(p.root))');
+    // Slice to the NEXT exported function rather than a fixed length — the
+    // function body grew past the old 2000-char window (2026-12 stale-
+    // hydration comment), which silently pushed `await batchQuote(keys)`
+    // out of the slice.
+    const next = src.indexOf('\nexport function pruneUnderlyingSpotRoots(', start);
+    const body = src.slice(start, next > start ? next : undefined);
+    // 2026-12: the hydrate read opted into persistentCache's shared
+    // stale-while-revalidate path (`allowStale`) so an expired Tier-2 spot
+    // is served as last-known-good on a tab-return cold start instead of
+    // leaving the NavStrip Exp P&L pill at 0 — the ordering invariant this
+    // test pins (hydrate BEFORE the network await) is unchanged.
+    const hydrateIdx = body.indexOf('cachedRead(_uspotCacheKey(p.root), { allowStale: true })');
     const awaitIdx = body.indexOf('await batchQuote(keys)');
     expect(hydrateIdx).toBeGreaterThan(-1);
     expect(awaitIdx).toBeGreaterThan(-1);
@@ -593,5 +603,52 @@ describe('underlyingSpotStore.svelte.js — Tier-2 wiring (source scan)', () => 
     expect(start).toBeGreaterThan(-1);
     const body = src.slice(start, start + 800);
     expect(body).toMatch(/cachedWrite\(_uspotCacheKey\(root\), updated, TTL\.short\)/);
+  });
+});
+
+// ── Stale-hydration indicator (2026-12 "UI goes blank on tab return" fix) ──
+//
+// `underlyingSpotStore.svelte.js` holds module-level `$state`, so (like the
+// Tier-2 wiring block above) these are source-scan assertions over the
+// shipped file. The BEHAVIOUR of the shared `cachedRead(..., { allowStale })`
+// path it opts into is covered directly in persistentCache.test.js, and the
+// end-to-end effect (NavStrip's `.ps-stale` tint while a stale spot is on
+// screen, clearing once batchQuote lands) in
+// e2e/swr_stale_cache_hydration_tab_return.spec.js.
+describe('underlyingSpotStore.svelte.js — stale-hydration flag wiring (source scan)', () => {
+  // `src` — the module source imported via `?raw` at the top of this file.
+
+  it('exposes a reactive hydratedStale getter on the public store handle', () => {
+    expect(src).toMatch(/let _hydratedStale = \$state\(false\);/);
+    expect(src).toMatch(/get hydratedStale\(\) \{ return _hydratedStale; \}/);
+  });
+
+  it('raises the flag ONLY from a stale Tier-2 hit, inside the hydrate loop, BEFORE the network await', () => {
+    const start = src.indexOf('export async function loadUnderlyingSpots(');
+    const next  = src.indexOf('\nexport function pruneUnderlyingSpotRoots(', start);
+    const body  = src.slice(start, next);
+    const staleRead = body.indexOf("cachedRead(_uspotCacheKey(p.root), { allowStale: true })");
+    const markStale = body.indexOf('if (cached.stale) _anyStale = true;');
+    const raise     = body.indexOf('if (_anyStale && !_hydratedStale) _hydratedStale = true;');
+    const awaitIdx  = body.indexOf('await batchQuote(keys)');
+    expect(staleRead).toBeGreaterThan(-1);
+    expect(markStale).toBeGreaterThan(staleRead);
+    expect(raise).toBeGreaterThan(markStale);
+    expect(raise).toBeLessThan(awaitIdx);
+  });
+
+  it('clears the flag only AFTER a batchQuote response has been merged (a thrown fetch never reaches the clear)', () => {
+    const start = src.indexOf('export async function loadUnderlyingSpots(');
+    const next  = src.indexOf('\nexport function pruneUnderlyingSpotRoots(', start);
+    const body  = src.slice(start, next);
+    const awaitIdx = body.indexOf('await batchQuote(keys)');
+    const merge    = body.indexOf('_quotes = buildUnderlyingQuoteUpdate(');
+    const clear    = body.indexOf('if (_hydratedStale) _hydratedStale = false;');
+    expect(awaitIdx).toBeGreaterThan(-1);
+    expect(merge).toBeGreaterThan(awaitIdx);
+    expect(clear).toBeGreaterThan(merge);
+    // Exactly one clear site, exactly one raise site — no other writer.
+    expect(src.match(/_hydratedStale = false/g)?.length).toBe(1);
+    expect(src.match(/_hydratedStale = true/g)?.length).toBe(1);
   });
 });

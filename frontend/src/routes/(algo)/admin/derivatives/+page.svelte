@@ -24,7 +24,7 @@
   } from '$lib/api';
   import { has } from '$lib/rbac';
   import { positionsStore, pulsePositionsStore, pulseHoldingsStore } from '$lib/data/marketDataStores.svelte.js';
-  import { cachedRead, cachedWrite, cachedDelete } from '$lib/data/persistentCache.js';
+  import { cachedRead, cachedWrite, cachedDelete, classifyCacheEntry } from '$lib/data/persistentCache.js';
   import { holdingsDayPnlStore } from '$lib/data/holdingsDayPnlStore.svelte.js';
   import { positionsDerivedStore } from '$lib/data/positionsDerivedStore.svelte.js';
   import { loadWatchlistSymbols } from '$lib/data/watchlistSymbols.js';
@@ -139,6 +139,14 @@
   // either case.
   /** @type {any} */ let strategy   = $state(null);
   let strategyErr   = $state('');
+  // True while `strategy` is the snapshot `_loadCache()` restored from an
+  // EXPIRED cache entry (past `_CACHE_MAX_AGE_MS`, within the shared
+  // persistentCache stale ceiling) and no live `loadStrategy()` response
+  // has replaced it yet. Drives the `CACHED` reason on the existing
+  // `.payoff-stale-badge` — see `_payoffStaleReason`. Same shared
+  // stale-while-revalidate rule createDataStore's `meta.hydratedStale`
+  // follows (2026-12 "UI goes blank on tab return" fix).
+  let _strategyHydratedStale = $state(false);
   // Canonical account display order map — subscribed so `accountChoices`
   // re-derives whenever fetchBrokerOrder() resolves after cold load.
   let _derivOrderMap = $state(/** @type {Record<string,number>} */ ({}));
@@ -5071,6 +5079,12 @@
       const resp    = await fetchStrategyAnalytics(cleanLegs, {});
       if (_thisGen !== _stratGen) return;
       strategy      = resp;
+      // A live response replaced whatever `_loadCache()` restored — the
+      // `CACHED` stale badge no longer describes what is on screen.
+      if (_strategyHydratedStale) {
+        _strategyHydratedStale = false;
+        debugLog('payoff:strategy', 'hydrated-stale-cleared', { underlying: resp?.underlying });
+      }
       _stratLastKey = legsKey;
       // _stratLastFetchAt is stamped BEFORE the await above (item-6 fix) —
       // not re-stamped here so an overlapping/superseded response (caught
@@ -5162,24 +5176,49 @@
    *  `d.ts` compare there can never actually fire — kept anyway since
    *  the payload's own `ts` field is part of the preserved stored shape.
    *  Returns `null` when neither tier has a fresh entry. */
+  //
+  // Stale-while-revalidate (2026-12 "UI goes blank on tab return" fix):
+  // an entry past `_CACHE_MAX_AGE_MS` is no longer DROPPED. `loadStrategy`
+  // polls through `marketAwareInterval`, which is a no-op while every
+  // segment is closed — so off-hours the snapshot aged past 5 minutes
+  // within any short absence, and the deploy-reload that quoteStream.js
+  // defers to tab-return (or a Safari background-tab eviction) came back
+  // to a page with NO strategy: empty Payoff card ("Resolving spot…"),
+  // empty Legs/Snapshot until the first fetch landed. Now the expired
+  // snapshot (within persistentCache's shared `STALE_READ_MAX_MS`
+  // ceiling) is restored and returned with `_stale: true`, so
+  // `_loadCache` can flag it (`_strategyHydratedStale` → the existing
+  // `.payoff-stale-badge` reads `CACHED`) while the normal refetch
+  // replaces it. `_strategyStale` (underlying mismatch) still gates
+  // display exactly as before, so a restored snapshot for a DIFFERENT
+  // root is never drawn. Returns `null` only when neither tier has an
+  // entry within the stale ceiling.
   function _readCacheEntry() {
     try {
       if (typeof sessionStorage !== 'undefined') {
         const raw = sessionStorage.getItem(_SESSION_CACHE_KEY);
         if (raw) {
           const d = JSON.parse(raw);
-          if (d && (Date.now() - (d.ts || 0)) <= _CACHE_MAX_AGE_MS) return d;
-          // Expired tab-local copy — drop it and fall through to the
-          // shared tier below (a sibling tab may hold a fresher one).
+          const cls = classifyCacheEntry(
+            d ? { refreshed_at: d.ts || 0, ttl_ms: _CACHE_MAX_AGE_MS } : null, Date.now());
+          if (cls === 'fresh') return { ...d, _stale: false };
+          if (cls === 'stale') return { ...d, _stale: true };
+          // Past the stale ceiling (or malformed) — drop it and fall
+          // through to the shared tier below (a sibling tab may hold a
+          // fresher one).
           try { sessionStorage.removeItem(_SESSION_CACHE_KEY); } catch {}
         }
       }
     } catch (_) { /* parse failure / private mode — fall through */ }
     try {
-      const cached = cachedRead(_CACHE_KEY);
+      const cached = cachedRead(_CACHE_KEY, { allowStale: true });
       const d = cached?.value;
-      if (!d || (Date.now() - (d.ts || 0)) > _CACHE_MAX_AGE_MS) return null;
-      return d;
+      if (!d) return null;
+      // `cachedRead` already classified the entry by its own stored
+      // `refreshed_at`/`ttl_ms` (written by `_saveCache` with
+      // `_CACHE_MAX_AGE_MS`); trust that verdict rather than re-deriving
+      // from the payload's own `ts` so the two tiers can never disagree.
+      return { ...d, _stale: cached.stale === true };
     } catch (_) { return null; }
   }
   /** Persist the page snapshot for stale-while-revalidate.
@@ -5246,6 +5285,14 @@
       // `positions` (no longer restored from this cache — see _saveCache).
       if (d.strategy) {
         strategy  = d.strategy;
+        // Expired-but-served snapshot — mark it so the Payoff card's
+        // stale badge reads `CACHED` until the first live refetch lands
+        // (cleared on loadStrategy's success path). A fresh snapshot
+        // leaves the flag untouched (false).
+        if (d._stale === true) {
+          _strategyHydratedStale = true;
+          debugLog('payoff:strategy', 'hydrated-stale', { underlying: strategy?.underlying, ts: d.ts });
+        }
         debugLog('payoff:strategy', 'loaded', {
           underlying: strategy?.underlying,
           anchor: strategy?.spot_anchor_contract,
@@ -5732,6 +5779,11 @@
       return legs.some((/** @type {any} */ l) => l._expiredFrozen) ? 'FROZEN' : null;
     }
     if (_stratFails > 0) return 'LAST-KNOWN-GOOD';
+    // Cold start served an EXPIRED cache snapshot (stale-while-revalidate,
+    // see `_readCacheEntry`) and no live refetch has landed yet. Checked
+    // after LAST-KNOWN-GOOD so a refetch that is actively FAILING on top
+    // of a cached restore reports the more actionable reason.
+    if (_strategyHydratedStale) return 'CACHED';
     if (strategy?.spot_source === 'fallback') return 'FALLBACK SPOT';
     if (strategy?.spot_source === 'close-db') return 'PREV-CLOSE SPOT';
     if ((strategy?.legs ?? []).some(l => l?.ltp_source === 'avg_cost' || l?.ltp_source === 'estimated')) return 'EST LTP';
@@ -5741,6 +5793,7 @@
     switch (_payoffStaleReason) {
       case 'FROZEN':           return 'Every leg on this underlying is held past its own expiry freeze — Mark/Exp P&L show the frozen settlement value, not a live re-price.';
       case 'LAST-KNOWN-GOOD':  return 'The latest strategy-analytics refetch failed — showing the last successfully loaded values.';
+      case 'CACHED':           return 'Restored from this browser\'s last saved snapshot (older than 5 minutes) — refreshing from the backend now.';
       case 'FALLBACK SPOT':    return 'Backend could not resolve a real anchor contract for the spot price — showing a degraded (strike-derived) fallback spot.';
       case 'PREV-CLOSE SPOT':  return 'Backend resolved spot from the previous close, not a live quote.';
       case 'EST LTP':          return 'At least one leg has no live LTP — priced off its average cost instead.';

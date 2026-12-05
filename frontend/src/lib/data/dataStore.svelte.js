@@ -30,9 +30,9 @@
  *   store.loading     — boolean ($state)
  *   store.error       — string | null ($state)
  *   store.lastFetch   — epoch-ms of last successful (non-degraded-empty) fetch
- *   store.meta        — { degraded, staleAccounts, asOf, fetchFailed } ($state)
- *                        — see extractStaleMeta / markFetchFailedMeta / the
- *                        `meta` option below
+ *   store.meta        — { degraded, staleAccounts, asOf, fetchFailed, hydratedStale } ($state)
+ *                        — see extractStaleMeta / markFetchFailedMeta /
+ *                        resolveTier2Hydration / the `meta` option below
  *   store.load(opts)  — trigger fetch; opts.force=true skips dedup window
  *   store.invalidate()— wipe Tier 1 + localStorage; next load() re-fetches
  *   store.softInvalidate() — mark stale (lastFetch=0) but KEEP the value
@@ -93,13 +93,53 @@ export function isEmptyValue(v) {
  *
  * @param {any} raw
  * @param {((raw: any) => { staleAccounts?: string[], asOf?: string|null }) | undefined} metaFn
- * @returns {{ degraded: boolean, staleAccounts: string[], asOf: string|null, fetchFailed: boolean }}
+ * @returns {{ degraded: boolean, staleAccounts: string[], asOf: string|null, fetchFailed: boolean, hydratedStale: boolean }}
  */
 export function extractStaleMeta(raw, metaFn) {
   const m = typeof metaFn === 'function' ? (metaFn(raw) || {}) : null;
   const staleAccounts = Array.isArray(m?.staleAccounts) ? m.staleAccounts : [];
   const asOf = m?.asOf ?? null;
-  return { degraded: staleAccounts.length > 0, staleAccounts, asOf, fetchFailed: false };
+  // hydratedStale is always false here — a response that actually arrived
+  // replaces whatever Tier-2 snapshot the store cold-started from.
+  return { degraded: staleAccounts.length > 0, staleAccounts, asOf, fetchFailed: false, hydratedStale: false };
+}
+
+/**
+ * Cold-start hydration decision (2026-12 "UI goes blank on tab return"
+ * fix — see persistentCache.js's STALE_READ_MAX_MS doc for the incident).
+ *
+ * Maps a `cachedRead(key, { allowStale: true })` result onto the three
+ * Tier-1 fields `_initFromCache` seeds. Hoisted to module scope (pure, no
+ * runes) so the decision is directly unit-testable.
+ *
+ *   - null / undefined value      → null (nothing to hydrate; store boots
+ *                                   empty exactly as before)
+ *   - fresh entry                 → { value, last: refreshed_at, hydratedStale: false }
+ *   - stale entry (past its TTL,  → { value, last: refreshed_at, hydratedStale: true }
+ *     within the stale ceiling)
+ *
+ * `last` is the entry's OWN refreshed_at, never "now" — every STALE@HH:MM
+ * badge in the app keys off `store.lastFetch`, so a hydrated-stale store
+ * reports the real age of what is on screen for free.
+ *
+ * `hydratedStale` is deliberately a SEPARATE flag from `degraded`.
+ * portfolioStore's `_portfolio` treats a degraded slice as "not landed"
+ * and falls back to its previous snapshot — on a cold start there is no
+ * previous snapshot, so flagging the hydrated value `degraded` would hide
+ * it behind `_EMPTY_POSITIONS` ("—") and reintroduce the exact blank this
+ * fix removes. Consumers that want the amber stale tint read
+ * `meta.hydratedStale` (PositionStrip's `_isStale`) alongside `degraded`.
+ *
+ * @param {{ value?: any, refreshed_at?: number, stale?: boolean } | null | undefined} cached
+ * @returns {{ value: any, last: number, hydratedStale: boolean } | null}
+ */
+export function resolveTier2Hydration(cached) {
+  if (!cached || cached.value === undefined || cached.value === null) return null;
+  return {
+    value:         cached.value,
+    last:          cached.refreshed_at ?? 0,
+    hydratedStale: cached.stale === true,
+  };
 }
 
 /**
@@ -130,8 +170,13 @@ export function extractStaleMeta(raw, metaFn) {
  * `extractStaleMeta()` on the NEXT successful fetch, which always sets
  * `fetchFailed: false` — no explicit reset needed here or in `invalidate()`.
  *
- * @param {{ degraded?: boolean, staleAccounts?: string[], asOf?: string|null, fetchFailed?: boolean } | null | undefined} prevMeta
- * @returns {{ degraded: boolean, staleAccounts: string[], asOf: string|null, fetchFailed: boolean }}
+ * `hydratedStale` is carried over from `prevMeta` unchanged: a failed
+ * fetch landed nothing, so whatever is on screen is still the Tier-2
+ * snapshot the store cold-started from (if it did) — the flag must keep
+ * describing that until a response actually replaces the value.
+ *
+ * @param {{ degraded?: boolean, staleAccounts?: string[], asOf?: string|null, fetchFailed?: boolean, hydratedStale?: boolean } | null | undefined} prevMeta
+ * @returns {{ degraded: boolean, staleAccounts: string[], asOf: string|null, fetchFailed: boolean, hydratedStale: boolean }}
  */
 export function markFetchFailedMeta(prevMeta) {
   return {
@@ -139,6 +184,7 @@ export function markFetchFailedMeta(prevMeta) {
     staleAccounts: Array.isArray(prevMeta?.staleAccounts) ? prevMeta.staleAccounts : [],
     asOf:          prevMeta?.asOf ?? null,
     fetchFailed:   true,
+    hydratedStale: prevMeta?.hydratedStale === true,
   };
 }
 
@@ -194,8 +240,8 @@ export function createDataStore({ key, fetcher, ttl = TTL.minute, parse = (r) =>
   // Defaults to non-degraded so stores that don't pass `meta` behave
   // exactly as before (keepStaleOnEmpty is the only guard in play).
   let _meta = $state(
-    /** @type {{ degraded: boolean, staleAccounts: string[], asOf: string|null, fetchFailed: boolean }} */
-    ({ degraded: false, staleAccounts: [], asOf: null, fetchFailed: false })
+    /** @type {{ degraded: boolean, staleAccounts: string[], asOf: string|null, fetchFailed: boolean, hydratedStale: boolean }} */
+    ({ degraded: false, staleAccounts: [], asOf: null, fetchFailed: false, hydratedStale: false })
   );
 
   // ── In-flight dedup ───────────────────────────────────────────────
@@ -223,12 +269,23 @@ export function createDataStore({ key, fetcher, ttl = TTL.minute, parse = (r) =>
   // ── Initialise from Tier 2 synchronously ──────────────────────────
   // Run once at module-evaluation time so every component that reads
   // store.value immediately (before their onMount) sees cached data.
+  //
+  // `allowStale` (2026-12 "UI goes blank on tab return" fix): a cold start
+  // (deploy-reload deferred to tab-return, Safari background-tab eviction,
+  // F5) after an absence longer than the entry's TTL used to find nothing
+  // here — `cachedRead` dropped the expired entry — so every consumer
+  // painted "—"/0/empty until the first fetch landed. Now the expired
+  // snapshot (within STALE_READ_MAX_MS) is served as last-known-good with
+  // `meta.hydratedStale = true`; the very next load() replaces it and
+  // `_applyRaw` rebuilds `_meta` with `hydratedStale: false`. See
+  // resolveTier2Hydration's doc for why this is NOT `degraded`.
   (function _initFromCache() {
     try {
-      const cached = cachedRead(key);
-      if (cached?.value !== undefined && cached.value !== null) {
-        _value = cached.value;
-        _last  = cached.refreshed_at ?? 0;
+      const hyd = resolveTier2Hydration(cachedRead(key, { allowStale: true }));
+      if (hyd) {
+        _value = hyd.value;
+        _last  = hyd.last;
+        if (hyd.hydratedStale) _meta = { ..._meta, hydratedStale: true };
       }
     } catch { /* localStorage unavailable (SSR / private mode) */ }
   })();
@@ -382,7 +439,7 @@ export function createDataStore({ key, fetcher, ttl = TTL.minute, parse = (r) =>
     _value   = null;
     _last    = 0;
     _error   = null;
-    _meta    = { degraded: false, staleAccounts: [], asOf: null, fetchFailed: false };
+    _meta    = { degraded: false, staleAccounts: [], asOf: null, fetchFailed: false, hydratedStale: false };
     cachedDelete(key);
   }
 
@@ -445,9 +502,12 @@ export function createDataStore({ key, fetcher, ttl = TTL.minute, parse = (r) =>
     get loading()  { return _loading; },
     get error()    { return _error;   },
     get lastFetch(){ return _last;    },
-    /** { degraded, staleAccounts, asOf, fetchFailed } — see extractStaleMeta /
-     *  markFetchFailedMeta docs. `fetchFailed` is true only immediately
-     *  after a thrown fetch exception, cleared on the next success. */
+    /** { degraded, staleAccounts, asOf, fetchFailed, hydratedStale } — see
+     *  extractStaleMeta / markFetchFailedMeta / resolveTier2Hydration docs.
+     *  `fetchFailed` is true only immediately after a thrown fetch
+     *  exception, cleared on the next success. `hydratedStale` is true
+     *  from a cold start that served an expired Tier-2 snapshot until the
+     *  first response actually lands. */
     get meta()     { return _meta;    },
     load,
     invalidate,
