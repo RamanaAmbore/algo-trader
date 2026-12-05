@@ -124,9 +124,25 @@ async def test_daily_content_refresh_cycle_runs_on_prod(monkeypatch):
     import backend.api.routes.news as news_mod
     monkeypatch.setattr(news_mod, "_news_needs_reset_today", _news_done)
 
+    # 2026-12: the cycle also attempts outlook (gated on market+news done)
+    # and the news retention purge on every pass — both must be inert
+    # here (never touch the real DB / real Gemini) or this test hangs the
+    # exact way its own comment above warns about.
+    async def _outlook_ready(*_a, **_kw):
+        calls["outlook"] = calls.get("outlook", 0) + 1
+        return True
+
+    async def _purge_noop(*_a, **_kw):
+        calls["purge"] = calls.get("purge", 0) + 1
+
+    monkeypatch.setattr(background, "_attempt_outlook_refresh_if_ready", _outlook_ready)
+    monkeypatch.setattr(news_mod, "_perform_news_retention_purge_once", _purge_noop)
+
     await background._daily_content_refresh_cycle()
     assert calls["market"] == 1
     assert calls["news"] == 1
+    assert calls["outlook"] == 1
+    assert calls["purge"] == 1
 
 
 @pytest.mark.asyncio
@@ -528,3 +544,100 @@ async def test_dry_run_market_502_when_gemini_returns_none(monkeypatch):
         await market_mod._run_market_dry_run()
 
     assert exc_info.value.status_code == 502
+
+
+# ---------------------------------------------------------------------------
+# (e) 2026-12 — /api/market/outlook dev-proxy wiring, same generic
+# fetch_from_prod helper as /api/market and /api/news
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_dev_outlook_content_proxies_from_prod(monkeypatch):
+    import backend.api.routes.market as market_mod
+    from backend.api.schemas import MarketOutlookResponse
+
+    outlook = MarketOutlookResponse(content="Real outlook", cycle_date="d", refreshed_at="now")
+
+    def handler(request):
+        assert request.url.path == "/api/market/outlook"
+        return httpx.Response(200, content=msgspec.json.encode(outlook))
+
+    monkeypatch.setattr(dev_content_proxy.httpx, "AsyncClient", _mock_async_client_factory(handler))
+
+    result = await market_mod._dev_outlook_content()
+    assert result.content == "Real outlook"
+    assert result.stale is False
+    assert result.source == "live"
+
+
+@pytest.mark.asyncio
+async def test_dev_outlook_content_falls_back_to_db_when_proxy_unavailable(monkeypatch):
+    import backend.api.routes.market as market_mod
+    import backend.api.background as background_mod
+    from backend.api.schemas import MarketOutlookResponse
+
+    async def _unavailable(*_a, **_kw):
+        raise dev_content_proxy.ProdProxyUnavailable("no last good")
+
+    monkeypatch.setattr(dev_content_proxy, "fetch_from_prod", _unavailable)
+
+    called = {"db": False}
+
+    async def _fake_load_from_db():
+        called["db"] = True
+        return MarketOutlookResponse(content="dev's own stale row", cycle_date="d", refreshed_at="old")
+
+    monkeypatch.setattr(background_mod, "_load_outlook_from_db", _fake_load_from_db)
+
+    result = await market_mod._dev_outlook_content()
+    assert called["db"] is True
+    assert result.content == "dev's own stale row"
+    assert result.stale is True
+    assert result.source == "snapshot-fallback"
+
+
+@pytest.mark.asyncio
+async def test_dev_outlook_content_final_fallback_when_nothing_exists(monkeypatch):
+    """Absolute cold-boot case: proxy has never succeeded AND dev's own DB
+    has no row either — must serve the placeholder, never raise a 500."""
+    import backend.api.routes.market as market_mod
+    import backend.api.background as background_mod
+
+    async def _unavailable(*_a, **_kw):
+        raise dev_content_proxy.ProdProxyUnavailable("no last good")
+
+    monkeypatch.setattr(dev_content_proxy, "fetch_from_prod", _unavailable)
+
+    async def _no_db_row():
+        return None
+
+    monkeypatch.setattr(background_mod, "_load_outlook_from_db", _no_db_row)
+
+    result = await market_mod._dev_outlook_content()
+    assert result.content == market_mod._OUTLOOK_UNAVAILABLE
+    assert result.stale is True
+    assert result.source == "snapshot-fallback"
+
+
+@pytest.mark.asyncio
+async def test_dev_outlook_masked_placeholder_never_captured_as_good(monkeypatch):
+    """A 200 response whose body IS the 'not yet generated' placeholder
+    (prod itself has no row yet) must never be treated as a healthy
+    last-known-good payload — same A1 staleness-freeze pattern as market/news."""
+    import backend.api.routes.market as market_mod
+    from backend.api.schemas import MarketOutlookResponse
+
+    masked = MarketOutlookResponse(
+        content=market_mod._OUTLOOK_UNAVAILABLE, cycle_date="d", refreshed_at="now",
+    )
+
+    def masked_handler(request):
+        return httpx.Response(200, content=msgspec.json.encode(masked))
+
+    monkeypatch.setattr(dev_content_proxy.httpx, "AsyncClient", _mock_async_client_factory(masked_handler))
+
+    with pytest.raises(dev_content_proxy.ProdProxyUnavailable):
+        await dev_content_proxy.fetch_from_prod(
+            "/api/market/outlook", MarketOutlookResponse,
+            is_valid=lambda m: bool(m.content) and m.content != market_mod._OUTLOOK_UNAVAILABLE,
+        )

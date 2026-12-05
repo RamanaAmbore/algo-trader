@@ -1672,6 +1672,27 @@ class MarketReport(Base):
     )
 
 
+class MarketOutlook(Base):
+    """Qualitative month-ahead market outlook/thesis (2026-12) — directional
+    bias + named catalysts/risks per asset class, and how current
+    holdings/positions would likely be affected. Same id=1 upsert shape as
+    MarketReport. Generated once daily by
+    `background._perform_outlook_refresh_once`, AFTER that day's
+    MarketReport + news have both refreshed (the outlook prompt consumes
+    their content as input) — never generated from a live request; the
+    `GET /api/market/outlook` route is DB-read-only."""
+    __tablename__ = "market_outlook"
+
+    id: Mapped[int]            = mapped_column(Integer, primary_key=True)
+    content: Mapped[str]       = mapped_column(Text, nullable=False)
+    cycle_date: Mapped[str]    = mapped_column(String(32), nullable=False)
+    refreshed_at: Mapped[str]  = mapped_column(String(128), nullable=False)
+    generated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Agent grammar — the extensible token catalog that defines every condition,
 # notify channel, and action available to the Agent engine. Built-in tokens

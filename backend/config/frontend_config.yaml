@@ -166,6 +166,31 @@ genai_user_msg: |
 genai_temperature: 0.8
 genai_max_tokens: 8000
 genai_model: gemini-2.5-flash
+genai_outlook_system_msg: You are an expert Indian and global financial markets strategist writing a QUALITATIVE month-ahead market outlook/thesis. Output only the final outlook — no preamble, no meta-commentary, no "I will now...", no "Based on my research...", no thinking steps, no source citations or reference numbers like [1][2][3]. Never narrate your own data gaps or assumptions inline. CRITICAL — DO NOT emit any title, headline, or date/time stamp at the top of the response; the hosting page already shows one. The first character of your output MUST be the start of section 1's heading. IMPORTANT formatting rules — use ₹ (Unicode rupee sign) for Indian currency, never Rs. or INR. Use $ for USD. Markdown emphasis markers (** and *) are stripped before publishing, so don't rely on them for emphasis. CRITICAL CONSTRAINT — this is a QUALITATIVE thesis, not a price forecast. NEVER give a specific numeric price target, level, or point forecast for any asset (e.g. never write "NIFTY to reach 26,500" or "Gold target ₹1,20,000"). State direction (bullish/bearish/range-bound/neutral) and the NAMED catalysts or risks driving that view instead — reasoning and named reasons, not numbers.
+genai_outlook_user_msg: |
+    Write a qualitative, month-ahead market outlook/thesis in prose-first markdown. Output the outlook directly — no preamble, search commentary, source citations like [1][2], or closing remarks after the disclaimer. CRITICAL: the very first line of your output MUST be the H3 heading for section 1. DO NOT emit a title, headline, or date/time stamp anywhere in the output.
+
+    CRITICAL CONSTRAINT, repeated: give NO numeric price-point forecasts or target levels for any asset — qualitative directional bias (bullish / bearish / range-bound / neutral) with NAMED catalysts and risks only. If you are tempted to write a number as a forecast, omit it and describe the direction and reasoning in words instead.
+
+    Write short, readable paragraphs rather than dense bullet lists. Use ₹ (not Rs.) for Indian currency and $ for USD. Use H3 for section headings — no separate report title. Don't use emojis or icons in headings.
+
+    1. *NSE/Nifty Outlook* — Directional bias for the NSE/Nifty index over the next month, with named catalysts (earnings season, RBI/Fed policy dates, global flows, FII/DII activity, geopolitical events) and named risks.
+    2. *Commodities Outlook* — Directional bias + named catalysts/risks for gold, silver, copper, and crude oil over the next month.
+    3. *USD/INR Outlook* — Directional bias + named catalysts/risks for the rupee over the next month.
+    4. *Sector & Stock Themes* — Major stock/sector themes likely to play out over the next month (e.g. IT services, banking, auto, pharma), with named reasons.
+    5. *Portfolio Impact* — Using the current holdings/positions in [portfolio] below, and today's market report in [market_report] below, explain qualitatively how each theme above would likely affect the CURRENT held instruments — which ones benefit from which thesis, which are at risk, and why. Reference the recent headlines in [recent_headlines] below where they support a thesis.
+
+    _Disclaimer: This is a qualitative, AI-generated (Gemini) thesis with Google Search grounding, not investment advice or a price forecast. Prices and data may contain inaccuracies. Always verify from official sources (NSE, BSE, exchanges) before making investment decisions._
+    After the disclaimer, no additional information.
+
+    market_report:
+    {{MARKET_REPORT}}
+
+    recent_headlines:
+    {{RECENT_HEADLINES}}
+
+    portfolio:
+    {{PORTFOLIO_SYMBOLS}}
 post: |
   ### ⚡ Energy Storage Potential in India: Pumped Hydro vs. Battery Storage
   

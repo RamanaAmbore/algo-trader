@@ -2,7 +2,9 @@
 Dev-environment proxy layer for shared market-summary + news content.
 
 2026-09: prod is the sole generator of `/api/market` and `/api/news`
-content (see `background._daily_content_generation_enabled`) — that
+content (2026-12: `/api/market/outlook` joined the same scheme — see
+`backend.api.routes.market._dev_outlook_content`) — see
+`background._daily_content_generation_enabled`. That
 content is public, non-account-specific, and identical between
 environments, so independently generating it on both dev and prod (both
 waking on the same 05:30 IST trigger) doubled Gemini quota usage and

@@ -529,7 +529,8 @@ async def _migrate_rename_kite_console_pnl_sync_to_broker_pnl_history(conn) -> N
 async def _migrate_create_tables(conn) -> None:
     """Create all branch-local tables via metadata.create_all (idempotent)."""
     from backend.api.models import (  # noqa: F401 — ensure model registered
-        User, Agent, AgentEvent, AlgoOrderEvent, MarketReport, NewsHeadline,
+        User, Agent, AgentEvent, AlgoOrderEvent, MarketReport, MarketOutlook,
+        NewsHeadline,
         GrammarToken, Setting, DailyBook, Watchlist, WatchlistItem, VisitorLog,
         CodeMetricsSnapshot, MarketLifecycleEvent, MarketHoliday,
         MarketSpecialSession, BrokerAccount, PerfSnapshot, AppMessage,

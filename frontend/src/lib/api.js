@@ -360,8 +360,9 @@ export const fetchOrders    = () => _get('/orders/',    { auth: true });
 export const fetchAccounts  = () => _get('/accounts/', { auth: _hasToken() });
 
 // ── Public endpoints (no JWT needed) ─────────────────────────────────────────
-export const fetchMarket = () => _get('/market/');
-export const fetchNews   = () => _get('/news/');
+export const fetchMarket  = () => _get('/market/');
+export const fetchNews    = () => _get('/news/');
+export const fetchOutlook = () => _get('/market/outlook');
 
 // ── Agent endpoints (admin) ───────────────────────────────────────────────────
 export const fetchAgents      = () => _get('/agents/', { auth: true });

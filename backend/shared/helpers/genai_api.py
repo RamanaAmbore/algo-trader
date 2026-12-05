@@ -150,6 +150,26 @@ def _generate_content(client, **kwargs):
     return call()
 
 
+def _clean_genai_markdown(resp: str) -> str:
+    """Strip markdown emphasis markers + normalize list bullets so raw
+    Gemini output renders cleanly. Shared by `get_market_update` and
+    `get_market_outlook` so the two never drift into two independently
+    maintained copies of the same cleanup regex block."""
+    resp = re.sub(r'\*\*([^*]+)\*\*', r'\1', resp)           # **bold** → bold
+    resp = resp.replace('**', '')                             # drop stray **
+    resp = re.sub(r'\*(\S(?:[^*\n]*?\S)?)\*', r'\1', resp)   # *text* → text
+    resp = re.sub(r'(?<!\w)_(\S(?:[^_\n]*?\S)?)_(?!\w)', r'\1', resp)  # _text_ → text
+    # Normalize all list markers: leading spaces + * or - or • + any ws → "* "
+    resp = re.sub(r'(?m)^[ \t]*[-*•][ \t]+', '* ', resp)
+    # But region/category headings (India:, Global:, Asia:, etc.) should
+    # render as plain headings, not bullets.
+    resp = re.sub(
+        r'(?im)^\*\s+((?:india|global|asia|europe|us|usa|commodities|currencies|crypto(?:s|currencies)?|indices|summary|outlook|fii|dii)\b[A-Za-z /&\-]*:)',
+        r'\1', resp,
+    )
+    return resp
+
+
 def get_market_update(strict: bool = False):
     """
     Return the AI-generated market report.
@@ -213,19 +233,7 @@ def get_market_update(strict: bool = False):
             logger.warning("Gemini returned empty response — using fallback")
             return fallback
 
-        # Strip markdown emphasis markers so the raw report renders cleanly.
-        resp = re.sub(r'\*\*([^*]+)\*\*', r'\1', resp)           # **bold** → bold
-        resp = resp.replace('**', '')                             # drop stray **
-        resp = re.sub(r'\*(\S(?:[^*\n]*?\S)?)\*', r'\1', resp)   # *text* → text
-        resp = re.sub(r'(?<!\w)_(\S(?:[^_\n]*?\S)?)_(?!\w)', r'\1', resp)  # _text_ → text
-        # Normalize all list markers: leading spaces + * or - or • + any ws → "* "
-        resp = re.sub(r'(?m)^[ \t]*[-*•][ \t]+', '* ', resp)
-        # But region/category headings (India:, Global:, Asia:, etc.) should
-        # render as plain headings, not bullets.
-        resp = re.sub(
-            r'(?im)^\*\s+((?:india|global|asia|europe|us|usa|commodities|currencies|crypto(?:s|currencies)?|indices|summary|outlook|fii|dii)\b[A-Za-z /&\-]*:)',
-            r'\1', resp,
-        )
+        resp = _clean_genai_markdown(resp)
 
         logger.info(resp)
         return resp
@@ -235,6 +243,96 @@ def get_market_update(strict: bool = False):
         if not already_logged(e):
             logger.error(f"Gemini market update failed: {e}")
         return fallback
+
+
+def get_market_outlook(market_content: "str | None", recent_headlines: "list[str] | None" = None):
+    """
+    Return a Gemini-generated QUALITATIVE month-ahead market outlook/thesis:
+    directional bias + named catalysts/risks per asset class (NSE/Nifty
+    index, gold, silver, copper, crude oil, USD/INR, major stock/sector
+    themes), and how the CURRENT held positions/holdings
+    (`_get_portfolio_details()`) would likely be affected. The prompt
+    explicitly instructs Gemini NOT to give numeric price-point forecasts
+    — qualitative direction/thesis with named reasons only.
+
+    Pure function, caller supplies DB-derived context — this function does
+    NOT itself query the DB for `market_content`/`recent_headlines`
+    (consistent with `_get_portfolio_details` already being a caller-
+    supplied-context helper rather than this function reaching into the
+    DB itself). `market_content` is that day's already-generated
+    MarketReport content; `recent_headlines` is a list of recent headline
+    title strings (display-window news).
+
+    There is no YAML static fallback for this content (unlike
+    `get_market_update`) — returns None on ANY failure (genai disabled,
+    not prod-capable, empty response, exception) so callers decide what
+    to show (the live route is DB-read-only and never calls this
+    directly; only the background daily-refresh cycle does, and it
+    already has its own retry-until-08:00 logic for a None result).
+    """
+    now = timestamp_indian()
+    now_est = timestamp_est()
+    formatted_ist = now.strftime('%a, %b %d, %Y, %I:%M %p IST')
+    formatted_est = now_est.strftime('%a, %b %d, %Y, %I:%M %p %Z')
+    logger.info(f'GenAI for market outlook invoked at {formatted_ist}')
+
+    if not is_enabled('genai'):
+        logger.info("GenAI skipped for market outlook — disabled for this environment")
+        return None
+
+    try:
+        client = genai.Client(api_key=secrets["gemini_api_key"])
+
+        portfolio_text, underlyings = _get_portfolio_details()
+        headlines = recent_headlines or []
+        headlines_text = '\n'.join(f"- {h}" for h in headlines[:50]) or "(no recent headlines)"
+
+        user_msg = (
+            ramboq_config['genai_outlook_user_msg']
+            .replace('{{PORTFOLIO_SYMBOLS}}', portfolio_text)
+            .replace('{{MARKET_REPORT}}', market_content or "(no market report available)")
+            .replace('{{RECENT_HEADLINES}}', headlines_text)
+        )
+        underlying_list = ', '.join(underlyings[:50]) if underlyings else 'none'
+        user_msg += f"\n\nKey underlyings currently held (consider impact on these specifically): {underlying_list}"
+
+        prompt = (
+            f"Current date and time: {formatted_ist} IST | {formatted_est} EST\n\n"
+            f"{user_msg}"
+        )
+
+        response = _generate_content(
+            client,
+            model=ramboq_config.get('genai_model', 'gemini-2.5-flash'),
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=ramboq_config['genai_outlook_system_msg'],
+                tools=[types.Tool(google_search=types.GoogleSearch())],
+                temperature=float(ramboq_config['genai_temperature']),
+                max_output_tokens=int(ramboq_config['genai_max_tokens']),
+                thinking_config=types.ThinkingConfig(
+                    thinking_budget=get_int(
+                        'genai.thinking_budget',
+                        int(ramboq_config.get('genai_thinking_budget', 512))),
+                ),
+            ),
+        )
+
+        resp = response.text
+        if not resp:
+            logger.warning("Gemini returned empty response for market outlook")
+            return None
+
+        resp = _clean_genai_markdown(resp)
+
+        logger.info(resp)
+        return resp
+
+    except Exception as e:
+        from backend.shared.helpers.recovery import already_logged
+        if not already_logged(e):
+            logger.error(f"Gemini market outlook failed: {e}")
+        return None
 
 
 if __name__ == "__main__":

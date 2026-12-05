@@ -231,13 +231,18 @@ class TestDailyContentRefreshCycle:
         `_daily_content_refresh_cycle` to also check/perform news; a
         market-only test must not accidentally exercise the REAL news
         path — see test_news_daily_reset.py's
-        TestDailyContentRefreshCycleWithNews for news-specific coverage)."""
+        TestDailyContentRefreshCycleWithNews for news-specific coverage).
+        Outlook + the retention purge (2026-12) are mocked inert too —
+        otherwise this test makes real, unmocked DB calls and either
+        hangs or takes the full real-network-timeout path."""
         from backend.api import background as bg
 
         with patch.object(bg, "_market_needs_refresh_today", new=AsyncMock(return_value=False)), \
              patch.object(bg, "_perform_market_refresh_once", new=AsyncMock()) as mock_perform, \
              patch("backend.api.routes.news._news_needs_reset_today", new=AsyncMock(return_value=False)), \
              patch.object(bg, "_perform_news_refresh_once", new=AsyncMock()) as mock_news, \
+             patch.object(bg, "_attempt_outlook_refresh_if_ready", new=AsyncMock(return_value=True)), \
+             patch("backend.api.routes.news._perform_news_retention_purge_once", new=AsyncMock()), \
              patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
             await bg._daily_content_refresh_cycle()
 
@@ -253,6 +258,8 @@ class TestDailyContentRefreshCycle:
              patch.object(bg, "_perform_market_refresh_once", new=AsyncMock(return_value=True)), \
              patch("backend.api.routes.news._news_needs_reset_today", new=AsyncMock(return_value=False)), \
              patch.object(bg, "_perform_news_refresh_once", new=AsyncMock()), \
+             patch.object(bg, "_attempt_outlook_refresh_if_ready", new=AsyncMock(return_value=True)), \
+             patch("backend.api.routes.news._perform_news_retention_purge_once", new=AsyncMock()), \
              patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
             await bg._daily_content_refresh_cycle()
 
@@ -267,6 +274,8 @@ class TestDailyContentRefreshCycle:
              patch.object(bg, "_perform_market_refresh_once", new=AsyncMock(return_value=False)), \
              patch("backend.api.routes.news._news_needs_reset_today", new=AsyncMock(return_value=False)), \
              patch.object(bg, "_perform_news_refresh_once", new=AsyncMock()), \
+             patch.object(bg, "_attempt_outlook_refresh_if_ready", new=AsyncMock(return_value=False)), \
+             patch("backend.api.routes.news._perform_news_retention_purge_once", new=AsyncMock()), \
              patch.object(bg, "timestamp_indian", return_value=late_now), \
              patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
             await bg._daily_content_refresh_cycle()
@@ -288,6 +297,8 @@ class TestDailyContentRefreshCycle:
              patch.object(bg, "_perform_market_refresh_once", new=_perform), \
              patch("backend.api.routes.news._news_needs_reset_today", new=AsyncMock(return_value=False)), \
              patch.object(bg, "_perform_news_refresh_once", new=AsyncMock()), \
+             patch.object(bg, "_attempt_outlook_refresh_if_ready", new=AsyncMock(return_value=True)), \
+             patch("backend.api.routes.news._perform_news_retention_purge_once", new=AsyncMock()), \
              patch.object(bg, "timestamp_indian", return_value=early_now), \
              patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
             await bg._daily_content_refresh_cycle()

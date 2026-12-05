@@ -1526,6 +1526,66 @@ removed Bracket wing and from MCX netting; do not unify ([hedge_strike.py:12-20]
 
 Full incident history: CLAUDE_HISTORY.md.
 
+**News accumulates and never truncates; tighter dedup; 2-year retention; Gemini Market Outlook tab (2026-12-04)** —
+`news_headlines` is topped up daily, never wiped. The 05:30 IST cycle no longer truncates, and the table is
+purged only by age.
+- **Accumulate, not reset.** `_perform_news_daily_refresh_once()` ([news.py:649](backend/api/routes/news.py#L649))
+  replaced the old `_perform_news_reset_once`. It runs the same `_accumulate_fresh_into_db()`
+  ([news.py:596](backend/api/routes/news.py#L596)) purge-then-insert core as the live `_fetch_and_accumulate()`
+  ([news.py:607](backend/api/routes/news.py#L607)). There is no `DELETE`. Thin wrapper:
+  `_perform_news_refresh_once()` ([background.py:1371](backend/api/background.py#L1371)).
+- **Dedup.** `_title_fingerprint()` ([news.py:183](backend/api/routes/news.py#L183)) uses the FULL informative
+  token set from `_title_tokens()` ([news.py:166](backend/api/routes/news.py#L166)); the old `[:10]`
+  alphabetical slice is gone. A second check, `_is_near_duplicate()` ([news.py:205](backend/api/routes/news.py#L205)),
+  applies Jaccard `|A∩B|/|A∪B|` at `_JACCARD_DUP_THRESHOLD = 0.75` ([news.py:162](backend/api/routes/news.py#L162)).
+  Jaccard runs only in `_insert_new_headlines()` ([news.py:469](backend/api/routes/news.py#L469)), against
+  new items plus the window's surviving token sets. It is never pairwise across the table.
+- **Dedup window.** `_DEDUP_WINDOW_DAYS = 30` ([news.py:160](backend/api/routes/news.py#L160)) scopes
+  `_purge_stale_db_rows()` ([news.py:413](backend/api/routes/news.py#L413)). Rows older than the window are never
+  touched by dedup. This is a performance bound only.
+- **Display window with a staleness fallback.** `_DISPLAY_WINDOW_DAYS = 7` ([news.py:161](backend/api/routes/news.py#L161))
+  caps the two display reads, `_build_news_response_from_db()` ([news.py:578](backend/api/routes/news.py#L578))
+  and `_fetch_and_accumulate()`'s final read. Both go through `_query_display_rows()` ([news.py:548](backend/api/routes/news.py#L548)).
+  If the 7-day window is empty, it falls back to the latest `_DISPLAY_FALLBACK_LIMIT = 100` rows
+  ([news.py:545](backend/api/routes/news.py#L545)) and marks the response `stale=True, source="snapshot-fallback"`.
+  This keeps a dead RSS feed or an un-migrated dev table from showing blank.
+- **2-year retention, once per IST year.** `_perform_news_retention_purge_once()` ([news.py:774](backend/api/routes/news.py#L774))
+  deletes rows older than `_NEWS_RETENTION_YEARS = 2` ([news.py:163](backend/api/routes/news.py#L163)). It runs only
+  when `_news_retention_purge_needed()` ([news.py:717](backend/api/routes/news.py#L717)) sees a stored year
+  (`news.last_retention_purge_year`, [news.py:714](backend/api/routes/news.py#L714)) that differs from the
+  current IST year. The marker is read with a direct settings-table SELECT, never the cached `get_string()`.
+  The check is year-comparison, so it is catch-up-safe after downtime.
+- **Index.** `ix_news_headlines_published_at` already exists ([database.py:701](backend/api/database.py#L701)).
+  No new index was added. `NewsHeadline.published_at` is at [models.py:1834](backend/api/models.py#L1834).
+- **Market Outlook table and generation.** `MarketOutlook` ([models.py:1675](backend/api/models.py#L1675)) has the
+  same id=1 upsert shape as `MarketReport` ([models.py:1662](backend/api/models.py#L1662)).
+  `get_market_outlook()` ([genai_api.py:248](backend/shared/helpers/genai_api.py#L248)) mirrors
+  `get_market_update()` ([genai_api.py:173](backend/shared/helpers/genai_api.py#L173)). It reuses
+  `_get_portfolio_details()` for holdings and positions, and takes that day's `MarketReport` content plus the
+  7-day headlines. It returns `None` on any failure, and it never gives a numeric price forecast. Shared
+  markdown cleanup is `_clean_genai_markdown()` ([genai_api.py:153](backend/shared/helpers/genai_api.py#L153)).
+- **Cycle wiring.** `_daily_content_refresh_cycle()` ([background.py:1553](backend/api/background.py#L1553))
+  runs market, then news, then outlook (`_attempt_outlook_refresh_if_ready()`, [background.py:1540](backend/api/background.py#L1540)),
+  then the retention purge ([background.py:1589](backend/api/background.py#L1589)). The outlook step attempts
+  generation only after BOTH market and news succeed that day. `_outlook_needs_refresh_today()`
+  ([background.py:1381](backend/api/background.py#L1381)) and `_perform_outlook_refresh_once()`
+  ([background.py:1488](backend/api/background.py#L1488)) mirror the market pair. The retry loop hard-stops at 08:00 IST.
+- **Serving.** `GET /api/market/outlook` is `MarketController.get_market_outlook` ([market.py:314](backend/api/routes/market.py#L314)).
+  Prod reads the row through `_db_only_outlook()` ([market.py:150](backend/api/routes/market.py#L150)),
+  which has no Gemini fallback. Dev proxies prod over loopback via `_dev_outlook_content()`
+  ([market.py:188](backend/api/routes/market.py#L188)) and `fetch_from_prod()`.
+- **Prompt keys.** `genai_outlook_system_msg` ([frontend_config.yaml:169](backend/config/frontend_config.yaml#L169))
+  and `genai_outlook_user_msg` ([frontend_config.yaml:170](backend/config/frontend_config.yaml#L170)).
+- **Out of scope.** The future "AI drafts or retires trading agents from this data" pipeline. This entry only
+  prepares durable inputs for it.
+- Invariant: `news_headlines` is never truncated by the daily cycle, only topped up. A row older than the
+  retention window is purged at most once per IST year. A display feed is never blank while any row exists:
+  it falls back to the latest rows and is marked stale. Two different stories are never merged by the
+  fingerprint or Jaccard check. `MarketOutlook` gets at most one Gemini generation per IST day, and only from
+  the background cycle, never from a live request.
+  Tests: `backend/tests/test_news_daily_reset.py`, `backend/tests/test_market_news_shared_generation.py`,
+  `backend/tests/test_market_outlook.py`.
+
 ## Things to Avoid
 
 - Don't mock broker API calls — `@for_all_accounts` and singleton behave differently
@@ -2225,6 +2285,8 @@ Full incident history: CLAUDE_HISTORY.md.
 | Change `loss-positions-underlying-divergence` (signed metric, threshold, cooldown) | `backend/api/algo/agent_engine.py` (the agent dict + `_ae_sync_divergence_cooldown`, `_AE_CONTENT_MATCHED_COND_MIGRATIONS["loss-positions-underlying-divergence"]`) + `backend/api/algo/grammar_tokens/metric_underlying_loss_divergence_signed.py` |
 | Grouped rich-alert body (co-firing leaves) | `backend/api/algo/agent_engine.py:_ae_group_alert_rows` + `backend/shared/helpers/alert_utils.py:_tg_rule_line` / `_tg_alert_body` / `_email_alert_body` |
 | Change alert recipients | `backend/config/secrets.yaml` on server |
+| Change news accumulate / dedup / display window / 2-year retention | `backend/api/routes/news.py` (`_title_fingerprint`, `_is_near_duplicate`, `_DEDUP_WINDOW_DAYS`, `_DISPLAY_WINDOW_DAYS`, `_perform_news_daily_refresh_once`, `_perform_news_retention_purge_once`) + `backend/api/background.py:_daily_content_refresh_cycle` |
+| Change Market Outlook generation, prompt or schedule | `backend/shared/helpers/genai_api.py:get_market_outlook` + `backend/config/frontend_config.yaml` (`genai_outlook_system_msg` / `genai_outlook_user_msg`) + `backend/api/background.py` (`_perform_outlook_refresh_once`, `_attempt_outlook_refresh_if_ready`) |
 | Deploy notification | `backend/config/backend_config.yaml` on server |
 | Market hours | `backend/config/backend_config.yaml` |
 | Summary timing | `backend/config/backend_config.yaml` |

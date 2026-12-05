@@ -1,6 +1,6 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
-  import { fetchMarket, fetchNews } from '$lib/api';
+  import { fetchMarket, fetchNews, fetchOutlook } from '$lib/api';
   import { dataCache, visibleInterval } from '$lib/stores';
 
   let content     = $state('');
@@ -10,13 +10,25 @@
   /** @type {(() => void) | undefined} */
   let summaryTimer;
 
-  // Tabbed surface for the two cards on this page — Market Summary
-  // (AI-generated) and Market News (Indian-news feed). Only one panel
-  // visible at a time so the page stays compact; both feeds load on
-  // mount so flipping is a paint, not a fetch. Same UX shape as
-  // /performance.
-  /** @type {'summary' | 'news'} */
+  // Tabbed surface for the three cards on this page — Market Summary
+  // (AI-generated), Market News (Indian-news feed) and Market Outlook
+  // (AI-generated qualitative thesis). Only one panel visible at a time
+  // so the page stays compact; all feeds load on mount so flipping is a
+  // paint, not a fetch. Same UX shape as /performance.
+  /** @type {'summary' | 'news' | 'outlook'} */
   let tab = $state('summary');
+
+  // Market outlook — DB-only AI-generated qualitative thesis, same
+  // staleness-freeze/content-unavailable pattern as the summary tab
+  // (see `_OUTLOOK_UNAVAILABLE` in backend/api/routes/market.py). Polls
+  // on the same 30-min cadence as the summary — this content also
+  // updates once daily from the background cycle.
+  let outlookContent     = $state('');
+  let outlookRefresh     = $state('');
+  let outlookLoading     = $state(false);
+  let outlookError       = $state('');
+  /** @type {(() => void) | undefined} */
+  let outlookTimer;
 
   // Market news — same /api/news feed the algo LogPanel consumes, but
   // styled in the public-site palette and labelled "Market News" (no
@@ -98,11 +110,27 @@
     } finally { loading = false; }
   }
 
+  async function loadOutlook() {
+    outlookLoading = true; outlookError = '';
+    try {
+      const data      = await fetchOutlook();
+      outlookContent  = data?.content ?? '';
+      outlookRefresh  = data?.refreshed_at ?? '';
+      if (data) dataCache.marketOutlook = data;
+    } catch (e) {
+      outlookError = e.message || 'Failed to load market outlook';
+    } finally { outlookLoading = false; }
+  }
+
   onMount(async () => {
     // Show cached data immediately — no empty flash on back-navigation
     if (dataCache.market) {
       content     = dataCache.market.content ?? '';
       lastRefresh = dataCache.market.refreshed_at ?? '';
+    }
+    if (dataCache.marketOutlook) {
+      outlookContent = dataCache.marketOutlook.content ?? '';
+      outlookRefresh = dataCache.marketOutlook.refreshed_at ?? '';
     }
     await load();
     // Market summary refreshes every 30 min — content updates once daily.
@@ -114,11 +142,17 @@
     // subsequent reloads on a 10-min cadence keep the section live.
     loadNews();
     newsTimer = visibleInterval(loadNews, 10 * 60 * 1000);
+    // Market outlook — same once-daily content-refresh cadence as the
+    // summary tab (both come from the same background content-refresh
+    // cycle), so it polls on the identical 30-min schedule.
+    loadOutlook();
+    outlookTimer = visibleInterval(loadOutlook, 30 * 60 * 1000);
   });
 
   onDestroy(() => {
     summaryTimer?.();
     newsTimer?.();
+    outlookTimer?.();
   });
 </script>
 <svelte:head>
@@ -169,14 +203,30 @@
             onclick={() => tab = 'news'}>
       News feed
     </button>
+    <button type="button"
+            role="tab"
+            id="outlook-tab"
+            aria-selected={tab === 'outlook'}
+            aria-controls="outlook-panel"
+            class="market-tab"
+            class:market-tab-active={tab === 'outlook'}
+            onclick={() => tab = 'outlook'}>
+      Market Outlook
+    </button>
   </div>
   <div class="market-tabs-meta">
     {#if tab === 'summary'}
       {#if loading && !content}Loading…
       {:else if loading}Refreshing…{/if}
-    {:else if newsLoading && !news.length}
+    {:else if tab === 'news'}
+      {#if newsLoading && !news.length}
+        Loading…
+      {:else if newsLoading}
+        Refreshing…
+      {/if}
+    {:else if outlookLoading && !outlookContent}
       Loading…
-    {:else if newsLoading}
+    {:else if outlookLoading}
       Refreshing…
     {/if}
   </div>
@@ -192,6 +242,8 @@
     <div class="text-[0.7rem] text-muted perf-ts market-refresh-line">Refreshed at {lastRefresh}</div>
   {:else if tab === 'news' && newsRefresh}
     <div class="text-[0.7rem] text-muted perf-ts market-refresh-line">Refreshed at {newsRefresh}</div>
+  {:else if tab === 'outlook' && outlookRefresh}
+    <div class="text-[0.7rem] text-muted perf-ts market-refresh-line">Refreshed at {outlookRefresh}</div>
   {/if}
 
   {#if tab === 'summary'}
@@ -224,7 +276,7 @@
       <p class="text-muted text-sm">No market update available.</p>
     {/if}
     </div>
-  {:else}
+  {:else if tab === 'news'}
     <div role="tabpanel" id="news-panel" aria-labelledby="news-tab">
     {#if newsError}
       <div class="pub-banner-error p-2 rounded text-xs mb-2" role="alert" aria-live="assertive">
@@ -247,6 +299,35 @@
       </ul>
     {:else if !newsLoading}
       <p class="text-muted text-sm">No headlines available right now.</p>
+    {/if}
+    </div>
+  {:else}
+    <div role="tabpanel" id="outlook-panel" aria-labelledby="outlook-tab">
+    {#if outlookError}
+      <div class="pub-banner-error p-3 rounded text-sm mb-4" role="alert" aria-live="assertive">{outlookError}</div>
+    {/if}
+    {#if !outlookContent && outlookLoading}
+      <div class="text-center text-muted text-sm animate-pulse py-8">
+        Loading market outlook…
+      </div>
+    {:else if outlookContent && outlookContent.startsWith('Market outlook has not been generated yet')}
+      <!-- API returned the DB-only "not yet generated" placeholder — the
+           daily content-refresh cycle hasn't produced today's row yet
+           (05:30–08:00 IST window). Same friendly empty-state treatment
+           as the summary tab's standby-fallback branch, but no retry
+           button — this content is DB-only and never generated from a
+           live request. -->
+      <div class="market-empty">
+        <div class="market-empty-icon">⏳</div>
+        <p class="market-empty-title">Today's market outlook isn't ready yet.</p>
+        <p class="market-empty-sub">The daily content-refresh cycle generates it between <b>05:30–08:00 IST</b>. Check back shortly.</p>
+      </div>
+    {:else if outlookContent}
+      <div class="market-report w-full">
+        {@html renderMarkdown(outlookContent)}
+      </div>
+    {:else if !outlookLoading}
+      <p class="text-muted text-sm">No market outlook available.</p>
     {/if}
     </div>
   {/if}

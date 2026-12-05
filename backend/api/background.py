@@ -1081,8 +1081,8 @@ async def _task_market(state: dict) -> None:
 # today's refresh hasn't happened yet). `_DAILY_CONTENT_TASK` is a
 # module-level handle so a startup race against the 05:30 wake-up (or the
 # wake-up firing twice) never spawns a second concurrent cycle — Gemini's
-# free-tier budget doesn't want two runs a day, and news's truncate+reload
-# must never overlap itself.
+# free-tier budget doesn't want two runs a day, and news's accumulate
+# (purge+insert) must never overlap itself.
 #
 # The spawned task is fire-and-forget (asyncio.create_task, NOT awaited) —
 # a hung Gemini/RSS call inside this cycle must never stall
@@ -1098,8 +1098,9 @@ def _daily_content_generation_enabled() -> bool:
     """True on prod (main branch) only.
 
     2026-09: prod is the SOLE generator for market/news content — the
-    Gemini market-summary call and the news RSS truncate+reload are
-    public, non-account-specific, and identical between environments, so
+    Gemini market-summary call and the news RSS accumulate (and, as of
+    2026-12, the Gemini market-outlook call) are public, non-account-specific,
+    and identical between environments, so
     running them independently on both dev and prod (both waking on the
     same 05:30 IST trigger) doubled Gemini quota usage and duplicate RSS
     egress for no operator benefit. Dev's `/api/market` and `/api/news`
@@ -1368,29 +1369,208 @@ async def _perform_market_refresh_once() -> bool:
 
 
 async def _perform_news_refresh_once() -> bool:
-    """Thin wrapper around news.py's `_perform_news_reset_once` — kept
-    here so `_daily_content_refresh_cycle` only imports from background
-    module scope, matching `_perform_market_refresh_once`'s shape."""
-    from backend.api.routes.news import _perform_news_reset_once
-    return await _perform_news_reset_once()
+    """Thin wrapper around news.py's `_perform_news_daily_refresh_once` —
+    kept here so `_daily_content_refresh_cycle` only imports from
+    background module scope, matching `_perform_market_refresh_once`'s
+    shape. Name kept as "refresh" (not renamed) — it never truncated,
+    it's news.py's own inner function that was renamed off "reset"."""
+    from backend.api.routes.news import _perform_news_daily_refresh_once
+    return await _perform_news_daily_refresh_once()
+
+
+async def _outlook_needs_refresh_today() -> bool:
+    """True when no MarketOutlook row exists yet, or its `generated_at`
+    (converted to an IST calendar date) isn't today. Same shape as
+    `_market_needs_refresh_today` — background-path-only check."""
+    from backend.api.database import async_session
+    from backend.api.models import MarketOutlook
+    from backend.shared.helpers.date_time_utils import INDIAN_TIMEZONE
+
+    try:
+        async with async_session() as s:
+            row = await s.get(MarketOutlook, 1)
+        if not row:
+            return True
+        return row.generated_at.astimezone(INDIAN_TIMEZONE).date() != timestamp_indian().date()
+    except Exception as e:
+        logger.warning(f"[DAILY-CONTENT] outlook freshness check failed (assume stale): {e}")
+        return True
+
+
+async def _load_outlook_from_db():
+    """Return MarketOutlookResponse if a DB row exists at all, else None.
+
+    Mirrors `_load_market_from_db` — serves whatever row exists REGARDLESS
+    OF AGE (the live `/api/market/outlook` route; freshness is solely the
+    background cycle's job via `_outlook_needs_refresh_today`)."""
+    from backend.api.database import async_session
+    from backend.api.models import MarketOutlook
+    from backend.api.schemas import MarketOutlookResponse
+    from backend.shared.helpers.date_time_utils import format_dual_tz
+
+    try:
+        async with async_session() as s:
+            row = await s.get(MarketOutlook, 1)
+        if not row:
+            return None
+        return MarketOutlookResponse(
+            content=row.content,
+            cycle_date=row.cycle_date,
+            refreshed_at=format_dual_tz(row.generated_at),
+        )
+    except Exception as e:
+        logger.error(f"Background: outlook DB load failed: {e}")
+        return None
+
+
+async def _save_outlook_to_db(resp) -> None:
+    """Upsert id=1 row with the latest market outlook. Same cross-loop
+    hand-off shape as `_save_market_to_db` — see its docstring."""
+    import asyncio as _asyncio
+    from backend.api.persistence import write_queue
+    main = write_queue.get_main_loop()
+    if main is not None and main.is_running() and _asyncio.get_running_loop() is not main:
+        await _asyncio.wrap_future(_asyncio.run_coroutine_threadsafe(_save_outlook_row(resp), main))
+        return
+    await _save_outlook_row(resp)
+
+
+async def _save_outlook_row(resp) -> None:
+    from datetime import datetime, timezone
+    from backend.api.database import async_session
+    from backend.api.models import MarketOutlook
+
+    try:
+        async with async_session() as s:
+            row = await s.get(MarketOutlook, 1)
+            now_utc = datetime.now(timezone.utc)
+            if row:
+                row.content = resp.content
+                row.cycle_date = resp.cycle_date
+                row.refreshed_at = resp.refreshed_at
+                row.generated_at = now_utc
+            else:
+                s.add(MarketOutlook(
+                    id=1, content=resp.content, cycle_date=resp.cycle_date,
+                    refreshed_at=resp.refreshed_at, generated_at=now_utc,
+                ))
+            await s.commit()
+        logger.info("Background: market outlook saved to DB")
+    except Exception as e:
+        logger.error(f"Background: outlook DB save failed: {e}")
+
+
+async def _todays_market_report_content() -> "str | None":
+    """Direct DB read of TODAY's MarketReport content only — used solely
+    as the input to the outlook prompt. Distinct from `_load_market_from_db`
+    (which serves the live route regardless of age): the outlook must only
+    ever be generated from today's market report, never a stale one, since
+    `_save_market_to_db` swallows save failures and the DB row could
+    legitimately still be yesterday's. Returns None when no row exists, or
+    the row isn't from today."""
+    from backend.api.database import async_session
+    from backend.api.models import MarketReport
+    from backend.shared.helpers.date_time_utils import INDIAN_TIMEZONE
+
+    try:
+        async with async_session() as s:
+            row = await s.get(MarketReport, 1)
+        if not row:
+            return None
+        if row.generated_at.astimezone(INDIAN_TIMEZONE).date() != timestamp_indian().date():
+            return None
+        return row.content
+    except Exception as e:
+        logger.warning(f"[DAILY-CONTENT] outlook: market report read failed: {e}")
+        return None
+
+
+async def _perform_outlook_refresh_once() -> bool:
+    """One outlook-refresh attempt — Gemini fetch (offloaded to executor)
+    + cache prime + best-effort DB persist, same shape as
+    `_perform_market_refresh_once`. Consumes today's already-generated
+    MarketReport content and recent news headlines as prompt inputs, so
+    callers must only invoke this once both have succeeded for today (see
+    `_attempt_outlook_refresh_if_ready`). Returns True on success, False
+    to signal the caller should retry."""
+    from backend.shared.helpers import genai_api
+    from backend.api.routes.news import _build_news_response_from_db
+    from backend.api.schemas import MarketOutlookResponse
+    from backend.api import cache as _cache_mod
+
+    market_content = await _todays_market_report_content()
+    if market_content is None:
+        logger.warning("[DAILY-CONTENT] outlook: today's market report not ready — will retry")
+        return False
+
+    try:
+        news_resp = await _build_news_response_from_db()
+        headlines = [it.title for it in news_resp.items[:50]]
+    except Exception as e:
+        logger.warning(f"[DAILY-CONTENT] outlook: news read failed ({e}) — proceeding with none")
+        headlines = []
+
+    try:
+        content = await _run(genai_api.get_market_outlook, market_content, headlines)
+    except Exception as e:
+        logger.error(f"[DAILY-CONTENT] outlook fetch raised: {e}")
+        return False
+    if content is None:
+        logger.warning("[DAILY-CONTENT] outlook: Gemini returned empty — will retry")
+        return False
+
+    result = MarketOutlookResponse(
+        content=content,
+        cycle_date=str(get_cycle_date(hours=0, mins=0)),
+        refreshed_at=timestamp_display(),
+    )
+    _cache_mod.put("market_outlook", result, ttl_seconds=86400)
+    try:
+        # _save_outlook_to_db already swallows every exception internally
+        # (mirrors _save_market_to_db) — this outer catch is pure
+        # defense-in-depth, matching _perform_market_refresh_once's shape.
+        await _save_outlook_to_db(result)
+    except Exception as e:
+        logger.error(f"[DAILY-CONTENT] outlook DB save raised unexpectedly: {e}")
+
+    logger.info(f"[DAILY-CONTENT] outlook refreshed for cycle {get_cycle_date(hours=0, mins=0)}")
+    return True
+
+
+async def _attempt_outlook_refresh_if_ready(market_done: bool, news_done: bool) -> bool:
+    """Returns True once the outlook already exists for today, OR once it
+    was just successfully generated this pass. Generation is attempted
+    only after BOTH market and news have succeeded this day, since the
+    outlook prompt consumes their content as input — if either isn't done
+    yet, this simply reports whatever `_outlook_needs_refresh_today` says
+    (never attempts, never silently marks itself done)."""
+    outlook_done = not await _outlook_needs_refresh_today()
+    if outlook_done or not (market_done and news_done):
+        return outlook_done
+    return await _perform_outlook_refresh_once()
 
 
 async def _daily_content_refresh_cycle() -> None:
     """Retry-every-30-min loop, hard stop at 08:00 IST — attempts whatever
-    (market / news) hasn't succeeded yet each pass. Runs every calendar
-    day, no trading-day gate (same shape as `_task_holiday_refresh`'s own
-    retry loop).
+    (market / news / outlook) hasn't succeeded yet each pass. Runs every
+    calendar day, no trading-day gate (same shape as
+    `_task_holiday_refresh`'s own retry loop). The news retention purge
+    (2-year rolling window) also runs once per pass, unconditionally —
+    it's a cheap marker check once the current year's purge has already
+    run, and gating it behind the market/news/outlook give-up logic would
+    mean it never runs at all on a day where everything else is already
+    fresh at pass 1.
 
     2026-09: no-ops entirely on dev — see `_daily_content_generation_enabled`.
-    Dev serves market/news via the loopback proxy to prod instead of ever
-    calling Gemini or truncating its own news table. Safe to spawn
+    Dev serves market/news/outlook via the loopback proxy to prod instead
+    of ever calling Gemini or truncating its own news table. Safe to spawn
     repeatedly (every 05:30 wake-up, every `_task_market` startup) since
     each call just returns immediately."""
     if not _daily_content_generation_enabled():
         logger.info(
             "[DAILY-CONTENT] dev environment (deploy_branch != main) — "
-            "generation skipped; market/news are served via loopback proxy "
-            "from prod instead (see dev_content_proxy.py)"
+            "generation skipped; market/news/outlook are served via "
+            "loopback proxy from prod instead (see dev_content_proxy.py)"
         )
         return
 
@@ -1404,7 +1584,15 @@ async def _daily_content_refresh_cycle() -> None:
         if not news_done:
             news_done = await _perform_news_refresh_once()
 
-        if market_done and news_done:
+        outlook_done = await _attempt_outlook_refresh_if_ready(market_done, news_done)
+
+        try:
+            from backend.api.routes.news import _perform_news_retention_purge_once
+            await _perform_news_retention_purge_once()
+        except Exception as e:
+            logger.error(f"[DAILY-CONTENT] news retention purge step failed: {e}")
+
+        if market_done and news_done and outlook_done:
             logger.info("[DAILY-CONTENT] cycle complete for today")
             return
 
@@ -1412,7 +1600,8 @@ async def _daily_content_refresh_cycle() -> None:
         if now_ist.hour >= 8:
             logger.warning(
                 f"[DAILY-CONTENT] give-up after 08:00 IST — "
-                f"market_done={market_done} news_done={news_done}"
+                f"market_done={market_done} news_done={news_done} "
+                f"outlook_done={outlook_done}"
             )
             return
         await asyncio.sleep(30 * 60)
@@ -1471,7 +1660,7 @@ async def _news_keepwarm_once() -> None:
     fresh = await _fetch_and_accumulate()
     # Never prime the cache with an empty result — _fetch_and_accumulate
     # returns items=[] on a DB read failure (e.g. a transient race against
-    # _perform_news_reset_once's truncate+insert), and priming that for
+    # _perform_news_daily_refresh_once's purge+insert), and priming that for
     # 360s would freeze the news feed BLANK for six minutes — the exact
     # "silently collapse to empty" failure CLAUDE.md's staleness-freeze
     # rule forbids. An empty fetch simply skips this cycle; the previous

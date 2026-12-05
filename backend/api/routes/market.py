@@ -14,7 +14,7 @@ from litestar.exceptions import HTTPException
 
 from backend.api.auth_guard import admin_guard
 from backend.api.cache import get_or_fetch
-from backend.api.schemas import MarketResponse
+from backend.api.schemas import MarketOutlookResponse, MarketResponse
 from backend.shared.helpers import genai_api
 from backend.shared.helpers.date_time_utils import (
     _segment_is_open,
@@ -141,6 +141,69 @@ async def _dev_market_content() -> MarketResponse:
         return await _dev_final_fallback()
 
 
+_OUTLOOK_UNAVAILABLE = (
+    "Market outlook has not been generated yet — check back after today's "
+    "05:30–08:00 IST content-refresh window."
+)
+
+
+async def _db_only_outlook() -> MarketOutlookResponse:
+    """DB-read-only — deliberately NO live-Gemini fallback branch (unlike
+    `_db_or_gemini`). The outlook is generated ONLY from inside
+    `background._perform_outlook_refresh_once` (the daily content-refresh
+    cycle); a live request must never trigger a real Gemini call for this
+    content. On a cold/missing row, returns a clear 'not yet generated'
+    placeholder rather than erroring."""
+    from backend.api.background import _load_outlook_from_db
+
+    cached = await _load_outlook_from_db()
+    if cached:
+        return cached
+    return MarketOutlookResponse(
+        content=_OUTLOOK_UNAVAILABLE,
+        cycle_date=str(get_cycle_date(hours=0, mins=0)),
+        refreshed_at=timestamp_display(),
+    )
+
+
+async def _dev_outlook_final_fallback() -> MarketOutlookResponse:
+    """Dev's last resort when the loopback proxy to prod has no
+    last-known-good payload yet — mirrors `_dev_final_fallback`. Serves
+    dev's own `market_outlook` DB row if one exists, however stale, and
+    NEVER calls Gemini. Always marks `stale=True, source="snapshot-fallback"`."""
+    from backend.api.background import _load_outlook_from_db
+
+    cached = await _load_outlook_from_db()
+    if cached:
+        return msgspec.structs.replace(cached, stale=True, source="snapshot-fallback")
+    return MarketOutlookResponse(
+        content=_OUTLOOK_UNAVAILABLE,
+        cycle_date=str(get_cycle_date(hours=0, mins=0)),
+        refreshed_at=timestamp_display(),
+        stale=True,
+        source="snapshot-fallback",
+    )
+
+
+async def _dev_outlook_content() -> MarketOutlookResponse:
+    """Dev-only: proxy-read prod's already-generated outlook over
+    loopback. See `backend.api.helpers.dev_content_proxy` for the
+    short-TTL + freeze-to-last-good design — same generic `fetch_from_prod`
+    helper `_dev_market_content`/`_dev_news_content` already use."""
+    from backend.api.helpers.dev_content_proxy import (
+        ProdProxyUnavailable,
+        fetch_from_prod,
+    )
+
+    try:
+        return await fetch_from_prod(
+            "/api/market/outlook", MarketOutlookResponse,
+            is_valid=lambda m: bool(m.content) and m.content != _OUTLOOK_UNAVAILABLE,
+        )
+    except ProdProxyUnavailable:
+        return await _dev_outlook_final_fallback()
+
+
 async def _compute_market_status() -> MarketStatusResponse:
     """Probe the configured market_segments for current open state. Holiday-
     aware via the shared fetch_holidays cache (per (exchange, today's date),
@@ -247,6 +310,22 @@ class MarketController(Controller):
         """Admin-only B7 preview — see `_run_market_dry_run` for the full
         design/rationale."""
         return await _run_market_dry_run()
+
+    @get("/outlook")
+    async def get_market_outlook(self) -> MarketOutlookResponse:
+        """DB-read-only — never calls Gemini from a live request. See
+        `_db_only_outlook` (prod) / `_dev_outlook_content` (dev) and
+        `background._perform_outlook_refresh_once` (the sole generator)."""
+        try:
+            if is_prod_branch():
+                return await get_or_fetch("market_outlook", _db_only_outlook, ttl_seconds=_TTL)
+            from backend.api.helpers.dev_content_proxy import TTL_SECONDS as _DEV_TTL
+            return await get_or_fetch(
+                "market_outlook_dev_proxy", _dev_outlook_content, ttl_seconds=_DEV_TTL
+            )
+        except Exception as e:
+            logger.error(f"Market outlook API error: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
 
     @get("/status")
     async def get_market_status(self) -> MarketStatusResponse:

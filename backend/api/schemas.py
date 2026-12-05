@@ -488,6 +488,21 @@ class MarketResponse(msgspec.Struct):
     source: str = "live"
 
 
+class MarketOutlookResponse(msgspec.Struct):
+    """Qualitative month-ahead market outlook/thesis — directional bias +
+    named catalysts/risks per asset class, and portfolio impact. Same
+    staleness-freeze `stale`/`source` convention as MarketResponse (see
+    its docstring). `GET /api/market/outlook` is DB-read-only — this
+    content is generated ONLY from inside the background daily
+    content-refresh cycle (`background._perform_outlook_refresh_once`),
+    never from a live request."""
+    content: str
+    cycle_date: str
+    refreshed_at: str
+    stale: bool = False
+    source: str = "live"
+
+
 # ---------------------------------------------------------------------------
 # Market news headlines
 # ---------------------------------------------------------------------------
