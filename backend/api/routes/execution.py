@@ -100,9 +100,9 @@ class ExecutionController(Controller):
 
     @get("/mode")
     async def get_mode(self) -> ExecutionModeResponse:
-        from backend.shared.helpers.utils import config, is_prod_branch
+        from backend.shared.helpers.utils import is_prod_branch, resolved_deploy_branch
 
-        branch  = config.get("deploy_branch", "dev") or "dev"
+        branch  = resolved_deploy_branch() or "dev"
         is_prod = is_prod_branch()
         mode    = _get_current_mode(is_prod)
         allowed = _PROD_MODES if is_prod else _DEV_MODES
@@ -129,10 +129,10 @@ class ExecutionController(Controller):
         POST here only validates the mode is reachable and returns the
         resulting state.
         """
-        from backend.shared.helpers.utils import config, is_prod_branch
+        from backend.shared.helpers.utils import is_prod_branch, resolved_deploy_branch
         from backend.shared.helpers.settings import get_bool, reload_cache, set_bool
 
-        branch  = config.get("deploy_branch", "dev") or "dev"
+        branch  = resolved_deploy_branch() or "dev"
         is_prod = is_prod_branch()
         allowed = _PROD_MODES if is_prod else _DEV_MODES
         target  = (data.mode or "").lower().strip()

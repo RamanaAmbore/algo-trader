@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -9,11 +10,21 @@ import yaml
 from babel.numbers import format_decimal
 
 from backend.shared.helpers.date_time_utils import timestamp_indian
+from backend.shared.helpers.ramboq_logger import get_logger
+
+logger = get_logger(__name__)
 
 
 # Repo root = backend/shared/helpers/utils.py → parent × 4
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 _CONFIG_DIR = _REPO_ROOT / "backend" / "config"
+
+# The two canonical server install roots. Checked by _branch_from_install_path()
+# below. Deliberately plain (unresolved) Path objects — they're compared
+# against the already-resolved _REPO_ROOT via Path.relative_to(), which does a
+# pure path-component comparison, not a second symlink resolution.
+_DEV_INSTALL_ROOT = Path("/opt/ramboq_dev")
+_PROD_INSTALL_ROOT = Path("/opt/ramboq")
 
 
 class CustomDict(dict):
@@ -46,14 +57,145 @@ with open(_CONFIG_DIR / 'backend_config.yaml', 'r', encoding='utf-8', errors='ig
 isd_codes = [f"{item['country']} ({item['code']})" for item in constants['isd_codes']]
 
 
+# ---------------------------------------------------------------------------
+# Deploy-branch resolution — second, independent signal (Sprint 1, D4)
+# ---------------------------------------------------------------------------
+#
+# `deploy_branch` in backend_config.yaml is a committed YAML scalar that
+# reads "main" in every commit. On the dev box it only reads "dev" because
+# of an UNCOMMITTED server-side `sed` patch applied after each deploy
+# (webhook/deploy.sh:188-191). If that patch is ever lost — a deploy.sh
+# regression, a manual server edit, a restored-but-stale config — dev
+# would silently believe it's prod: real DB, real broker connection.
+#
+# This section adds a second signal, derived from the real on-disk
+# install path (or an explicit `RAMBOQ_BRANCH` env override), and fails
+# closed — refuses to boot — the moment the two disagree on whether this
+# process is prod. Local checkouts, CI and test sandboxes carry neither
+# signal and are unaffected: they resolve from the YAML alone, exactly as
+# before this change.
+
+
+def _path_under(path: Path, root: Path) -> bool:
+    """True when `path` is `root` itself or a descendant of it."""
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _branch_from_install_path() -> str | None:
+    """
+    Resolve the branch from the real on-disk install path. Checks the dev
+    root FIRST — `/opt/ramboq_dev` is not a sub-path of `/opt/ramboq`, but
+    this ordering guards against any future rename/prefix overlap anyway.
+
+    Returns None (no signal) when the repo isn't checked out under either
+    canonical root — a local dev checkout, CI runner, or test sandbox.
+
+    Known residual: `_REPO_ROOT` is resolved via `Path(__file__).resolve()`,
+    which follows symlinks. An install directory reached only through a
+    symlink pointing somewhere other than the canonical root would resolve
+    to that somewhere-else path and return None here (no signal, not a
+    false positive) — flagged, not fixed, in this sprint.
+    """
+    if _path_under(_REPO_ROOT, _DEV_INSTALL_ROOT):
+        return "dev"
+    if _path_under(_REPO_ROOT, _PROD_INSTALL_ROOT):
+        return "main"
+    return None
+
+
+def _branch_from_env() -> str | None:
+    """
+    Explicit operator override via `RAMBOQ_BRANCH` (expected "main" or
+    "dev"). Nothing sets this today — in practice the install-path signal
+    drives `resolve_deploy_branch()` — but it lets an operator override
+    without a code change, and it takes priority over the install-path
+    signal when both are present.
+    """
+    return os.environ.get("RAMBOQ_BRANCH") or None
+
+
+def _compute_deploy_branch(yaml_value, signal):
+    """
+    Pure. Returns (resolved_branch, mismatch).
+
+    No signal → trust the YAML value verbatim (today's exact behavior).
+    Signal present and it agrees with the YAML on prod-ness ("main" vs.
+    not-"main") → trust the YAML value verbatim (preserves the exact
+    string, e.g. a non-"main" branch name like "workshop").
+    Signal present and it disagrees with the YAML on prod-ness → a real,
+    confirmed mismatch. Resolved falls back to the signal and
+    mismatch=True, so the caller logs and refuses to boot (OD-3) rather
+    than silently trusting the YAML alone.
+    """
+    if signal is None:
+        return (yaml_value, False)
+    yaml_is_main = (yaml_value == "main")
+    signal_is_main = (signal == "main")
+    if yaml_is_main != signal_is_main:
+        return (signal, True)
+    return (yaml_value, False)
+
+
+def resolve_deploy_branch() -> str:
+    """
+    Resolve the branch this process is running as, combining the
+    committed YAML scalar with the second, independent signal above.
+
+    OD-3 (operator decision): on a confirmed disagreement this logs
+    CRITICAL, prints to stderr (visible even before the async logger has
+    flushed anything, which matters during early boot), and RAISES —
+    the process refuses to boot rather than silently falling back to
+    "dev" and continuing in a degraded-but-running state.
+    """
+    signal = _branch_from_env() or _branch_from_install_path()
+    yaml_value = config.get("deploy_branch")
+    resolved, mismatch = _compute_deploy_branch(yaml_value, signal)
+    if mismatch:
+        msg = f"[BRANCH-MISMATCH] yaml={yaml_value!r} signal={signal!r}"
+        try:
+            logger.critical(msg)
+        except Exception:
+            pass
+        print(msg, file=sys.stderr)
+        raise RuntimeError(
+            f"[BRANCH-MISMATCH] refusing to boot: yaml={yaml_value!r} signal={signal!r}"
+        )
+    return resolved
+
+
+# Computed once, at import time — never re-evaluated per call. Read it via
+# resolved_deploy_branch() (a call-time accessor), never via
+# `from ... import _RESOLVED_DEPLOY_BRANCH` (which would copy the value at
+# import time and go stale under test monkeypatching).
+_RESOLVED_DEPLOY_BRANCH = resolve_deploy_branch()
+
+
+def resolved_deploy_branch() -> str:
+    """
+    Cheap, call-time read of the branch resolved once at import by
+    `resolve_deploy_branch()`. This is the SSOT every branch-gating call
+    site should read instead of re-deriving its own copy of
+    `config.get("deploy_branch")`.
+    """
+    return _RESOLVED_DEPLOY_BRANCH
+
+
 def is_prod_branch() -> bool:
     """
     True on the main (prod) branch, False on any dev branch. This is the
     hard outer gate for mode 2 vs mode 3 — on non-main every broker-
     hitting action writes mode='paper' regardless of any DB flag; on
     main the `execution.paper_trading_mode` master toggle decides.
+
+    Reads the branch resolved once at import by `resolve_deploy_branch()`
+    (env override, or the real on-disk install path, cross-checked against
+    the committed YAML scalar) — not a live re-read of the YAML alone.
     """
-    return config.get("deploy_branch") == "main"
+    return resolved_deploy_branch() == "main"
 
 
 def is_engine_idle() -> bool:
@@ -71,7 +213,7 @@ def is_engine_idle() -> bool:
     Prod (main branch) always returns False so prod is unaffected —
     market data flows continuously as before.
     """
-    if config.get("deploy_branch") == "main":
+    if is_prod_branch():
         return False
 
     # Sim / replay drivers running mean the operator is actively

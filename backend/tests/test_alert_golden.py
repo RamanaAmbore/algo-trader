@@ -914,7 +914,7 @@ async def test_breach_dispatch_default_group_golden_round_trip(monkeypatch):
     import backend.shared.helpers.alert_utils as au
     import backend.shared.helpers.mail_utils as mu
 
-    monkeypatch.setattr(events, "config", {"deploy_branch": "main"})
+    monkeypatch.setattr(u, "_RESOLVED_DEPLOY_BRANCH", "main")
     monkeypatch.setattr(events, "is_enabled", lambda cap: True)
     monkeypatch.setattr(events, "_log_event", AsyncMock())
     monkeypatch.setattr(u, "is_enabled", lambda cap: True)
@@ -987,7 +987,7 @@ async def test_breach_dispatch_custom_message_channel_golden_round_trip(monkeypa
     import backend.shared.helpers.alert_utils as au
     import backend.shared.helpers.mail_utils as mu
 
-    monkeypatch.setattr(events, "config", {"deploy_branch": "main"})
+    monkeypatch.setattr(u, "_RESOLVED_DEPLOY_BRANCH", "main")
     monkeypatch.setattr(events, "is_enabled", lambda cap: True)
     monkeypatch.setattr(events, "_log_event", AsyncMock())
     monkeypatch.setattr(u, "is_enabled", lambda cap: True)

@@ -58,15 +58,21 @@ def _mock_async_client_factory(handler):
 def test_daily_content_generation_enabled_on_main(monkeypatch):
     from backend.api import background
     monkeypatch.setitem(shared_utils.config, "deploy_branch", "main")
+    # `is_prod_branch()` (Sprint 1 D4) reads the branch resolved once at
+    # import, not a live re-read of `config` — patch the resolved cache
+    # too so this test still controls what it claims to.
+    monkeypatch.setattr(shared_utils, "_RESOLVED_DEPLOY_BRANCH", "main")
     assert background._daily_content_generation_enabled() is True
 
 
 def test_daily_content_generation_disabled_on_dev_branch(monkeypatch):
     from backend.api import background
     monkeypatch.setitem(shared_utils.config, "deploy_branch", "workshop")
+    monkeypatch.setattr(shared_utils, "_RESOLVED_DEPLOY_BRANCH", "workshop")
     assert background._daily_content_generation_enabled() is False
 
     monkeypatch.setitem(shared_utils.config, "deploy_branch", "dev")
+    monkeypatch.setattr(shared_utils, "_RESOLVED_DEPLOY_BRANCH", "dev")
     assert background._daily_content_generation_enabled() is False
 
 
@@ -78,6 +84,7 @@ async def test_daily_content_refresh_cycle_noop_on_dev(monkeypatch):
     from backend.api import background
 
     monkeypatch.setitem(shared_utils.config, "deploy_branch", "dev")
+    monkeypatch.setattr(shared_utils, "_RESOLVED_DEPLOY_BRANCH", "dev")
 
     async def _boom():
         raise AssertionError("must not be called on dev")
@@ -96,6 +103,7 @@ async def test_daily_content_refresh_cycle_runs_on_prod(monkeypatch):
     from backend.api import background
 
     monkeypatch.setitem(shared_utils.config, "deploy_branch", "main")
+    monkeypatch.setattr(shared_utils, "_RESOLVED_DEPLOY_BRANCH", "main")
 
     calls = {"market": 0, "news": 0}
 
@@ -151,6 +159,7 @@ async def test_news_keepwarm_once_noop_on_dev(monkeypatch):
     import backend.api.routes.news as news_mod
 
     monkeypatch.setitem(shared_utils.config, "deploy_branch", "dev")
+    monkeypatch.setattr(shared_utils, "_RESOLVED_DEPLOY_BRANCH", "dev")
 
     async def _boom():
         raise AssertionError("must not fetch RSS on dev")
@@ -166,6 +175,7 @@ async def test_news_keepwarm_once_runs_on_prod(monkeypatch):
     import backend.api.routes.news as news_mod
 
     monkeypatch.setitem(shared_utils.config, "deploy_branch", "main")
+    monkeypatch.setattr(shared_utils, "_RESOLVED_DEPLOY_BRANCH", "main")
 
     calls = {"n": 0}
 

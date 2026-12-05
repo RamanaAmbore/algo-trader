@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from backend.shared.helpers.ramboq_logger import get_logger
-from backend.shared.helpers.utils import config, is_enabled
+from backend.shared.helpers.utils import is_enabled, resolved_deploy_branch
 
 logger = get_logger(__name__)
 
@@ -524,7 +524,7 @@ async def dispatch(agent, eval_result, broadcast_fn=None, sim_mode: bool = False
 
     from backend.shared.helpers.date_time_utils import timestamp_display
 
-    branch = config.get("deploy_branch", "main")
+    branch = resolved_deploy_branch()
     branch_tag = f" [{branch}]" if branch != "main" else ""
     sim_tag    = "SIMULATOR " if sim_mode else ""
     ist_display = timestamp_display()

@@ -12,21 +12,29 @@ The deploy_branch in backend_config.yaml determines which DB to use.
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
-from backend.shared.helpers.utils import config, secrets
+from backend.shared.helpers.utils import config, is_prod_branch, secrets
 from backend.shared.helpers.ramboq_logger import get_logger
 
 logger = get_logger(__name__)
 
 
 def _build_url() -> str:
-    """Build the PostgreSQL URL from secrets.yaml + deploy_branch."""
+    """
+    Build the PostgreSQL URL from secrets.yaml + the resolved deploy branch.
+
+    Uses `is_prod_branch()` (resolved once at `backend.shared.helpers.utils`
+    import time from the committed YAML scalar cross-checked against the
+    real on-disk install path / an explicit env override) rather than a raw
+    `config.get("deploy_branch")` read — this is the exact scenario Sprint 1
+    (D4) exists to protect: a lost server-side branch patch must never
+    silently point dev at the prod database.
+    """
     user     = secrets.get("db_user", "rambo_admin")
     password = secrets.get("db_password", "")
     host     = secrets.get("db_host", "localhost")
     port     = secrets.get("db_port", 5432)
 
-    branch  = config.get("deploy_branch", "dev")
-    db_name = "ramboq" if branch == "main" else "ramboq_dev"
+    db_name = "ramboq" if is_prod_branch() else "ramboq_dev"
 
     url = f"postgresql+asyncpg://{user}:{password}@{host}:{port}/{db_name}"
     logger.info(f"Database: PostgreSQL → {db_name} on {host}:{port}")

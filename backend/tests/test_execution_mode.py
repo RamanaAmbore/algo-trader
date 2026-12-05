@@ -50,8 +50,9 @@ class TestGetMode:
         """Dev branch always returns 'paper'; allowed_modes = [sim, replay, paper]."""
         from backend.api.routes.execution import _get_current_mode
 
-        # Patch at the module where is_prod_branch is defined (it's imported
-        # lazily inside _get_current_mode via `from ... import`).
+        # `is_prod` is passed explicitly here, so `_get_current_mode` never
+        # touches is_prod_branch()/config at all — this patch is a no-op
+        # kept for documentation of the scenario being exercised.
         with patch("backend.shared.helpers.utils.config",
                    {"deploy_branch": "dev"}), \
              patch("backend.shared.helpers.settings._CACHE",
@@ -136,13 +137,14 @@ class TestSetMode:
         controller = ExecutionController.__new__(ExecutionController)
         req = ExecutionModeRequest(mode="garbage")
 
-        # is_prod_branch reads from backend.shared.helpers.utils.config;
-        # patch the dict so the branch check sees "main".
-        # Call the underlying function directly (Litestar wraps methods into
-        # route handler objects; the raw coroutine lives at fn.__func__).
+        # is_prod_branch() now reads the branch resolved once at import
+        # (Sprint 1 D4 — a second signal cross-checks the YAML scalar), so
+        # patching the raw `config` dict alone no longer flips it; the
+        # resolved cache must be patched too.
         set_mode_fn = ExecutionController.set_mode.fn
         with patch("backend.shared.helpers.utils.config",
-                   {"deploy_branch": "main"}):
+                   {"deploy_branch": "main"}), \
+             patch("backend.shared.helpers.utils._RESOLVED_DEPLOY_BRANCH", "main"):
 
             with pytest.raises(HTTPException) as exc_info:
                 await set_mode_fn(controller, req)
@@ -162,6 +164,7 @@ class TestSetMode:
         get_mode_fn = ExecutionController.get_mode.fn
         with patch("backend.shared.helpers.utils.config",
                    {"deploy_branch": "dev"}), \
+             patch("backend.shared.helpers.utils._RESOLVED_DEPLOY_BRANCH", "dev"), \
              patch("backend.api.routes.execution._get_current_mode",
                    return_value="paper"):
 
@@ -210,6 +213,7 @@ class TestSetModeLiveRefactorRegression:
 
         with patch("backend.shared.helpers.utils.config",
                    {"deploy_branch": "main"}), \
+             patch("backend.shared.helpers.utils._RESOLVED_DEPLOY_BRANCH", "main"), \
              patch("backend.shared.helpers.settings.set_bool", set_bool_mock), \
              patch("backend.shared.helpers.settings.reload_cache", reload_cache_mock), \
              patch("backend.api.routes.execution._stop_drivers", stop_drivers_mock), \

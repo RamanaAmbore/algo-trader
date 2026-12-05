@@ -17,6 +17,14 @@ ExecStart=/bin/bash -c 'source /opt/ramboq/venv/bin/activate && \
 Restart=always
 RestartSec=5
 Environment=RAMBOQ_LOG_PREFIX=api_
+# Sprint 1 (D4) — explicit second branch-detection signal, belt-and-braces
+# alongside the real /opt/ramboq install-path check in
+# backend/shared/helpers/utils.py. NOTE: this in-repo unit file is NOT
+# auto-synced to the live systemd unit by deploy.sh (only
+# ramboq_conn.service is) — taking effect on the server requires an
+# operator to manually copy this file to /etc/systemd/system/ and run
+# `systemctl daemon-reload` + a restart.
+Environment=RAMBOQ_BRANCH=main
 
 [Install]
 WantedBy=multi-user.target

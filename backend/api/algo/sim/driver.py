@@ -42,7 +42,7 @@ import pandas as pd
 import yaml
 
 from backend.shared.helpers.ramboq_logger import get_logger
-from backend.shared.helpers.utils import config
+from backend.shared.helpers.utils import resolved_deploy_branch
 
 logger = get_logger(__name__)
 
@@ -153,7 +153,7 @@ def assert_enabled() -> None:
     from backend.shared.helpers.utils import is_enabled
     if is_enabled("simulator"):
         return
-    branch = config.get("deploy_branch", "dev")
+    branch = resolved_deploy_branch()
     section = "cap_in_prod" if branch == "main" else "cap_in_dev"
     raise SimGuardError(
         f"Market simulator is disabled. Set {section}.simulator: True in "

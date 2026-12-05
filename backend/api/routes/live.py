@@ -33,10 +33,10 @@ class LiveController(Controller):
 
     @get("/status")
     async def status(self) -> LiveStatus:
-        from backend.shared.helpers.utils import config, is_prod_branch
+        from backend.shared.helpers.utils import is_prod_branch, resolved_deploy_branch
         from backend.shared.helpers.settings import get_bool
 
-        branch = config.get("deploy_branch", "dev") or "dev"
+        branch = resolved_deploy_branch() or "dev"
         is_prod = is_prod_branch()
 
         paper_trading_mode = get_bool("execution.paper_trading_mode", False)

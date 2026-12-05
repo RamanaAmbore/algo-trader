@@ -78,8 +78,8 @@ class ReplayDriver:
         from backend.shared.helpers.utils import is_enabled
 
         if not is_enabled("replay"):
-            from backend.shared.helpers.utils import config
-            branch = config.get("deploy_branch", "dev")
+            from backend.shared.helpers.utils import resolved_deploy_branch
+            branch = resolved_deploy_branch()
             section = "cap_in_prod" if branch == "main" else "cap_in_dev"
             raise RuntimeError(
                 f"Replay is disabled. Set {section}.replay: True "
