@@ -89,7 +89,25 @@ const _ALGO_ROWS = [
     created_at: '2026-09-30T04:10:00', broker_order_id: _LIVE_BROKER_ORDER_ID },
 ];
 
+// Sprint 2 (dev order-mutation lockdown) addendum — forces the
+// resolved branch to 'main' so a Cancel-button click (the third test
+// below, and `mockOrdersEndpoints` for any future one) is
+// deterministically enabled, independent of how fast the real
+// (otherwise-unmocked) `/api/charts/paper-status` fetch resolves
+// against the real dev backend this suite proxies to. See
+// `dev_order_mutation_lockdown.spec.js` for the actual branch-gating
+// coverage this spec is NOT testing.
+function mockProdBranch(page) {
+  return page.route('**/api/charts/paper-status', (route) => {
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ enabled: true, open_order_count: 0, branch: 'main' }),
+    });
+  });
+}
+
 async function mockOrdersEndpoints(page) {
+  await mockProdBranch(page);
   await page.route('**/api/orders/**', async (route) => {
     const req = route.request();
     if (req.method() !== 'GET') { await route.continue(); return; }
@@ -183,6 +201,7 @@ test.describe('OrderBook — Cancel stale-broker-id guard (plan item 3)', () => 
     // exact shape a real cancel-and-replace produces between polls.
     let _algoCallCount = 0;
     let _deleteCalled = false;
+    await mockProdBranch(page);
     await page.route('**/api/orders/**', async (route) => {
       const req = route.request();
       const url = req.url();

@@ -37,7 +37,7 @@
    *                   is empty (including on a failed fetch, since `_err`
    *                   does not populate `_chases`).
    */
-  import { onMount, onDestroy, untrack } from 'svelte';
+  import { onMount, onDestroy, untrack, getContext } from 'svelte';
   import { fetchActiveChases, fetchAlgoOrdersRecent, killChase, reconcileAlgoOrders } from '$lib/api';
   import { priceFmt } from '$lib/format';
   import { formatSymbol } from '$lib/data/decomposeSymbol';
@@ -443,6 +443,25 @@
     return 'cc-mode';
   }
 
+  // ── Dev cannot kill a live broker order (Sprint 2) ────────────────────
+  // `(algo)/+layout.svelte` sets this context from `paperStatus.branch`
+  // (the resolved deploy branch, 'main' on prod). Dev and prod share the
+  // SAME real broker session via conn_service — see CLAUDE.md's
+  // broker-isolation note — so an admin on dev could otherwise kill a
+  // genuinely live prod chase. Narrower than OrderBook.svelte's
+  // Modify/Cancel lock: ONLY a `mode === 'live'` row reaches a real
+  // broker.cancel_order call (see `orders.py:_rco_kill_refuse_live_on_
+  // dev`) — paper/sim/shadow/replay kills never touch the real broker
+  // regardless of branch, so they stay enabled on dev. The real guard
+  // is the backend 403; this disable is UX only.
+  const _algoStatus = getContext('algoStatus');
+  const DEV_LIVE_KILL_TOOLTIP = 'Live orders are managed from prod';
+
+  function _devLiveKillLocked(/** @type {any} */ row) {
+    const branch = _algoStatus?.branch;
+    return row?.mode === 'live' && branch != null && branch !== 'main';
+  }
+
   // Per-second clock for next_attempt_at countdown. Updates every 1s
   // so the "next re-quote in Xs" display ticks down live between 3s polls.
   let _nowSec = $state(Math.floor(Date.now() / 1000));
@@ -611,10 +630,12 @@
         {/if}
         <span class="cc-col cc-col-actions">
             <button type="button" class="cc-kill"
-              disabled={_killing.has(row.id)}
-              title={row.child_order_ids && row.child_order_ids.length
-                ? `Cancel this chase + ${row.child_order_ids.length} auto-attached child order${row.child_order_ids.length === 1 ? '' : 's'}.`
-                : 'Cancel this chase'}
+              disabled={_killing.has(row.id) || _devLiveKillLocked(row)}
+              title={_devLiveKillLocked(row)
+                ? DEV_LIVE_KILL_TOOLTIP
+                : (row.child_order_ids && row.child_order_ids.length
+                    ? `Cancel this chase + ${row.child_order_ids.length} auto-attached child order${row.child_order_ids.length === 1 ? '' : 's'}.`
+                    : 'Cancel this chase')}
               onclick={() => _kill(row)}>
               {_killing.has(row.id) ? '…' : 'Kill'}
             </button>

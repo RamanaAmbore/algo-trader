@@ -56,7 +56,7 @@ from backend.api.schemas import (
 from backend.brokers.connections import Connections
 from backend.shared.helpers.date_time_utils import timestamp_display
 from backend.shared.helpers.ramboq_logger import get_logger
-from backend.shared.helpers.utils import mask_account, mask_account_in_text, secrets
+from backend.shared.helpers.utils import is_prod_branch, mask_account, mask_account_in_text, secrets
 
 logger = get_logger(__name__)
 
@@ -112,6 +112,35 @@ from backend.api.routes.orders_postback import (  # noqa: E402
 )
 
 import time as _time  # used by _postback_broadcast_fanout for ts fields
+
+
+def _refuse_broker_mutation_on_dev(what: str) -> None:
+    """Refuse a real-broker-order mutation on dev — dev shares prod's
+    live broker session via conn_service (CLAUDE.md's broker-isolation
+    note: "Dev (`/opt/ramboq_dev`) and prod (`/opt/ramboq`) share the
+    SAME real broker connection"). Without this guard, an admin logged
+    into dev.ramboq.com, holding a real broker order id, could modify
+    (including resize), cancel, or kill a genuinely live order on
+    prod's real account.
+
+    Raises `HTTPException(403, ...)` on every non-prod branch
+    (`is_prod_branch()` is the Sprint 1 fail-closed resolver — see
+    `backend/shared/helpers/utils.py:resolve_deploy_branch`); a no-op
+    on prod. Callers that must scope this to a single mode (e.g.
+    `kill_chase`'s live-only branch, which must keep allowing a
+    paper/sim/shadow/replay kill on dev) check that condition at the
+    call site before calling this helper — it unconditionally refuses
+    whenever it is actually called.
+    """
+    if is_prod_branch():
+        return
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            f"Broker order {what} is disabled on dev — "
+            "dev shares prod's live broker session"
+        ),
+    )
 
 
 # ── Chase-reconcile helpers (extracted from list_active_chases, reconcile_algo_orders, retry_template) ─
@@ -955,6 +984,23 @@ async def _rco_kill_paper_mode(row) -> str:
         return f"paper cancel failed: {e}"
 
 
+def _rco_kill_refuse_live_on_dev(row) -> None:
+    """kill_chase's narrower dev-lockdown guard — refuse ONLY the
+    live-mode branch (the one that reaches a real broker.cancel_order
+    call via `_rco_kill_live_mode`). Paper/sim/shadow/replay kills never
+    touch the real broker regardless of branch, so they stay allowed on
+    dev — deliberately narrower than `_refuse_broker_mutation_on_dev`'s
+    unconditional use in modify_order/cancel_order/cancel_all_orders,
+    which ALWAYS target a real broker order by construction. Extracted
+    to its own function (rather than inlined in kill_chase) so the two
+    extra decision points this check adds (the `if` and the `or` inside
+    `row.mode or ""`) don't push kill_chase's own cyclomatic complexity
+    past the radon D-grade gate.
+    """
+    if (row.mode or "").lower() == "live":
+        _refuse_broker_mutation_on_dev("kill")
+
+
 async def _rco_kill_live_mode(row) -> str:
     """Cancel a live-mode chase row at the broker. Returns error string on
     failure, empty string on success. Marks the broker_order_id as killed
@@ -1766,6 +1812,8 @@ class OrdersController(Controller):
             if row.status not in _KILL_RETRYABLE_STATUSES:
                 return _rco_kill_already_terminal_response(row.status)
 
+            _rco_kill_refuse_live_on_dev(row)
+
             was_cancel_failed = row.status == "CANCEL_FAILED"
 
             # Mark the kill intent at the ALGO-ORDER level first, before
@@ -2404,6 +2452,7 @@ class OrdersController(Controller):
         if not is_admin_request(request):
             raise HTTPException(status_code=403,
                 detail="Admin access required to modify orders.")
+        _refuse_broker_mutation_on_dev("modification")
         broker = _broker_for(data.account)
         masked = mask_account(data.account)
         # 2026-10 fix: ModifyOrderRequest carries no exchange/tradingsymbol,
@@ -2623,6 +2672,7 @@ class OrdersController(Controller):
         if not is_admin_request(request):
             raise HTTPException(status_code=403,
                 detail="Admin access required to cancel orders.")
+        _refuse_broker_mutation_on_dev("cancellation")
         broker = _broker_for(account)
         masked = mask_account(account)
         try:
@@ -2688,6 +2738,7 @@ class OrdersController(Controller):
         if not is_admin_request(request):
             raise HTTPException(status_code=403,
                 detail="Admin access required to cancel orders.")
+        _refuse_broker_mutation_on_dev("cancellation")
 
         from backend.api.algo.actions_live import cancel_all_orders_scoped
 

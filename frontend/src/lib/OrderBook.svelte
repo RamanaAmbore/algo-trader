@@ -42,7 +42,7 @@
    *                    GTT, regardless of origin" concept). Only THIS
    *                    card's chip/card-grid presentation of it is gone.
    */
-  import { onMount, onDestroy, untrack } from 'svelte';
+  import { onMount, onDestroy, untrack, getContext } from 'svelte';
   import { visibleInterval, formatDualTz } from '$lib/stores';
   import { fetchAlgoOrdersRecent, cancelOrder, reconcileSingleOrder, fetchOrderEventsById } from '$lib/api';
   import { ordersStore } from '$lib/data/marketDataStores.svelte.js';
@@ -333,6 +333,28 @@
     return (st === 'OPEN' || st === 'TRIGGER PENDING' || st === 'TRIGGER_PENDING') && o?._rowOrigin === 'broker';
   }
 
+  // ── Dev cannot mutate a live broker order (Sprint 2) ──────────────────
+  // `+layout.svelte` sets this context from `paperStatus.branch` (the
+  // resolved deploy branch, 'main' on prod). Dev and prod share the
+  // SAME real broker session via conn_service — see CLAUDE.md's
+  // broker-isolation note — so an admin on dev holding a real broker
+  // order id could otherwise modify/cancel a genuinely live prod order.
+  // The real guard is the backend 403 (`orders.py:_refuse_broker_
+  // mutation_on_dev`); this disable is UX only.
+  const _algoStatus = getContext('algoStatus');
+  const DEV_LIVE_MUTATION_TOOLTIP = 'Live orders are managed from prod';
+
+  /** Every row reaching Modify/Cancel here is, by construction, a REAL
+   *  broker order — `_isOpenBroker` requires `_rowOrigin === 'broker'`,
+   *  and a paper/sim/shadow/replay fill never reaches the real broker
+   *  order book in the first place, so it can never carry that flag.
+   *  On any branch other than prod ('main'), these buttons therefore
+   *  always target a live order on prod's real account. */
+  function _devLiveMutationLocked() {
+    const branch = _algoStatus?.branch;
+    return branch != null && branch !== 'main';
+  }
+
   /** Returns true when the order is in-flight and reconciling is meaningful.
    *  Excludes drafts (2026-10 round 2) — a draft row's status is always
    *  'OPEN' but it never reached a broker, so `reconcileSingleOrder`
@@ -396,7 +418,17 @@
       await cancelOrder(o.order_id, o.account, o.variety || 'regular');
       await _loadOrders({ force: true });
     } catch (e) {
-      _cancelErr = /** @type {any} */ (e)?.message || 'cancel failed';
+      // A toast, not just the in-card `_cancelErr` banner — the banner
+      // clears itself after 3s and this button's disabled state (see
+      // `_devLiveMutationLocked` above) is normally the backstop, but a
+      // stale UI read could still reach the backend 403 (e.g. the
+      // branch resolved to dev between render and click). `fullMessage`
+      // (api.js's untruncated detail, mirrors ChaseCard._kill()'s own
+      // use of it) carries the real reason text; `message` is a
+      // 32-char-trimmed fallback that can cut off mid-word.
+      const _msg = /** @type {any} */ (e)?.fullMessage || /** @type {any} */ (e)?.message || 'cancel failed';
+      _cancelErr = _msg;
+      toast.error(_msg);
       setTimeout(() => { _cancelErr = ''; }, 3000);
     } finally {
       const next = new Set(_cancelling);
@@ -586,9 +618,11 @@
           {#snippet actions(ord)}
             <div class="lp-oc-actions" role="group" aria-label="Order actions">
               {#if _isOpenBroker(ord)}
+                {@const _locked = _devLiveMutationLocked()}
                 <button type="button" class="lp-oc-btn lp-oc-modify"
-                  title="Modify order"
+                  title={_locked ? DEV_LIVE_MUTATION_TOOLTIP : 'Modify order'}
                   aria-label="Modify"
+                  disabled={_locked}
                   onclick={(e) => { e.stopPropagation(); _requestModify(ord, e.currentTarget?.closest('.ob-scroll')); }}>
                   <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <path d="M11.5 2.5l2 2L5 13H3v-2L11.5 2.5z" stroke="currentColor" stroke-width="1.6"
@@ -596,9 +630,9 @@
                   </svg>
                 </button>
                 <button type="button" class="lp-oc-btn lp-oc-cancel"
-                  title="Cancel order"
+                  title={_locked ? DEV_LIVE_MUTATION_TOOLTIP : 'Cancel order'}
                   aria-label="Cancel"
-                  disabled={_cancelling.has(_oKey)}
+                  disabled={_cancelling.has(_oKey) || _locked}
                   onclick={(e) => { e.stopPropagation(); _cancelRow(ord); }}>
                   <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.8"
@@ -763,6 +797,14 @@
     min-height: 0;
     padding: 0.4rem 0.2rem;
   }
+
+  /* Inline Cancel/Modify/Reconcile action buttons rendered via OrderCard's
+     `actions` snippet above — Svelte's scoped CSS only reaches elements
+     a component itself renders, so LogPanel.svelte's own `.lp-oc-btn`
+     rules (where these classes were first styled) do NOT apply here.
+     Only the disabled-state rule is needed on this surface: the dev
+     live-order-mutation lock (Sprint 2) must render visibly greyed. */
+  .lp-oc-btn:disabled { opacity: var(--btn-disabled-opacity); cursor: not-allowed; }
 
   .ob-scroll :global(.oc-book-grid) {
     display: grid;

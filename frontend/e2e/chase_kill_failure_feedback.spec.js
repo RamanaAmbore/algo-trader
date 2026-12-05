@@ -29,6 +29,30 @@ import { loginAsAdmin } from './fixtures/auth.js';
 
 test.setTimeout(60000);
 
+/**
+ * Sprint 2 (dev order-mutation lockdown) addendum — this spec exercises
+ * kill-FAILURE feedback, not branch gating, so it must not be at the
+ * mercy of how fast the real (unmocked) `/api/charts/paper-status`
+ * fetch resolves against the real dev backend this suite proxies to.
+ * Without this mock, these mode='live' rows' Kill buttons would be
+ * disabled (and unclickable) once that fetch resolves to the real
+ * 'dev' branch — a race that happened to resolve in this spec's favor
+ * before the fix (confirmed via direct timing diagnostics: the real
+ * fetch can land well inside this test's own ~2s runtime), making it
+ * a ticking flake, not a reliably-passing test. Forcing branch='main'
+ * here keeps Kill unconditionally enabled so only the failure-feedback
+ * mechanism itself is under test. See `dev_order_mutation_lockdown.spec.js`
+ * for the actual branch-gating coverage.
+ */
+function mockProdBranch(page) {
+  return page.route('**/api/charts/paper-status', (route) => {
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ enabled: true, open_order_count: 0, branch: 'main' }),
+    });
+  });
+}
+
 function mockChaseActive(page, chaseRow) {
   return page.route('**/api/orders/**', async (route) => {
     const req = route.request();
@@ -71,6 +95,7 @@ test.describe('Chase Kill failure feedback', () => {
       attempts: 2, status: 'OPEN', next_attempt_at: nowSec + 12,
       mode: 'live', child_order_ids: [],
     };
+    await mockProdBranch(page);
     await mockChaseActive(page, chaseRow);
 
     await page.route('**/api/orders/chases/9101/kill', async (route) => {
@@ -122,6 +147,7 @@ test.describe('Chase Kill failure feedback', () => {
       attempts: 4, status: 'OPEN', next_attempt_at: nowSec + 8,
       mode: 'live', child_order_ids: [],
     };
+    await mockProdBranch(page);
     await mockChaseActive(page, chaseRow);
 
     await page.route('**/api/orders/chases/9102/kill', async (route) => {

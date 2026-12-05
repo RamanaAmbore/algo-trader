@@ -57,6 +57,19 @@ function brokerRow(overrides = {}) {
  *  isn't flaky on whatever a real backend would do with a fixture-only
  *  order id. */
 async function mockOrderBookPage(page, { rows, aggregateEvents = [], eventsById = {}, algoRows = [] }) {
+  // Sprint 2 (dev order-mutation lockdown) addendum — forces the
+  // resolved branch to 'main' so the Modify/Cancel buttons this spec
+  // clicks are deterministically enabled, independent of how fast the
+  // real (otherwise-unmocked) `/api/charts/paper-status` fetch resolves
+  // against the real dev backend this suite proxies to. See
+  // `dev_order_mutation_lockdown.spec.js` for the actual branch-gating
+  // coverage this spec is NOT testing.
+  await page.route('**/api/charts/paper-status', (route) => {
+    route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({ enabled: true, open_order_count: 0, branch: 'main' }),
+    });
+  });
   await page.route('**/api/orders/**', async (route) => {
     const req = route.request();
     const url = req.url();
