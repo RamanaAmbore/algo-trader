@@ -156,7 +156,12 @@ async def test_dispatch_includes_branch_tag():
 
 @pytest.mark.asyncio
 async def test_dispatch_includes_simulator_banner():
-    """dispatch() includes simulator warning when sim_mode=True."""
+    """dispatch() includes simulator warning when sim_mode=True.
+
+    2026-12-05 email-consistency fix — this now reuses the exact same
+    dark-theme sim banner `_email_message()` itself uses
+    (`alert_utils._sim_banner_html()`, `#3a1010`/`#f87171`), replacing
+    its own former plain-white/light-red (`#fde4e4`) banner."""
     from backend.api.algo.events import _build_dispatch_email_body
 
     html = _build_dispatch_email_body(
@@ -169,7 +174,7 @@ async def test_dispatch_includes_simulator_banner():
         sim_mode=True
     )
     assert "SIMULATOR" in html
-    assert "#fde4e4" in html  # red background
+    assert "#3a1010" in html  # shared dark-theme red banner background
 
 
 @pytest.mark.asyncio
@@ -234,7 +239,12 @@ async def test_build_dispatch_email_body_main_branch():
 
 @pytest.mark.asyncio
 async def test_build_dispatch_email_body_dev_branch():
-    """Email for dev branch includes branch banner."""
+    """Email for dev branch includes branch banner.
+
+    2026-12-05 email-consistency fix — reuses the shared dark-theme
+    branch banner (`alert_utils._branch_banner_html()`,
+    `#3a2c10`/`#fbbf24`), replacing the former plain-white/light-amber
+    (`#fef3c7`) banner."""
     from backend.api.algo.events import _build_dispatch_email_body
 
     html = _build_dispatch_email_body(
@@ -247,7 +257,7 @@ async def test_build_dispatch_email_body_dev_branch():
         sim_mode=False
     )
     assert "[dev]" in html
-    assert "#fef3c7" in html  # yellow background
+    assert "#3a2c10" in html  # shared dark-theme amber branch banner background
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -676,7 +686,12 @@ async def test_dispatch_groups_messageless_channels_into_one_record():
     # "Agent: X | ts" shape and carries a real timestamp (not frozen
     # in this test file), so only the shape is checked.
     assert extra["email_subject"].startswith("Agent: Test Agent | ")
-    assert "<p><b>Condition:</b> pnl > 1000</p>" in extra["email_body"]
+    # 2026-12-05 email-consistency fix — "Condition:" is now coloured
+    # (shared muted-text token) and `email_body` is INNER content only
+    # (no `<html><body>`; wrapping happens once, centrally, in
+    # `event_agents._send_channel`).
+    assert "<p><b style='color:#a3b9d0'>Condition:</b> pnl > 1000</p>" in extra["email_body"]
+    assert "<html>" not in extra["email_body"] and "<body" not in extra["email_body"]
     assert extra["sim_mode"] is False
 
 

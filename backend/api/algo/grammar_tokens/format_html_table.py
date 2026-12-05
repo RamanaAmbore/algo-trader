@@ -26,7 +26,18 @@ from backend.shared.helpers.alert_utils import (
 
 def _html_table(headers, rows):
     """Render a list of string-tuple rows as an HTML table for email,
-    styled in the algo dark palette."""
+    styled in the algo dark palette.
+
+    2026-12-05 email-consistency fix — `rows` entries may now ALSO be a
+    plain `str`: a pre-rendered, full `<tr>...colspan...</tr>` sub-row
+    (e.g. `_email_expiry_detail_subrow`/`_email_underlying_subrow` in
+    `alert_utils.py`'s `_email_alert_body`), inserted verbatim and NOT
+    counted toward the even/odd alternation below — a detail sub-row
+    sits between two real data rows and must never shift which stripe
+    the NEXT data row gets. This is the minimal extension needed so
+    `_email_alert_body` can build its whole table through this one
+    function instead of maintaining a second, parallel table-building
+    implementation with its own (now-removed) per-rule-kind row tints."""
     # white-space:normal + word-break + overflow-wrap (not nowrap) — some
     # mail-client HTML sanitizers force table-layout:fixed and strip
     # overflow:hidden, which locks column widths regardless of content;
@@ -67,11 +78,16 @@ def _html_table(headers, rows):
 
     header_cells = "".join(f"<th style='{th_style}'>{h}</th>" for h in headers)
     row_html = ""
-    for i, row in enumerate(rows):
+    alt_idx = 0  # only real data rows advance this — see docstring
+    for row in rows:
+        if isinstance(row, str):
+            row_html += row
+            continue
         if _is_total_row(row):
             bg = td_total_style
         else:
-            bg = td_alt_style if i % 2 else td_style
+            bg = td_alt_style if alt_idx % 2 else td_style
+            alt_idx += 1
         cells = "".join(f"<td style='{bg}'>{v}</td>" for v in row)
         row_html += f"<tr>{cells}</tr>"
 

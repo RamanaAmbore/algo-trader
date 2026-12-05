@@ -65,20 +65,32 @@ def _build_dispatch_email_body(
     identity line (built via `format_notification_header()`, carrying
     both "Agent: {name} (#{id})" AND the dual-tz timestamp) is now the
     lead paragraph, matching every other renderer's "identity is line
-    1" convention."""
+    1" convention.
+
+    2026-12-05 email-consistency fix — this was a FOURTH, independently
+    hand-built HTML wrapper (plain white body, light red/yellow sim and
+    branch banners) not named in the original 3-wrapper diagnosis, but
+    the same bug class and a live path: this is the real HTML body for
+    every `alert(...)`/custom-message DSL agent fire going through
+    `events.dispatch()`'s own `_RECORDED_CHANNELS`/`BREACH_AGENT` route
+    (`_render_breach` in `event_agents.py` reads this verbatim off
+    `extra["email_body"]`). The old comment's claim that this file's
+    "colors stay unchanged — `dispatch_payload()`'s own `email_html`
+    output is deliberately discarded here" is now STALE for the SHELL
+    (background/banners) — this now reuses the exact same dark-theme
+    sim/branch banners `_email_message()` itself uses
+    (`_build_email_banners()`), and returns INNER content only, wrapped
+    exactly once by `event_agents._send_channel` via the shared
+    `_build_email_body()`. It is still true that this function keeps
+    building its OWN identity/condition paragraphs rather than reusing
+    `dispatch_payload()`'s table-shaped body — that part of the old
+    comment is unchanged."""
     import html as _html
-    from backend.shared.helpers.alert_utils import format_notification_header
-    sim_banner = (
-        "<p style='padding:8px;background:#fde4e4;border:1px solid #dc3545;"
-        "border-radius:4px;color:#721c24'>🚨 <b>SIMULATOR RUN</b> — fabricated "
-        "market data, not a real alert.</p>"
-        if sim_mode else ""
+    from backend.shared.helpers.alert_utils import (
+        format_notification_header, _build_email_banners,
+        _EMAIL_AMBER, _EMAIL_TEXT_MUTED,
     )
-    branch_banner = (
-        f"<p style='padding:8px;background:#fef3c7;border:1px solid #f59e0b;"
-        f"border-radius:4px'>⚠ <b>Branch: {branch}</b></p>"
-        if branch != "main" else ""
-    )
+    banners = _build_email_banners(sim_mode, branch)
     # format_notification_header's output carries both the "Agent:
     # {name} (#{id})" identity line AND the dual-tz timestamp — the one
     # and only identity mention in this body now. `branch_tag` is
@@ -91,12 +103,12 @@ def _build_dispatch_email_body(
     if header_lines:
         header_lines[0] = f"{header_lines[0]}{branch_tag}"
     header_html = "<br>".join(_html.escape(line) for line in header_lines)
+    # Inner content ONLY — wrapping (dark body, left-aligned content
+    # column, optional pill) is deferred to `_build_email_body()`.
     return (
-        f"<html><body style='font-family:sans-serif'>"
-        f"{sim_banner}{branch_banner}"
-        f"<p><b style='color:#666'>{header_html}</b></p>"
-        f"<p><b>Condition:</b> {condition_text}</p>"
-        f"</body></html>"
+        f"{banners}"
+        f"<p><b style='color:{_EMAIL_AMBER}'>{header_html}</b></p>"
+        f"<p><b style='color:{_EMAIL_TEXT_MUTED}'>Condition:</b> {condition_text}</p>"
     )
 
 

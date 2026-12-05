@@ -399,16 +399,52 @@ def _fixed_table(headers, rows):
 #    in the same visual rhythm as the dashboard. Operator: "The email
 #    theme should align with overall algo pages color scheme.
 #    presenlty is blue gray color."
-_EMAIL_BG          = "#0c1830"   # outer page (algo body navy)
-_EMAIL_PANEL_BG    = "#152033"   # card surface
-_EMAIL_PANEL_ALT   = "#1a2640"   # alt-row stripe
-_EMAIL_BORDER      = "#3b4868"   # subtle separator
-_EMAIL_AMBER       = "#fbbf24"   # primary accent (matches navbar / TOTAL row)
+#
+# 2026-12-05 palette-unification fix — these four were each an
+# independently hand-picked approximation of the real on-screen dark
+# theme. Now pulled LITERALLY from `frontend/src/app.css`'s own tokens,
+# so a future on-screen palette change has one obvious place to mirror
+# it here too:
+#   _EMAIL_BG        <- --algo-bg-base      (#080f1c, furthest-back page bg)
+#   _EMAIL_PANEL_BG  <- --algo-bg-elev2     (#0d1829, card/table surface)
+#   _EMAIL_PANEL_ALT <- --grid-row-alt-bg   (rgba(13,22,42,0.30), the
+#                       canonical alt-row-stripe token used by every
+#                       on-screen grid). NOTE, flagged for the operator:
+#                       composited over `_EMAIL_PANEL_BG` (#0d1829 —
+#                       itself only ~1 unit per channel away from this
+#                       token's own opaque RGB), the resulting tint is
+#                       essentially invisible (computed delta: R+0,
+#                       G+/-1, B+0). On screen this token reads as a
+#                       visible stripe because it composites over a
+#                       LIGHTER grid base (`--ag-background-color` in
+#                       dark mode is #1d2a44, not #0d1829) — in an email
+#                       the table's own background IS #0d1829, so the
+#                       literal token is a true but near-imperceptible
+#                       "subtle" stripe here. If a more visible stripe
+#                       is wanted, `--grid-row-alt-bg-strong` (alpha
+#                       0.55) is the next token up; not substituted here
+#                       without an explicit operator call, since the
+#                       approved instruction was to use this token
+#                       "literally".
+#   _EMAIL_BORDER    <- --algo-muted-border (rgba(126,151,184,0.55) —
+#                       the "standard border" tier, per app.css's own
+#                       naming convention comment, for --algo-muted
+#                       (#7e97b8, "secondary / label text") — the
+#                       closest real slate-hued border token; no
+#                       dedicated border var sits directly next to
+#                       --algo-bg-elev2 itself (--algo-card-border there
+#                       is a generic translucent-white card edge, not a
+#                       slate hue, so it was not used here).
+_EMAIL_BG          = "#080f1c"                    # outer page -- --algo-bg-base
+_EMAIL_PANEL_BG    = "#0d1829"                    # card surface -- --algo-bg-elev2
+_EMAIL_PANEL_ALT   = "rgba(13, 22, 42, 0.30)"      # alt-row stripe -- --grid-row-alt-bg
+_EMAIL_BORDER      = "rgba(126, 151, 184, 0.55)"   # subtle separator -- --algo-muted-border
+_EMAIL_AMBER       = "#fbbf24"   # primary accent (matches navbar / TOTAL row) -- --algo-amber
 _EMAIL_AMBER_SOFT  = "#f59e0b"   # darker amber for headings
 _EMAIL_TEXT        = "#c8d8f0"   # body text (slate-blue light)
 _EMAIL_TEXT_MUTED  = "#a3b9d0"   # secondary text
-_EMAIL_GREEN       = "#4ade80"
-_EMAIL_RED         = "#f87171"
+_EMAIL_GREEN       = "#4ade80"   # -- --algo-green
+_EMAIL_RED         = "#f87171"   # -- --algo-red
 
 
 # `_html_table` RELOCATED to backend/api/algo/grammar_tokens/
@@ -458,6 +494,53 @@ def _replay_banner_html() -> str:
     )
 
 
+def _build_email_body(inner_html: str, *, tag_pill_html: str = "") -> str:
+    """THE one shared `<html><body>` shell for EVERY outbound alert
+    email — dark navy background, left-aligned (never centered) content
+    column, optional trailing tag-pill row rendered INSIDE the content
+    div.
+
+    2026-12-05 email-consistency fix — before this, three independent
+    call sites each built their own full `<html><body>...</body></html>`
+    document: `_email_message()` (dark navy, but its content div used
+    `margin:0 auto`, centering the content while the pill row — spliced
+    in afterwards, by `event_agents._append_agent_pill_to_html()`, right
+    before the ALREADY-CLOSED div's `</body>` — landed flush to the true
+    page edge, outside that centered column); `order_failure_messages()`
+    (plain white, no background at all); and `event_agents._send_channel`'s
+    own bare-`<pre>` fallback for every renderer with no structured HTML
+    payload (also no background). `events.py`'s own
+    `_build_dispatch_email_body()` was a FOURTH, independently-discovered
+    wrapper (plain white body, light red/yellow sim/branch banners) —
+    not named in the original 3-wrapper diagnosis, fixed here too since
+    it is the exact same bug class and a live path (the `alert(...)`/
+    custom-message DSL agent dispatch).
+
+    Every one of those is now reduced to building its own INNER content
+    only (no `<html><body>`/content-div of its own) and routing through
+    THIS one function — the renderer-level `_append_agent_pill_to_html()`
+    string-splice is gone entirely: the pill is now a real parameter,
+    rendered inside the content div BEFORE it closes, never spliced into
+    an already-closed document. `tag_pill_html` is empty for most
+    callers (the pill is only known at `event_agents._send_channel`'s
+    dispatch time, where `agent`/`rec` are both in scope) — a complete
+    no-op in that case.
+
+    `margin:0` (not `margin:0 auto`) — the max-width is kept purely for
+    readability on a wide inbox pane; the centering is removed per the
+    operator's explicit "content centered on some emails but the
+    trailing tag-pill row left-aligned" bug report."""
+    return (
+        f"<html><body style='font-family:sans-serif;background-color:{_EMAIL_BG};"
+        f"color:{_EMAIL_TEXT};margin:0;padding:18px'>"
+        f"<div style='max-width:760px;margin:0'>"
+        f"{inner_html}"
+        f"{tag_pill_html}"
+        f"</div>"
+        f"</body></html>"
+    )
+
+
 def _email_message(
     *, email_prefix_full: str, branch_tag: str, mode_tag: str,
     subject_detail: str, sim_mode: bool, branch: str,
@@ -497,7 +580,18 @@ def _email_message(
     briefly "Alert:" (2026-11-02); reverted to "Agent:" to match every
     other renderer in the system. See `_relabel_agent_label_to_alert()`
     for the matching reversion on the Telegram/ntfy merged line and
-    the HTML body header paragraphs."""
+    the HTML body header paragraphs.
+
+    2026-12-05 email-consistency fix — the second element of the
+    returned tuple is now the INNER content only (banners + agent line
+    + the bold identity/timestamp paragraph + the table), never a full
+    `<html><body>...</body></html>` document. Wrapping (and, when a
+    real dispatching agent/record pair is known, the trailing tag-pill
+    row) now happens exactly once, in `event_agents._send_channel`, via
+    the shared `_build_email_body()` above — see that function's own
+    docstring for why. Every caller of `_email_message()` (today, only
+    `dispatch_payload()`) must treat its own `email_html`/`body` output
+    the same way."""
     if agent_line:
         _mode_sfx = f" {mode_tag}" if mode_tag else ""
         # 2026-11-08 audit fix (item 5) — `subject_detail` for a summary
@@ -535,20 +629,18 @@ def _email_message(
         if agent_line else ''
     )
     tg_prefix_full_label = _relabel_agent_label_to_alert(tg_prefix_full)
-    html_body = (
-        f"<html><body style='font-family:sans-serif;background-color:{_EMAIL_BG};"
-        f"color:{_EMAIL_TEXT};margin:0;padding:18px'>"
-        f"<div style='max-width:760px;margin:0 auto'>"
+    # Inner content ONLY — no `<html><body><div>` of its own. Wrapping is
+    # deferred to `_build_email_body()` (see this function's own
+    # 2026-12-05 docstring note).
+    inner_html = (
         f"{banners}"
         f"{agent_line_html}"
         f"<p style='font-size:14px;color:{_EMAIL_AMBER};letter-spacing:0.04em;"
         f"margin:0 0 14px 0'>"
         f"<b>{tg_prefix_full_label}{branch_tag} — {ist_display}</b></p>"
         f"{email_table_html}"
-        f"</div>"
-        f"</body></html>"
     )
-    return subject, html_body
+    return subject, inner_html
 
 
 def _build_tg_warning_block(sim_mode: bool, branch: str,
@@ -1471,7 +1563,14 @@ def order_failure_messages(
     source: str, error: str, suppressed_count: int, ist_disp: str,
     agent_id: "int | None" = None, agent_name: "str | None" = None,
 ) -> tuple[str, str, str]:
-    """Telegram body, email subject and email HTML for an order rejection. Pure."""
+    """Telegram body, email subject and email HTML for an order rejection. Pure.
+
+    2026-12-05 email-consistency fix — the third element is now INNER
+    content only (no `<html><body>` of its own; the heading's colour
+    changed from a hardcoded `#c0392b` red, poor contrast on the shared
+    dark palette, to `_EMAIL_RED`). Wrapping happens once, in
+    `event_agents._send_channel`, via `_build_email_body()` — see that
+    function's docstring."""
     from backend.api.algo.grammar_tokens.format_html_table import _html_table
     origin_label = _classify_order_origin_label(source, agent_id)
     branch      = config.get("deploy_branch", "main")
@@ -1549,14 +1648,14 @@ def order_failure_messages(
             ("Timestamp", ist_disp),
         ],
     )
+    # Inner content ONLY — wrapping (dark body, left-aligned content
+    # column, optional pill) is deferred to `_build_email_body()`.
     email_body = (
-        f"<html><body style='font-family:sans-serif'>"
-        + (_branch_banner_html(branch) if branch != "main" else "")
-        + f"<p style='font-size:14px;color:#c0392b'><b>&#10060; Order rejected</b>"
+        (_branch_banner_html(branch) if branch != "main" else "")
+        + f"<p style='font-size:14px;color:{_EMAIL_RED}'><b>&#10060; Order rejected</b>"
           f"{' [' + origin_label + ']'}"
           f"{' ' + mode_tag if mode_tag else ''}</p>"
         + rows_html
-        + f"</body></html>"
     )
     # 2026-11-08 audit fix (item 2) — matches the `{label_word}:
     # {detail}{branch_tag}{mode_sfx} | {ts}` convention every other
@@ -2076,18 +2175,27 @@ def _tg_alert_body(alerts: list) -> str:
     return "\n".join(lines)
 
 
-def _email_expiry_detail_subrow(details: list, bg: str) -> str:
+def _email_expiry_detail_subrow(details: list) -> str:
     """Render an HTML sub-row naming which contract(s), exchange(s) and
     expiry date(s) are at risk — same reasoning as the Telegram
     "expiring:" line. 2026-11-26 fix (operator: "the expiry risk should
-    clearly say the expiry day and exchange")."""
+    clearly say the expiry day and exchange").
+
+    2026-12-05 email-consistency fix — dropped the per-kind `bg`
+    parameter (that tinting is gone from the parent table too, see
+    `_email_alert_body`'s own docstring); a detail sub-row always uses
+    the one neutral panel background, since it's an auxiliary info row
+    rather than a "data" row and so is never part of the alternating
+    stripe. Returned as a raw, pre-rendered `<tr>` string — passed
+    straight through by `_html_table()`'s raw-string passthrough (see
+    its own docstring)."""
     items = "".join(
         f"<div style='color:{_EMAIL_TEXT};padding:1px 0'>{d}</div>"
         for d in details
     )
     return (
         f"<tr><td colspan='6' style='padding:0 12px 8px;"
-        f"background-color:{bg or _EMAIL_PANEL_BG}'>"
+        f"background-color:{_EMAIL_PANEL_BG}'>"
         f"<div style='font-size:11px;color:{_EMAIL_TEXT_MUTED};padding:4px 0 2px'>"
         f"Expiring:</div>"
         f"<div style='font-size:12px'>{items}</div>"
@@ -2095,8 +2203,10 @@ def _email_expiry_detail_subrow(details: list, bg: str) -> str:
     )
 
 
-def _email_underlying_subrow(ub: list, bg: str) -> str:
-    """Render an HTML sub-row for the per-underlying breakdown in an email alert."""
+def _email_underlying_subrow(ub: list) -> str:
+    """Render an HTML sub-row for the per-underlying breakdown in an
+    email alert. See `_email_expiry_detail_subrow`'s own 2026-12-05 note
+    — same neutral-background, raw-passthrough treatment."""
     sub_cells = ''.join(
         f"<td style='padding:3px 8px;font-size:11px;color:{_EMAIL_TEXT};"
         f"border-right:1px solid {_EMAIL_BORDER}'>"
@@ -2107,7 +2217,7 @@ def _email_underlying_subrow(ub: list, bg: str) -> str:
     )
     return (
         f"<tr><td colspan='6' style='padding:0 12px 8px;"
-        f"background-color:{bg or _EMAIL_PANEL_BG}'>"
+        f"background-color:{_EMAIL_PANEL_BG}'>"
         f"<div style='font-size:11px;color:{_EMAIL_TEXT_MUTED};padding:4px 0 2px'>"
         f"By underlying:</div>"
         f"<table style='border-collapse:collapse'>"
@@ -2119,8 +2229,21 @@ def _email_underlying_subrow(ub: list, bg: str) -> str:
 def _email_alert_body(alerts: list) -> str:
     """
     Build a proper HTML table for email. Columns: Type, Account, Rule,
-    Current (₹/%), Rate (when applicable), Threshold. Rows are colored by
-    severity kind so rate alerts pop visually.
+    Current (₹/%), Rate (when applicable), Threshold.
+
+    2026-12-05 email-consistency fix (operator: "table can have subtle
+    alternate background for data rows") — this used to maintain its
+    OWN table-building implementation with a per-rule-kind row tint
+    (amber for static, red for rate, slate for fund-negative). That
+    tinting is REMOVED; data rows now get the exact same alternating
+    stripe every other email table in the system uses, by building
+    through `_html_table()` directly instead of a second, parallel
+    implementation — which also means the header row now wraps
+    (`word-break`/`overflow-wrap`) the same as every other table's
+    headers, where before it was `nowrap`-only (this table's own
+    headers are short fixed labels, so this is cosmetic, not a fix for
+    a real overflow here — but it is now byte-identical to every other
+    table's header styling, which is the point).
 
     2026-11 alert-consolidation fix — every leaf still gets its own
     `<tr>` here (unlike the Telegram body's merged header), because each
@@ -2137,54 +2260,16 @@ def _email_alert_body(alerts: list) -> str:
     the per-row value when the `_grp_*` annotations are absent (a bare,
     un-annotated row — every pre-existing test), unchanged from before.
     """
-    th = (
-        f"background-color:{_EMAIL_BG};color:{_EMAIL_AMBER};padding:8px 12px;"
-        f"text-align:left;font-size:13px;font-weight:700;letter-spacing:0.04em;"
-        f"border-bottom:2px solid {_EMAIL_AMBER};white-space:nowrap"
-    )
-    # 2026-11-02 overflow fix (operator-reported: email table text
-    # overflows its grid) — headers are short, fixed labels ("Type",
-    # "Account", "Rule", ...) and stay `nowrap` intentionally. Data
-    # cells are NOT bounded the same way (the "Rule" cell today renders
-    # `_KIND_LABEL[a['kind']]`, but `cell()` is the general-purpose
-    # renderer, so any longer string reaching it hits the same
-    # overflow). `width:100%` on the table + `nowrap` on `td` forced the
-    # table wider than its container whenever a cell's content exceeded
-    # its column's available width. `word-break` and `overflow-wrap`
-    # are deliberately doubled up (harmless when both apply) because
-    # email-client HTML rendering (Outlook/Gmail/Apple Mail) is
-    # inconsistent about which one it honours.
-    td = (
-        f"padding:7px 12px;font-size:13px;color:{_EMAIL_TEXT};"
-        f"border-bottom:1px solid {_EMAIL_BORDER};white-space:normal;"
-        f"word-break:break-word;overflow-wrap:break-word"
-    )
-    # Per-kind row tints in algo dark palette. Static = amber-tinted
-    # navy, rate = red-tinted, fund-negative = slate. Each is a
-    # mid-luminance fill that stays readable against the light text.
-    row_bg = {
-        'static_pct': '#3a2c10',   # amber-tinted dark
-        'static_abs': '#3a2c10',
-        'rate_abs':   '#3a1010',   # red-tinted dark
-        'rate_pct':   '#3a1010',
-        'negative_cash':   '#1f2a3f',  # slate-tinted dark
-        'negative_margin': '#1f2a3f',
-    }
+    from backend.api.algo.grammar_tokens.format_html_table import _html_table
 
-    def cell(v, bg=""):
-        style = td + (f";background-color:{bg}" if bg else "")
-        return f"<td style='{style}'>{v}</td>"
-
-    header_cells = "".join(
-        f"<th style='{th}'>{h}</th>"
-        for h in ("Type", "Account", "Rule", "Current P&L", "Rate", "Threshold")
-    )
-    row_html = ""
+    rows: list = []
     for a in alerts:
-        bg = row_bg.get(a['kind'], "")
         current = _fmt_rupees(a['pnl'])
         if a.get('pct') is not None and a['pct'] != 0:
-            current += f"<br><span style='color:#555;font-size:11px'>{_fmt_pct(a['pct'])}</span>"
+            current += (
+                f"<br><span style='color:{_EMAIL_TEXT_MUTED};font-size:11px'>"
+                f"{_fmt_pct(a['pct'])}</span>"
+            )
         # Rate column — always show when rate_val is set, regardless of
         # whether the rule itself is rate-based. Static position alerts
         # now carry rate_val too (computed by agent_engine from the same
@@ -2196,16 +2281,7 @@ def _email_alert_body(alerts: list) -> str:
             rate = f"{_fmt_pct(a['rate_val'])}/min"
         else:
             rate = f"{_fmt_rupees(a['rate_val'])}/min"
-        row_html += (
-            "<tr>"
-            + cell(a['section'], bg)
-            + cell(a['scope'], bg)
-            + cell(_KIND_LABEL[a['kind']], bg)
-            + cell(current, bg)
-            + cell(rate, bg)
-            + cell(a['threshold'], bg)
-            + "</tr>"
-        )
+        rows.append((a['section'], a['scope'], _KIND_LABEL[a['kind']], current, rate, a['threshold']))
         # Expiry-risk detail sub-row — same ONCE-per-group-on-last-
         # member convention as the underlying breakdown below.
         if '_grp_expiry_details' in a:
@@ -2215,7 +2291,7 @@ def _email_alert_body(alerts: list) -> str:
             expiry_details = [d] if d else []
         is_last = a.get('_grp_is_last', True)
         if a['section'] == 'Positions' and is_last and expiry_details:
-            row_html += _email_expiry_detail_subrow(expiry_details, bg)
+            rows.append(_email_expiry_detail_subrow(expiry_details))
         # Per-underlying breakdown sub-row — only for Position alerts
         # that carry the breakdown payload. Emitted ONCE per (section,
         # scope) group (on its last member), not once per leaf — see
@@ -2225,13 +2301,8 @@ def _email_alert_body(alerts: list) -> str:
         else:
             ub = a.get('underlyings_breakdown') or []
         if a['section'] == 'Positions' and is_last and ub:
-            row_html += _email_underlying_subrow(ub, bg)
-    return (
-        f"<table style='border-collapse:collapse;width:100%;"
-        f"background-color:{_EMAIL_PANEL_BG};border:1px solid {_EMAIL_BORDER};"
-        f"border-radius:4px;overflow:hidden'>"
-        f"<thead><tr>{header_cells}</tr></thead>"
-        f"<tbody>{row_html}</tbody>"
-        f"</table>"
+            rows.append(_email_underlying_subrow(ub))
+    return _html_table(
+        ("Type", "Account", "Rule", "Current P&L", "Rate", "Threshold"), rows,
     )
 

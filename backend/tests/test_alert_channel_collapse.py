@@ -369,8 +369,12 @@ async def test_order_failure_identical_via_channel_agents(chans):
     # order-failure test (same fixture shape): format_html_table.py's
     # th/td/td_total styles changed `white-space:nowrap` to
     # `white-space:normal;word-break:break-word;overflow-wrap:break-word`.
+    #
+    # 2026-12-05 — same SHA re-derivation as test_alert_golden.py's own
+    # order-failure test (same fixture shape, same email-consistency fix:
+    # `_build_email_body()` is now the one shared wrapper).
     assert hashlib.sha256(body.encode()).hexdigest() == \
-        "2958523fce14650e66b46a9e0a360d57fb30008669111e7aa9e012ef1ccfdd51"
+        "ba49b0edb7c48f452c13463d84a78cfd0894a7fbd39442a0e57a6e81ffa7f322"
 
 
 @pytest.mark.asyncio
