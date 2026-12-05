@@ -1391,6 +1391,47 @@ all 3 retry downloads, every row dated in the prior month, zero rows in the requ
   never the rest of an account's sync or the completion marker a later, genuinely clean run would need
   to write.
 
+**A pnl-only segment failure (Playwright navigation timeout on `commodities/pnl`) was blocking the
+MTD marker — and with it `entry_baseline_reconcile.py` — indefinitely (2026-12-05)** — Confirmed live
+incident, distinct from the 2026-12-04 stale-CSV entry above: tonight's run had every tradebook and
+ledger chunk for both accounts succeed (on retry), but `commodities/pnl` for one account exhausted all
+3 attempts navigating to `console.zerodha.com/reports/pnl` (`Locator.wait_for: Timeout 45000ms
+exceeded`). `main()` previously called `mark_mtd_synced_through()` only when `exit_code == 0` for the
+WHOLE run — every segment, every account, including `pnl` — even though `entry_baseline_reconcile.py`
+(the marker's only real consumer) filters strictly on `report_type == "tradebook"` and never reads
+`pnl` rows at all. A single flaky P&L-page load therefore permanently stalled the entry-baseline
+backfill, day after day, with no way to recover short of a fully-clean run across every
+account/segment/report-type combination.
+- **Fix, in [scripts/kite_console_pnl_sync.py](scripts/kite_console_pnl_sync.py).** `SyncOutcome`
+  gained `ok_tradebook_ledger: bool | None = None`, set from the non-pnl subset of `segment_errors`
+  inside `sync_account()`'s own per-chunk loop (the loop already knows each chunk's `report_type`
+  directly — never parsed back out of a rendered label string). `None` (the default) auto-mirrors `ok`
+  via `__post_init__`, so every pre-fix call site/test that doesn't know about the new field keeps the
+  exact old all-or-nothing semantics; only the real segment-loop return sets it explicitly to the
+  finer-grained value. `main()`'s marker-advancement logic was extracted into
+  `_advance_sync_mode_markers()` (also fixes a C(20)→D(24) CC-gate regression the new branch would
+  otherwise have caused): on a fully clean run (`exit_code == 0`) both markers and reconciliation
+  advance exactly as before; on a run where `exit_code != 0` but every account's
+  `ok_tradebook_ledger` is True (tradebook+ledger clean, only `pnl` failed somewhere), ONLY the MTD
+  marker advances — the expiry marker and `_run_reconciliation_and_alert()` (which DOES need real pnl
+  ground truth) stay gated on the stricter, unchanged `exit_code == 0`. Ledger stays in the
+  "must-succeed" set alongside tradebook — conservative, since nothing proves it's safe to exclude;
+  only `pnl` was proven unnecessary for this marker's one consumer.
+- **Why not just remove `entry_baseline_reconcile.py`'s dependency on this marker instead?**
+  Considered and rejected: that dependency is the deliberate guard against reading tradebook data for
+  a day its own sync hasn't confirmed complete — this job permanently skips a transition
+  (`skipped_no_trade`) once it finds no matching trade and never revisits that day once its cursor
+  passes it, so reading mid-sync/unconfirmed data risks a permanent false-negative for a trade that
+  simply hadn't synced yet. Narrowing the marker's OWN gating (this fix) restores forward progress
+  without reopening that risk.
+- Tests: `backend/tests/test_kite_console_pnl_sync.py` — `TestSyncOutcomeOkTradebookLedgerDefault`,
+  `TestSyncAccountOkTradebookLedgerWiring`, `TestMtdMarkerPnlOnlyFailureFix`.
+- Invariant: the MTD marker (`task_markers.kite_console_pnl_sync_last_mtd_end_date`) advances whenever
+  every account's tradebook+ledger data for this run came in clean, independent of whether an
+  unrelated `pnl` chunk failed. The expiry marker and the daily_book reconciliation stay gated on the
+  stricter, full-run `exit_code == 0` — this fix only ever narrows what can block the MTD marker
+  specifically, never the other two.
+
 Full incident history: CLAUDE_HISTORY.md.
 
 **Dhan historical trade and ledger backfill — REST SDK, not a browser (2026-11-27)** —

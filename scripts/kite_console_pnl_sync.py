@@ -2302,6 +2302,22 @@ class SyncOutcome:
     rows_ingested: int = 0
     reason: str = ""
     segment_errors: "list[str]" = field(default_factory=list)
+    # 2026-12-05 fix — distinct from `ok`: True when every *tradebook* and
+    # *ledger* chunk for this account succeeded, even if a `pnl`-only chunk
+    # failed (e.g. a Playwright navigation timeout on the Console pnl
+    # report page). `entry_baseline_reconcile.py`'s own MTD-sync-lag gate
+    # reads `kite_console_pnl_sync_last_mtd_end_date` and never consumes
+    # pnl rows at all, so a pnl-only failure must not block that marker
+    # forever. `None` (the default) auto-mirrors `ok` in `__post_init__` —
+    # any caller that builds a `SyncOutcome` without this field (every
+    # pre-fix call site, every existing test) keeps the exact pre-fix
+    # all-or-nothing semantics; only `sync_account()`'s own real
+    # segment-loop return sets it explicitly to the finer-grained value.
+    ok_tradebook_ledger: "bool | None" = None
+
+    def __post_init__(self) -> None:
+        if self.ok_tradebook_ledger is None:
+            self.ok_tradebook_ledger = self.ok
 
 
 def _console_login_and_scrape_sync(
@@ -3331,6 +3347,13 @@ async def sync_account(
 
     total_rows = 0
     segment_errors: "list[str]" = []
+    # Subset of `segment_errors` whose `report_type != "pnl"` — see
+    # `SyncOutcome.ok_tradebook_ledger`'s own docstring for why this is
+    # tracked separately rather than parsed back out of the formatted
+    # strings in `segment_errors` (report_type is known here, directly
+    # from the loop variable; string-matching a rendered label would be
+    # fragile and duplicate information already in hand).
+    non_pnl_segment_errors: "list[str]" = []
     # (segment, start, end) -> True once THIS run's own tradebook chunk for
     # that exact window has scraped, validated and ingested cleanly with
     # zero real rows — the one condition the confirmed-empty pnl fallback
@@ -3370,18 +3393,25 @@ async def sync_account(
                 detail=c["scrape_error"], diagnostics=c["diagnostics"],
             )
             segment_errors.append(f"{segment}/{label}: scrape failed: {c['scrape_error']}")
+            if report_type != "pnl":
+                non_pnl_segment_errors.append(
+                    f"{segment}/{label}: scrape failed: {c['scrape_error']}",
+                )
             continue
         n, errs = await _ingest_one_report(
             masked, segment, report_type, c["start"], c["end"], c["raw_bytes"],
         )
         total_rows += n
         segment_errors.extend(errs)
+        if report_type != "pnl":
+            non_pnl_segment_errors.extend(errs)
         if report_type == "tradebook" and n == 0 and not errs:
             tradebook_confirmed_empty[(segment, c["start"], c["end"])] = True
     return SyncOutcome(
         account=masked, ok=not segment_errors, rows_ingested=total_rows,
         reason="" if not segment_errors else "segment_errors",
         segment_errors=segment_errors,
+        ok_tradebook_ledger=not non_pnl_segment_errors,
     )
 
 
@@ -3896,6 +3926,67 @@ def _resolve_plan_and_ledger_range(
     return plan, ledger_range
 
 
+async def _advance_sync_mode_markers(
+    combined: dict, exit_code: int, mtd_marker_blocked: bool, today: date,
+) -> None:
+    """`--mode sync`'s marker-advancement + reconciliation decision,
+    extracted out of `main()` to keep that function's own complexity
+    under the project's CC gate (the 2026-12-05 pnl-only-failure branch
+    pushed it to a D grade) — pure control flow over already-resolved
+    inputs, no new I/O beyond the calls it was already making inline.
+
+    On a FULLY clean run (`exit_code == 0`): advances whichever of the
+    expiry/MTD markers actually contributed to this run's plan, then
+    reconciles against `daily_book` — unchanged from the pre-extraction
+    behaviour.
+
+    On a run where `exit_code != 0` but `mtd_marker_blocked` is False
+    (every account's tradebook+ledger chunks came in clean — only an
+    unrelated `pnl` chunk failed somewhere): advances ONLY the MTD
+    marker. `entry_baseline_reconcile.py`'s own MTD-sync-lag gate reads
+    this marker and never consumes `pnl` rows at all, so gating it on
+    the WHOLE run's `exit_code` (every segment, every account, including
+    pnl) was strictly tighter than what that real consumer needs. The
+    expiry marker and `_run_reconciliation_and_alert()` (which DOES need
+    real pnl ground truth) deliberately stay gated on the stricter,
+    unchanged `exit_code == 0` path — this branch only ever narrows what
+    can block the MTD marker specifically, never the other two."""
+    if exit_code == 0:
+        # `combined` is always set in this branch (`sync` always goes
+        # through `resolve_combined_sync_plan()`). Each marker advances
+        # ONLY when its OWN trigger actually contributed to this run's
+        # plan — advancing `_SYNC_MARKER_KEY` on an MTD-only morning (no
+        # expiry due) would corrupt `should_sync_today()`'s own catch-up
+        # logic for a future missed expiry cycle; the symmetric mistake
+        # for the MTD marker would make a genuine MTD-due day look
+        # already-covered.
+        if combined["expiry_plan"]:
+            await mark_synced_through(today)
+        if combined["mtd_plan"]:
+            await mark_mtd_synced_through(combined["mtd_end"])
+
+        # 2026-12-01 fix — an ongoing daily `--mode sync` run used to
+        # never reconcile against `daily_book` at all (only the lighter
+        # `check_pnl_duplicates_and_gaps()` call in `main()`, which runs
+        # unconditionally for both modes). A `sync` run's own CSV-sourced
+        # ground truth is just as real as a `backfill` run's, so it gets
+        # the SAME reconciliation check. 2026-12-03 — gated on SOMETHING
+        # having actually been due (either trigger), not just
+        # `exit_code == 0`: an empty-plan run can no longer reach this
+        # point at all (see `main()`'s own early `return 0`), but this
+        # guard is kept explicit rather than relying on that.
+        if combined["expiry_plan"] or combined["mtd_plan"]:
+            await _run_reconciliation_and_alert()
+    elif combined["mtd_plan"] and not mtd_marker_blocked:
+        logger.info(
+            "[KITE-CONSOLE-SYNC] tradebook/ledger clean but pnl-only chunk(s) "
+            "failed this run — advancing MTD marker through %s anyway "
+            "(entry_baseline_reconcile.py never reads pnl rows)",
+            combined["mtd_end"],
+        )
+        await mark_mtd_synced_through(combined["mtd_end"])
+
+
 async def main(argv: "list[str] | None" = None) -> int:
     from backend.shared.helpers.date_time_utils import timestamp_indian
     from backend.shared.helpers.utils import register_accounts
@@ -3951,6 +4042,11 @@ async def main(argv: "list[str] | None" = None) -> int:
         return 0
 
     exit_code = 0
+    # 2026-12-05 fix — tracks whether EVERY account's tradebook+ledger
+    # chunks came in clean, independent of `exit_code` (which also trips
+    # on a pnl-only chunk failure). A crashed/unexpected-exception account
+    # is conservatively treated as blocking here too, same as `exit_code`.
+    mtd_marker_blocked = False
     for row in rows:
         try:
             outcome = await sync_account(row, plan=plan, ledger_range=ledger_range)
@@ -3959,36 +4055,15 @@ async def main(argv: "list[str] | None" = None) -> int:
             logger.exception("[KITE-CONSOLE-SYNC] unexpected failure for %s", mask_account(row.account))
             await alert_critical("Kite Console sync crashed", mask_account(row.account), detail=str(e))
             exit_code = 1
+            mtd_marker_blocked = True
             continue
         if not outcome.ok:
             exit_code = 1
+        if not outcome.ok_tradebook_ledger:
+            mtd_marker_blocked = True
 
-    if args.mode == "sync" and exit_code == 0:
-        # 2026-12-03 — `combined` is always set in this branch (`sync`
-        # always goes through `resolve_combined_sync_plan()` above).
-        # Each marker advances ONLY when its OWN trigger actually
-        # contributed to this run's plan — advancing `_SYNC_MARKER_KEY`
-        # on an MTD-only morning (no expiry due) would corrupt
-        # `should_sync_today()`'s own catch-up logic for a future missed
-        # expiry cycle; the symmetric mistake for the MTD marker would
-        # make a genuine MTD-due day look already-covered.
-        if combined["expiry_plan"]:
-            await mark_synced_through(today)
-        if combined["mtd_plan"]:
-            await mark_mtd_synced_through(combined["mtd_end"])
-
-        # 2026-12-01 fix — an ongoing daily `--mode sync` run used to never
-        # reconcile against `daily_book` at all (only the lighter
-        # `check_pnl_duplicates_and_gaps()` call below, which runs
-        # unconditionally for both modes). A `sync` run's own CSV-sourced
-        # ground truth is just as real as a `backfill` run's, so it gets
-        # the SAME reconciliation check — see `_run_reconciliation_and_alert()`.
-        # 2026-12-03 — gated on SOMETHING having actually been due (either
-        # trigger), not just `exit_code == 0`: an empty-plan run can no
-        # longer reach this point at all (see the early `return 0` above),
-        # but this guard is kept explicit rather than relying on that.
-        if combined["expiry_plan"] or combined["mtd_plan"]:
-            await _run_reconciliation_and_alert()
+    if args.mode == "sync":
+        await _advance_sync_mode_markers(combined, exit_code, mtd_marker_blocked, today)
 
     if args.mode == "backfill" and exit_code == 0:
         # 2026-11-26 — also mark the sync-through marker on a successful

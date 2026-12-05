@@ -1837,6 +1837,10 @@ class TestConfirmedEmptyPnlFallback:
         # because tradebook had a real row, not a confirmed-empty one.
         assert any("pnl" in e for e in outcome.segment_errors)
         alert_mock.assert_awaited_once()
+        # 2026-12-05 fix: tradebook ingested cleanly, only pnl failed —
+        # this account's tradebook+ledger data is fine even though `ok`
+        # is False overall.
+        assert outcome.ok_tradebook_ledger is True
 
     def test_synthesized_row_is_excluded_from_duplicate_and_accumulation_math(self):
         """The sentinel row must be numerically and structurally inert:
@@ -3942,6 +3946,286 @@ class TestSyncModeAlsoReconciles:
         recon_mock.assert_awaited_once()
         alert_mock.assert_awaited_once_with(recon_mock.return_value)
         mtd_mark_mock.assert_awaited_once_with(date(2026, 11, 24))
+
+
+class TestSyncOutcomeOkTradebookLedgerDefault:
+    """`SyncOutcome.ok_tradebook_ledger` auto-mirrors `ok` via
+    `__post_init__` when the caller doesn't set it explicitly — the
+    exact pre-2026-12-05 all-or-nothing semantics, preserved for every
+    call site/test that doesn't know about the new, finer-grained field."""
+
+    def test_defaults_to_ok_true(self):
+        outcome = mod.SyncOutcome(account="Z1####", ok=True)
+        assert outcome.ok_tradebook_ledger is True
+
+    def test_defaults_to_ok_false(self):
+        outcome = mod.SyncOutcome(account="Z1####", ok=False, reason="login_failed")
+        assert outcome.ok_tradebook_ledger is False
+
+    def test_explicit_value_is_never_overridden(self):
+        outcome = mod.SyncOutcome(account="Z1####", ok=False, ok_tradebook_ledger=True)
+        assert outcome.ok_tradebook_ledger is True
+
+
+class TestSyncAccountOkTradebookLedgerWiring:
+    """`sync_account()`'s own real segment loop sets `ok_tradebook_ledger`
+    from only the tradebook/ledger subset of `segment_errors` — a pnl-only
+    chunk failure must never flip it to False, and a tradebook or ledger
+    chunk failure must always flip it to False regardless of pnl's own
+    outcome."""
+
+    @pytest.mark.asyncio
+    async def test_pnl_only_failure_leaves_tradebook_ledger_ok_true(self, monkeypatch):
+        start, end = date(2026, 7, 1), date(2026, 7, 31)
+        chunks = [
+            _fake_chunk("derivatives", "tradebook", start, end, raw_bytes=b"irrelevant"),
+            _fake_chunk("derivatives", "pnl", start, end, scrape_error="nav timeout"),
+        ]
+        monkeypatch.setattr(
+            mod, "_console_login_and_scrape_sync",
+            lambda conn, plan, ledger_range=None: {"login_ok": True, "login_failed": False, "chunks": chunks},
+        )
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        monkeypatch.setattr(
+            mod, "parse_tradebook_csv",
+            lambda raw: [{"symbol": "BHEL26JULFUT", "trade_date": "2026-07-15",
+                          "exchange": "NFO", "quantity": "1", "price": "100",
+                          "trade_id": "T1", "order_id": "O1", "trade_type": "buy"}],
+        )
+        monkeypatch.setattr(mod, "ingest_rows", AsyncMock(return_value=1))
+        monkeypatch.setattr(mod, "alert_critical", AsyncMock())
+
+        row = _fake_broker_account_row("ZOKTL1")
+        outcome = await mod.sync_account(row, plan={"derivatives": (start, end)})
+
+        assert outcome.ok is False
+        assert outcome.ok_tradebook_ledger is True
+
+    @pytest.mark.asyncio
+    async def test_tradebook_failure_flips_ok_tradebook_ledger_false_even_if_pnl_ok(self, monkeypatch):
+        start, end = date(2026, 7, 1), date(2026, 7, 31)
+        chunks = [
+            _fake_chunk("derivatives", "tradebook", start, end, scrape_error="nav timeout"),
+            _fake_chunk("derivatives", "pnl", start, end, raw_bytes=b"irrelevant"),
+        ]
+        monkeypatch.setattr(
+            mod, "_console_login_and_scrape_sync",
+            lambda conn, plan, ledger_range=None: {"login_ok": True, "login_failed": False, "chunks": chunks},
+        )
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        monkeypatch.setattr(
+            mod, "parse_pnl_statement_xlsx",
+            lambda raw: [{"symbol": "BHEL", "expiry": None, "realized_pnl": "0"}],
+        )
+        monkeypatch.setattr(mod, "validate_pnl_rows", lambda rows, segment: None)
+        monkeypatch.setattr(mod, "_assert_pnl_embedded_range_matches", lambda *a, **k: None)
+        monkeypatch.setattr(mod, "_assert_pnl_not_cross_run_duplicate", AsyncMock())
+        monkeypatch.setattr(mod, "ingest_rows", AsyncMock(return_value=1))
+        monkeypatch.setattr(mod, "ingest_pnl_summary_row", AsyncMock())
+        monkeypatch.setattr(mod, "extract_pnl_summary_charges", lambda raw: None)
+        monkeypatch.setattr(mod, "alert_critical", AsyncMock())
+
+        row = _fake_broker_account_row("ZOKTL2")
+        outcome = await mod.sync_account(row, plan={"derivatives": (start, end)})
+
+        assert outcome.ok is False
+        assert outcome.ok_tradebook_ledger is False
+
+    @pytest.mark.asyncio
+    async def test_ledger_failure_flips_ok_tradebook_ledger_false(self, monkeypatch):
+        start, end = date(2026, 7, 1), date(2026, 7, 31)
+        chunks = [_fake_chunk("ledger", "ledger", start, end, scrape_error="nav timeout")]
+        monkeypatch.setattr(
+            mod, "_console_login_and_scrape_sync",
+            lambda conn, plan, ledger_range=None: {"login_ok": True, "login_failed": False, "chunks": chunks},
+        )
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        monkeypatch.setattr(mod, "alert_critical", AsyncMock())
+
+        row = _fake_broker_account_row("ZOKTL3")
+        outcome = await mod.sync_account(row, plan={}, ledger_range=(start, end))
+
+        assert outcome.ok is False
+        assert outcome.ok_tradebook_ledger is False
+
+    @pytest.mark.asyncio
+    async def test_clean_run_leaves_both_true(self, monkeypatch):
+        start, end = date(2026, 7, 1), date(2026, 7, 31)
+        chunks = [_fake_chunk("derivatives", "tradebook", start, end, raw_bytes=b"irrelevant")]
+        monkeypatch.setattr(
+            mod, "_console_login_and_scrape_sync",
+            lambda conn, plan, ledger_range=None: {"login_ok": True, "login_failed": False, "chunks": chunks},
+        )
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        monkeypatch.setattr(
+            mod, "parse_tradebook_csv",
+            lambda raw: [{"symbol": "BHEL26JULFUT", "trade_date": "2026-07-15",
+                          "exchange": "NFO", "quantity": "1", "price": "100",
+                          "trade_id": "T1", "order_id": "O1", "trade_type": "buy"}],
+        )
+        monkeypatch.setattr(mod, "ingest_rows", AsyncMock(return_value=1))
+        monkeypatch.setattr(mod, "alert_critical", AsyncMock())
+
+        row = _fake_broker_account_row("ZOKTL4")
+        outcome = await mod.sync_account(row, plan={"derivatives": (start, end)})
+
+        assert outcome.ok is True
+        assert outcome.ok_tradebook_ledger is True
+
+    @pytest.mark.asyncio
+    async def test_login_failed_flips_ok_tradebook_ledger_false(self, monkeypatch):
+        """The early-return paths never explicitly set the new field —
+        `__post_init__`'s default-mirrors-`ok` behaviour must correctly
+        block the MTD marker on a login failure too, since nothing at
+        all was synced for this account."""
+        monkeypatch.setattr(
+            mod, "_console_login_and_scrape_sync",
+            lambda conn, plan, ledger_range=None: {"login_ok": False, "login_failed": True, "chunks": []},
+        )
+        monkeypatch.setattr(mod, "build_console_connection", lambda *a, **k: object())
+        monkeypatch.setattr(mod, "alert_critical", AsyncMock())
+
+        row = _fake_broker_account_row("ZOKTL5")
+        outcome = await mod.sync_account(row, plan={"derivatives": (date(2026, 7, 1), date(2026, 7, 31))})
+
+        assert outcome.ok is False
+        assert outcome.ok_tradebook_ledger is False
+
+
+class TestMtdMarkerPnlOnlyFailureFix:
+    """2026-12-05 real-incident fix — a Playwright navigation timeout on
+    the Console `commodities/pnl` report page was blocking the MTD
+    marker forever, which in turn blocked `entry_baseline_reconcile.py`
+    (which only ever reads tradebook rows) from running at all. These
+    pin `main()`'s new, narrower gating: the MTD marker advances whenever
+    every account's tradebook+ledger data came in clean, independent of
+    whether a pnl-only chunk failed."""
+
+    def _common_patches(self, monkeypatch, *, trigger=date(2026, 11, 24)):
+        monkeypatch.setattr(
+            mod, "load_active_kite_accounts",
+            AsyncMock(return_value=[_fake_broker_account_row("ZMTDFIX1")]),
+        )
+        monkeypatch.setattr("backend.api.database.async_session", _FakeSessionCtx())
+        monkeypatch.setattr(mod, "collect_recent_fo_expiry_dates", AsyncMock(return_value=set()))
+        monkeypatch.setattr(mod, "compute_trigger_dates", AsyncMock(return_value=set()))
+        monkeypatch.setattr(mod, "load_last_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(mod, "resolve_mtd_end_date", AsyncMock(return_value=trigger))
+        monkeypatch.setattr(mod, "load_last_mtd_synced_through", AsyncMock(return_value=None))
+        monkeypatch.setattr(mod, "mark_synced_through", AsyncMock())
+        import backend.shared.helpers.date_time_utils as dtu
+        monkeypatch.setattr(
+            dtu, "timestamp_indian",
+            lambda: datetime(trigger.year, trigger.month, trigger.day, 9, 0, tzinfo=timezone.utc),
+        )
+
+    @pytest.mark.asyncio
+    async def test_pnl_only_failure_still_advances_mtd_marker(self, monkeypatch):
+        self._common_patches(monkeypatch)
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(
+                account="Z1####", ok=False, reason="segment_errors",
+                segment_errors=["commodities/pnl: scrape failed: nav timeout"],
+                ok_tradebook_ledger=True,
+            )),
+        )
+        mtd_mark_mock = AsyncMock()
+        monkeypatch.setattr(mod, "mark_mtd_synced_through", mtd_mark_mock)
+        recon_mock = AsyncMock()
+        monkeypatch.setattr(mod, "reconcile_against_daily_book", recon_mock)
+
+        rc = await mod.main(["--mode", "sync"])
+
+        assert rc == 1, "exit_code must still reflect the real pnl failure"
+        mtd_mark_mock.assert_awaited_once_with(date(2026, 11, 24))
+        recon_mock.assert_not_called(), (
+            "reconciliation needs real pnl ground truth and must stay "
+            "gated on the stricter exit_code==0, unlike the MTD marker"
+        )
+
+    @pytest.mark.asyncio
+    async def test_tradebook_failure_still_blocks_mtd_marker(self, monkeypatch):
+        self._common_patches(monkeypatch)
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(
+                account="Z1####", ok=False, reason="segment_errors",
+                segment_errors=["commodities/tradebook: scrape failed: nav timeout"],
+                ok_tradebook_ledger=False,
+            )),
+        )
+        mtd_mark_mock = AsyncMock()
+        monkeypatch.setattr(mod, "mark_mtd_synced_through", mtd_mark_mock)
+
+        rc = await mod.main(["--mode", "sync"])
+
+        assert rc == 1
+        mtd_mark_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_account_crash_still_blocks_mtd_marker(self, monkeypatch):
+        self._common_patches(monkeypatch)
+        monkeypatch.setattr(mod, "sync_account", AsyncMock(side_effect=RuntimeError("boom")))
+        monkeypatch.setattr(mod, "alert_critical", AsyncMock())
+        mtd_mark_mock = AsyncMock()
+        monkeypatch.setattr(mod, "mark_mtd_synced_through", mtd_mark_mock)
+
+        rc = await mod.main(["--mode", "sync"])
+
+        assert rc == 1
+        mtd_mark_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_fully_clean_run_still_uses_the_original_gate_not_the_new_branch(self, monkeypatch):
+        """A fully clean run (exit_code == 0) must advance the MTD marker
+        through the ORIGINAL branch, not the new `elif` — both branches
+        call the same function, but only the first also runs the expiry
+        marker + reconciliation."""
+        self._common_patches(monkeypatch)
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(account="Z1####", ok=True)),
+        )
+        mtd_mark_mock = AsyncMock()
+        monkeypatch.setattr(mod, "mark_mtd_synced_through", mtd_mark_mock)
+        recon_mock = AsyncMock(return_value={
+            "groups_compared": 0, "discrepancy_count": 0,
+            "missing_count": 0, "disagree_count": 0,
+        })
+        monkeypatch.setattr(mod, "reconcile_against_daily_book", recon_mock)
+        monkeypatch.setattr(mod, "alert_pnl_reconciliation_disagreement", AsyncMock())
+
+        rc = await mod.main(["--mode", "sync"])
+
+        assert rc == 0
+        mtd_mark_mock.assert_awaited_once_with(date(2026, 11, 24))
+        recon_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_backfill_mode_never_touches_the_new_branch(self, monkeypatch):
+        """`combined` is None in backfill mode — the new `elif` guards on
+        `args.mode == "sync"` FIRST so it never attempts to index into
+        `None`."""
+        monkeypatch.setattr(
+            mod, "load_active_kite_accounts",
+            AsyncMock(return_value=[_fake_broker_account_row("ZMTDFIXBF")]),
+        )
+        monkeypatch.setattr(
+            mod, "sync_account",
+            AsyncMock(return_value=mod.SyncOutcome(
+                account="Z1####", ok=False, reason="segment_errors",
+                segment_errors=["commodities/pnl: scrape failed: nav timeout"],
+                ok_tradebook_ledger=True,
+            )),
+        )
+        mtd_mark_mock = AsyncMock()
+        monkeypatch.setattr(mod, "mark_mtd_synced_through", mtd_mark_mock)
+
+        rc = await mod.main(["--mode", "backfill"])
+
+        assert rc == 1
+        mtd_mark_mock.assert_not_called()
 
 
 class TestRunReconciliationAndAlertHelper:
